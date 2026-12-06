@@ -307,8 +307,6 @@ pub struct Payload {
     pub extra: Vec<(String, String)>,
     /// `pendingRequestsCount`.
     pub pending_requests_count: Option<i64>,
-    /// `isAdmin`.
-    pub is_admin: Option<bool>,
     /// `watchUrl`.
     pub watch_url: Option<String>,
 }

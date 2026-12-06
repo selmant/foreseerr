@@ -191,9 +191,6 @@ fn push_payload(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>) 
     if let Some(count) = payload.pending_requests_count {
         out.insert(String::from("pendingRequestsCount"), Value::from(count));
     }
-    if let Some(admin) = payload.is_admin {
-        out.insert(String::from("isAdmin"), Value::Bool(admin));
-    }
     Value::Object(out)
 }
 
@@ -226,7 +223,7 @@ pub async fn send(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
             }
         }
     }
-    if payload.notify_admin || matches!(kind, Kind::MediaApproved | Kind::MediaDeclined) {
+    if payload.notify_admin {
         let users = env.users().await?;
         let admins: Vec<&Person> = users
             .iter()
@@ -234,28 +231,10 @@ pub async fn send(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
                 u.wants("webpush", kind).unwrap_or(true) && payload.admin_should_get(kind, u)
             })
             .collect();
-        let mut subs = Vec::new();
         for admin in &admins {
             for sub in db.push_subscriptions(admin.id, None).await? {
-                subs.push((sub, admin.locale().map(str::to_owned)));
+                targets.push((sub, admin.locale().map(str::to_owned)));
             }
-        }
-        if matches!(kind, Kind::MediaApproved | Kind::MediaDeclined) {
-            if let Some(email) = &main_email {
-                for (sub, locale) in subs {
-                    let badge = Payload {
-                        subject: payload.subject.clone(),
-                        notify_admin: true,
-                        is_admin: Some(true),
-                        pending_requests_count: Some(pending),
-                        ..Payload::default()
-                    };
-                    let body = push_payload(&env, kind, &badge, locale.as_deref());
-                    deliver(&env, email, &sub, &body).await;
-                }
-            }
-        } else {
-            targets.extend(subs);
         }
     }
     let Some(email) = main_email else {
