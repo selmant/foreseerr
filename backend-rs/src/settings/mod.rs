@@ -93,12 +93,14 @@ impl Settings {
 
     /// The parts of network settings that need a restart when changed.
     #[must_use]
-    pub fn restart_relevant_network(&self) -> (Option<&Value>, Option<&Value>, Option<&Value>) {
-        (
+    pub fn restart_relevant_network(&self) -> [Option<&Value>; 5] {
+        [
             self.get("/network/csrfProtection"),
             self.get("/network/trustProxy"),
             self.get("/network/proxy/enabled"),
-        )
+            self.get("/network/forceIpv4First"),
+            self.get("/network/dnsCache/enabled"),
+        ]
     }
 }
 

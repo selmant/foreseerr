@@ -19,15 +19,23 @@ struct NetworkSnapshot {
     csrf_protection: Option<Value>,
     trust_proxy: Option<Value>,
     proxy_enabled: Option<Value>,
+    /// The resolver is built at startup too.
+    force_ipv4_first: Option<Value>,
+    dns_cache_enabled: Option<Value>,
 }
 
 impl NetworkSnapshot {
     fn of(settings: &Settings) -> Self {
-        let (csrf_protection, trust_proxy, proxy_enabled) = settings.restart_relevant_network();
+        let [csrf_protection, trust_proxy, proxy_enabled, force_ipv4_first, dns_cache_enabled] =
+            settings
+                .restart_relevant_network()
+                .map(Option::<&Value>::cloned);
         Self {
-            csrf_protection: csrf_protection.cloned(),
-            trust_proxy: trust_proxy.cloned(),
-            proxy_enabled: proxy_enabled.cloned(),
+            csrf_protection,
+            trust_proxy,
+            proxy_enabled,
+            force_ipv4_first,
+            dns_cache_enabled,
         }
     }
 }
@@ -154,5 +162,35 @@ impl AppState {
     #[must_use]
     pub fn restart_required(&self, current: &Settings) -> bool {
         NetworkSnapshot::of(current) != self.startup_network
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ported from seerr-team/seerr#3715: the resolver is built at startup.
+    #[test]
+    fn dns_settings_need_a_restart() -> Result<()> {
+        let snapshot = |file: Value| -> Result<NetworkSnapshot> {
+            Ok(NetworkSnapshot::of(&Settings::from_file_value(file, None)?))
+        };
+        let started = snapshot(serde_json::json!({}))?;
+        assert_ne!(
+            snapshot(serde_json::json!({"network": {"dnsCache": {"enabled": true}}}))?,
+            started,
+            "the DNS cache turned on"
+        );
+        assert_ne!(
+            snapshot(serde_json::json!({"network": {"forceIpv4First": true}}))?,
+            started,
+            "IPv4 first"
+        );
+        assert_eq!(
+            snapshot(serde_json::json!({"network": {"dnsCache": {"forceMaxTtl": 60}}}))?,
+            started,
+            "a TTL bound alone"
+        );
+        Ok(())
     }
 }

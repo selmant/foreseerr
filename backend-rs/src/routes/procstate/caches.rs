@@ -24,11 +24,6 @@ pub async fn stats(state: &AppState) -> Answer {
         crate::imagecache::combined_stats(config_dir, &settings),
         crate::imagecache::image_cache_stats(config_dir)
     );
-    let mut dns = Map::new();
-    if crate::dnscache::initialized() {
-        dns.insert(String::from("stats"), crate::dnscache::stats());
-        dns.insert(String::from("entries"), crate::dnscache::entries());
-    }
     let mut out = Map::new();
     out.insert(String::from("apiCaches"), api_caches);
     out.insert(String::from("imageCache"), image_cache);
@@ -38,7 +33,13 @@ pub async fn stats(state: &AppState) -> Answer {
     // isn't the process's memory.
     out.insert(String::from("memory"), memcache::memory_stats());
     out.insert(String::from("images"), images);
-    out.insert(String::from("dnsCache"), Value::Object(dns));
+    // Only when the DNS cache is on (it starts with the process).
+    if crate::dnscache::initialized() {
+        let mut dns = Map::new();
+        dns.insert(String::from("stats"), crate::dnscache::stats());
+        dns.insert(String::from("entries"), crate::dnscache::entries());
+        out.insert(String::from("dnsCache"), Value::Object(dns));
+    }
     Answer::json(200, Value::Object(out))
 }
 
