@@ -1,3 +1,5 @@
+import { MediaStatus } from '@shared/constants/media';
+import type Media from '@shared/entity/Media';
 import type { DownloadingItem } from '@shared/lib/downloadtracker';
 
 type RequestDownloadScope =
@@ -49,4 +51,36 @@ export const refreshIntervalHelper = (
   } else {
     return 0;
   }
+};
+
+/**
+ * The details pages' polling: on while something downloads, and after a
+ * download was seen, on until the title stops processing. The queue empties
+ * before the media turns available, and briefly on every sync reset.
+ */
+export const mediaRefreshInterval = (
+  media: Media | undefined,
+  sawDownload: { current: boolean },
+  timer: number
+) => {
+  if (
+    refreshIntervalHelper(
+      {
+        downloadStatus: media?.downloadStatus,
+        downloadStatus4k: media?.downloadStatus4k,
+      },
+      timer
+    )
+  ) {
+    sawDownload.current = true;
+    return timer;
+  }
+
+  const processing = [media, ...(media?.seasons ?? [])].some(
+    (item) =>
+      item?.status === MediaStatus.PROCESSING ||
+      item?.status4k === MediaStatus.PROCESSING
+  );
+
+  return sawDownload.current && processing ? timer : 0;
 };
