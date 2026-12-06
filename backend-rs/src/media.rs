@@ -106,6 +106,12 @@ pub fn media_json(
         nullable_text(row.rating_key4k.as_deref()),
     );
     out.insert(
+        String::from("plexRatingKeys"),
+        row.plex_rating_keys
+            .as_ref()
+            .map_or(Value::Null, |keys| Value::from(keys.as_slice())),
+    );
+    out.insert(
         String::from("jellyfinMediaId"),
         nullable_text(row.jellyfin_media_id.as_deref()),
     );

@@ -151,6 +151,21 @@ fn plex_key(v: Option<&Value>) -> String {
     crate::media::js_string(v).into_owned()
 }
 
+/// `plexEpisodeExistsCache`'s key for a Plex season and quality.
+fn episode_cache_key(season_key: &str, four_k: bool) -> String {
+    format!("{}-{season_key}", if four_k { "4k" } else { "std" })
+}
+
+/// What a Plex rating key turned out to be (`probePlexRatingKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Exists,
+    /// Plex answered 404.
+    Missing,
+    /// Not verified: a failure, or an empty answer.
+    Error,
+}
+
 /// One run's state (`AvailabilitySync`'s fields).
 struct Sync<'a> {
     job: &'a JobCtx,
@@ -162,8 +177,12 @@ struct Sync<'a> {
     sonarr: Vec<Value>,
     enable_4k_movie: bool,
     enable_4k_show: bool,
-    plex_seasons: HashMap<String, Option<Vec<Value>>>,
-    plex_episode_exists: HashMap<String, bool>,
+    plex_seasons: HashMap<String, Vec<Value>>,
+    /// Per season and quality: (has an episode of it, every episode has a
+    /// version to judge by).
+    plex_episode_exists: HashMap<String, (bool, bool)>,
+    plex_metadata: HashMap<String, Value>,
+    plex_probes: HashMap<String, Probe>,
     jellyfin_seasons: HashMap<String, Vec<Item>>,
     jellyfin_episode_exists: HashMap<String, bool>,
     sonarr_seasons: HashMap<String, Value>,
@@ -220,6 +239,8 @@ async fn sync(job: &JobCtx) -> Result<()> {
         sonarr,
         plex_seasons: HashMap::new(),
         plex_episode_exists: HashMap::new(),
+        plex_metadata: HashMap::new(),
+        plex_probes: HashMap::new(),
         jellyfin_seasons: HashMap::new(),
         jellyfin_episode_exists: HashMap::new(),
         sonarr_seasons: HashMap::new(),
@@ -413,8 +434,14 @@ impl Sync<'_> {
         let radarr = self.exists_in_radarr(&media, false).await;
         let radarr4k = self.exists_in_radarr(&media, true).await;
         let (exists, exists4k) = if self.uses_plex() {
-            let plex = self.exists_in_plex(&media, false).await.0;
-            let plex4k = self.exists_in_plex(&media, true).await.0;
+            let mut plex = false;
+            let mut plex4k = false;
+            if Self::has_available_tier(&media, false) {
+                plex = self.exists_in_plex(&mut media, false, &mut detach).await.0;
+            }
+            if Self::has_available_tier(&media, true) {
+                plex4k = self.exists_in_plex(&mut media, true, &mut detach).await.0;
+            }
             (plex || radarr, plex4k || radarr4k)
         } else if self.uses_jellyfin() {
             let jf = self.exists_in_jellyfin(&media, false).await.0;
@@ -432,8 +459,19 @@ impl Sync<'_> {
     }
 
     async fn check_show(&mut self, mut media: MediaRow, mut detach: Vec<i64>) {
-        let (plex, plex_seasons) = self.exists_in_plex(&media, false).await;
-        let (plex4k, plex_seasons4k) = self.exists_in_plex(&media, true).await;
+        // Only a Plex sync looks at the rating keys, and only for a
+        // quality with something available.
+        let mut plex = (false, Some(Vec::new()));
+        let mut plex4k = (false, Some(Vec::new()));
+        if self.uses_plex() {
+            if Self::has_available_tier(&media, false) {
+                plex = self.exists_in_plex(&mut media, false, &mut detach).await;
+            }
+            if Self::has_available_tier(&media, true) {
+                plex4k = self.exists_in_plex(&mut media, true, &mut detach).await;
+            }
+        }
+        let ((plex, plex_seasons), (plex4k, plex_seasons4k)) = (plex, plex4k);
         let (jf, jf_seasons) = self.exists_in_jellyfin(&media, false).await;
         let (jf4k, jf_seasons4k) = self.exists_in_jellyfin(&media, true).await;
         let (sonarr, sonarr_seasons) = self.exists_in_sonarr(&media, false).await;
@@ -948,179 +986,270 @@ impl Sync<'_> {
         })
     }
 
-    /// `mediaExistsInPlex`: the seasons are `None` when they couldn't be
-    /// checked.
-    async fn exists_in_plex(
-        &mut self,
-        media: &MediaRow,
-        four_k: bool,
-    ) -> (bool, Option<Vec<(i64, bool)>>) {
-        let (exists, prevent) = match self.plex_lookup(media, four_k).await {
-            Ok(found) => (found, false),
-            Err(e) if e.not_found => (false, false),
+    /// `mediaHasAvailableTier`: whether the quality has anything available
+    /// to check (a movie's status; a show's status or any season's).
+    fn has_available_tier(media: &MediaRow, four_k: bool) -> bool {
+        if media.media_type == "movie" {
+            return media_status(media, four_k) == AVAILABLE;
+        }
+        available_or_partial(media_status(media, four_k))
+            || media
+                .seasons
+                .iter()
+                .any(|s| available_or_partial(season_status(s, four_k)))
+    }
+
+    /// `getChildrenMetadata(key) ?? []`.
+    async fn plex_children(&self, key: &str) -> Result<Vec<Value>, CallError> {
+        match &self.plex {
+            Some(plex) => Ok(plex.children(key).await?.unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// `probePlexRatingKey`: whether Plex still has this rating key, once
+    /// per run. Only a 404 says it's gone; an empty answer or any other
+    /// failure leaves it unverified.
+    async fn probe_plex_key(&mut self, media: &MediaRow, key: &str) -> Probe {
+        if let Some(known) = self.plex_probes.get(key) {
+            return *known;
+        }
+        let probe = match self.probe_plex_key_uncached(media, key).await {
+            Ok(probe) => probe,
+            Err(e) if e.not_found => {
+                self.plex_seasons.insert(key.to_owned(), Vec::new());
+                Probe::Missing
+            }
             Err(e) => {
                 tracing::debug!(
                     label = "AvailabilitySync",
                     error_message = %e.message,
-                    "Failure retrieving the {} {} [TMDB ID {}] from Plex.",
-                    if four_k { "4K" } else { "non-4K" },
-                    if media.media_type == "tv" { "show" } else { "movie" },
+                    "Failure retrieving Plex metadata for rating key {key} [TMDB ID {}].",
                     media.tmdb_id
                 );
-                (true, true)
+                Probe::Error
             }
         };
-        if prevent {
+        self.plex_probes.insert(key.to_owned(), probe);
+        probe
+    }
+
+    async fn probe_plex_key_uncached(
+        &mut self,
+        media: &MediaRow,
+        key: &str,
+    ) -> Result<Probe, CallError> {
+        let Some(plex) = &self.plex else {
+            return Ok(Probe::Error);
+        };
+        let Some(item) = plex.metadata(key).await? else {
+            return Ok(Probe::Error);
+        };
+        self.plex_metadata.insert(key.to_owned(), item);
+        if media.media_type == "tv" {
+            let children = self.plex_children(key).await?;
+            self.plex_seasons.insert(key.to_owned(), children);
+        }
+        Ok(Probe::Exists)
+    }
+
+    /// `dropStoredPlexRatingKey`: forget a key Plex no longer has, and save.
+    async fn drop_plex_key(&self, media: &mut MediaRow, key: &str, detach: &mut Vec<i64>) {
+        let keys = media.plex_rating_keys();
+        if !keys.iter().any(|k| k == key) {
+            return;
+        }
+        let mut edit = MediaEdit::new(media.clone());
+        edit.after.plex_rating_keys = Some(keys.into_iter().filter(|k| k != key).collect());
+        *media = self.save(edit, false, detach).await;
+    }
+
+    /// `seasonHasTieredEpisodes`: whether these episode versions (widths)
+    /// count for the quality.
+    fn season_has_tier(&self, widths: &[f64], four_k: bool) -> bool {
+        if four_k {
+            widths.iter().any(|w| *w >= 2000.0)
+        } else if self.enable_4k_show {
+            widths.iter().any(|w| *w < 2000.0)
+        } else {
+            !widths.is_empty()
+        }
+    }
+
+    /// The episodes of a Plex season, remembered for both qualities: the
+    /// quality's (exists, verified). Episodes without any version leave
+    /// the season unverified: Plex hasn't analysed them yet.
+    fn remember_episodes(
+        &mut self,
+        season_key: &str,
+        episodes: &[Value],
+        four_k: bool,
+    ) -> (bool, bool) {
+        let verified = episodes.iter().all(|e| !widths(e).is_empty());
+        let versions: Vec<f64> = episodes.iter().flat_map(widths).collect();
+        let exists = self.season_has_tier(&versions, four_k);
+        self.plex_episode_exists
+            .insert(episode_cache_key(season_key, four_k), (exists, verified));
+        let other = self.season_has_tier(&versions, !four_k);
+        self.plex_episode_exists
+            .entry(episode_cache_key(season_key, !four_k))
+            .or_insert((other, verified));
+        (exists, verified)
+    }
+
+    /// `tvKeyHasTieredEpisodes`: whether any season under this show key has
+    /// an episode of the quality, and whether every season looked at
+    /// could be verified.
+    async fn plex_key_has_tier(&mut self, key: &str, four_k: bool) -> (bool, bool) {
+        let seasons = self.plex_seasons.get(key).cloned().unwrap_or_default();
+        if seasons.is_empty() {
+            return (false, false);
+        }
+        let mut verified = true;
+        for season in &seasons {
+            let season_key = plex_key(season.get("ratingKey"));
+            if let Some((exists, known)) = self
+                .plex_episode_exists
+                .get(&episode_cache_key(&season_key, four_k))
+                .copied()
+            {
+                verified &= known;
+                if exists {
+                    return (true, verified);
+                }
+                continue;
+            }
+            match self.plex_children(&season_key).await {
+                Ok(episodes) => {
+                    let (exists, known) = self.remember_episodes(&season_key, &episodes, four_k);
+                    verified &= known;
+                    if exists {
+                        return (true, verified);
+                    }
+                }
+                Err(_) => verified = false,
+            }
+        }
+        (false, verified)
+    }
+
+    /// `mediaExistsInPlex`: every rating key stored for the title is
+    /// checked, so a show split across a standard and a 4K library is found
+    /// in either. The seasons are `None` when a key couldn't be checked.
+    async fn exists_in_plex(
+        &mut self,
+        media: &mut MediaRow,
+        four_k: bool,
+        detach: &mut Vec<i64>,
+    ) -> (bool, Option<Vec<(i64, bool)>>) {
+        let tv = media.media_type == "tv";
+        let mut exists = false;
+        let mut failed = false;
+        for key in media.plex_rating_keys() {
+            match self.probe_plex_key(media, &key).await {
+                Probe::Missing => {
+                    self.drop_plex_key(media, &key, detach).await;
+                    continue;
+                }
+                Probe::Error => {
+                    exists = true;
+                    failed = true;
+                    continue;
+                }
+                Probe::Exists => {}
+            }
+            if exists {
+                continue;
+            }
+            if !tv {
+                let w = self.plex_metadata.get(&key).map(widths).unwrap_or_default();
+                exists = if four_k {
+                    w.is_empty() || w.iter().any(|x| *x >= 2000.0)
+                } else {
+                    !self.enable_4k_movie || w.is_empty() || w.iter().any(|x| *x < 2000.0)
+                };
+                continue;
+            }
+            if !four_k && !self.enable_4k_show {
+                exists = true;
+                continue;
+            }
+            let (has_tier, verified) = self.plex_key_has_tier(&key, four_k).await;
+            exists = has_tier || !verified;
+        }
+        // A key that couldn't be checked counts every season as found:
+        // that quality's seasons keep their availability.
+        if failed {
             return (exists, None);
         }
         let mut seasons = Vec::new();
-        if media.media_type == "tv" {
-            for season in media
+        if tv {
+            let numbers: Vec<i64> = media
                 .seasons
                 .iter()
                 .filter(|s| available_or_partial(season_status(s, four_k)))
-            {
-                if self
-                    .season_in_plex(media, season.season_number, four_k)
-                    .await
-                {
-                    merge(&mut seasons, &[(season.season_number, true)]);
+                .map(|s| s.season_number)
+                .collect();
+            for number in numbers {
+                if self.season_in_plex(media, number, four_k, detach).await {
+                    merge(&mut seasons, &[(number, true)]);
                 }
             }
         }
         (exists, Some(seasons))
     }
 
-    async fn plex_lookup(&mut self, media: &MediaRow, four_k: bool) -> Result<bool, CallError> {
-        let Some(plex) = &self.plex else {
-            if media.media_type == "tv" {
-                let key = if four_k {
-                    &media.rating_key4k
-                } else {
-                    &media.rating_key
-                };
-                if let Some(key) = key.as_ref().filter(|k| !k.is_empty()) {
-                    self.plex_seasons.insert(key.clone(), None);
-                }
-            }
-            return Ok(false);
-        };
-        let tv = media.media_type == "tv";
-        let mut found: Option<Value> = None;
-        if !four_k {
-            if let Some(key) = media.rating_key.as_ref().filter(|k| !k.is_empty()) {
-                found = plex.metadata(key).await?;
-                if tv {
-                    let children = plex.children(key).await?;
-                    self.plex_seasons.insert(key.clone(), children);
-                }
-                if let Some(item) = &found {
-                    let w = widths(item);
-                    if !tv
-                        && self.enable_4k_movie
-                        && !w.is_empty()
-                        && !w.iter().any(|x| *x < 2000.0)
-                    {
-                        found = None;
+    /// `seasonExistsInPlex`: whether any of the title's keys has the season
+    /// with an episode of the quality.
+    async fn season_in_plex(
+        &mut self,
+        media: &mut MediaRow,
+        number: i64,
+        four_k: bool,
+        detach: &mut Vec<i64>,
+    ) -> bool {
+        let mut saw_error = false;
+        for key in media.plex_rating_keys() {
+            if !self.plex_seasons.contains_key(&key) {
+                match self.probe_plex_key(media, &key).await {
+                    Probe::Missing => {
+                        self.drop_plex_key(media, &key, detach).await;
+                        continue;
                     }
-                }
-            }
-        } else if let Some(key) = media.rating_key4k.as_ref().filter(|k| !k.is_empty()) {
-            found = plex.metadata(key).await?;
-            if tv {
-                let children = plex.children(key).await?;
-                self.plex_seasons.insert(key.clone(), children);
-            }
-            if let Some(item) = &found {
-                let w = widths(item);
-                if !tv && !w.is_empty() && !w.iter().any(|x| *x >= 2000.0) {
-                    found = None;
-                }
-            }
-            if found.is_some() && tv {
-                let cached = self
-                    .plex_seasons
-                    .get(key)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_default();
-                if !cached.is_empty() {
-                    let mut has_4k = false;
-                    let mut verified = false;
-                    for season in &cached {
-                        if let Ok(Some(episodes)) =
-                            plex.children(&plex_key(season.get("ratingKey"))).await
-                        {
-                            if episodes.iter().any(|e| !widths(e).is_empty()) {
-                                verified = true;
-                            }
-                            if episodes
-                                .iter()
-                                .any(|e| widths(e).iter().any(|x| *x >= 2000.0))
-                            {
-                                has_4k = true;
-                                break;
-                            }
-                        }
+                    Probe::Error => {
+                        saw_error = true;
+                        continue;
                     }
-                    if verified && !has_4k {
-                        found = None;
-                    }
+                    Probe::Exists => {}
                 }
             }
-        }
-        Ok(found.is_some())
-    }
-
-    /// `seasonExistsInPlex`.
-    async fn season_in_plex(&mut self, media: &MediaRow, number: i64, four_k: bool) -> bool {
-        let key = if four_k {
-            &media.rating_key4k
-        } else {
-            &media.rating_key
-        };
-        let Some(key) = key.as_ref().filter(|k| !k.is_empty()) else {
-            return false;
-        };
-        let Some(meta) = self
-            .plex_seasons
-            .get(key)
-            .cloned()
-            .flatten()
-            .and_then(|list| {
-                list.into_iter()
+            let Some(meta) = self.plex_seasons.get(&key).and_then(|list| {
+                list.iter()
                     .find(|s| s.get("index").and_then(Value::as_i64) == Some(number))
-            })
-        else {
-            return false;
-        };
-        let season_key = plex_key(meta.get("ratingKey"));
-        let cache_key = format!("{}-{season_key}", if four_k { "4k" } else { "std" });
-        if let Some(known) = self.plex_episode_exists.get(&cache_key) {
-            return *known;
-        }
-        let Some(plex) = &self.plex else {
-            return false;
-        };
-        let exists = match plex.children(&season_key).await {
-            Ok(episodes) => {
-                let versions: Vec<f64> = episodes
-                    .unwrap_or_default()
-                    .iter()
-                    .flat_map(widths)
-                    .collect();
-                if four_k {
-                    versions.iter().any(|w| *w >= 2000.0)
-                } else if self.enable_4k_show {
-                    versions.iter().any(|w| *w < 2000.0)
-                } else {
-                    !versions.is_empty()
+            }) else {
+                continue;
+            };
+            let season_key = plex_key(meta.get("ratingKey"));
+            let cache_key = episode_cache_key(&season_key, four_k);
+            if let Some((exists, verified)) = self.plex_episode_exists.get(&cache_key) {
+                if *exists || !verified {
+                    return true;
                 }
+                continue;
             }
-            Err(_) => true,
-        };
-        self.plex_episode_exists.insert(cache_key, exists);
-        exists
+            // Season metadata can outlive its files: Plex keeps empty
+            // season entries, so the episodes decide.
+            let Ok(episodes) = self.plex_children(&season_key).await else {
+                // Assume it exists rather than remove it by mistake.
+                self.plex_episode_exists.insert(cache_key, (true, true));
+                return true;
+            };
+            let (exists, verified) = self.remember_episodes(&season_key, &episodes, four_k);
+            if exists || !verified {
+                return true;
+            }
+        }
+        saw_error
     }
 
     /// `mediaExistsInJellyfin`: the seasons are `None` when they couldn't
@@ -1481,6 +1610,182 @@ mod tests {
         sync(&h.job).await?;
         let left = r#"SELECT COUNT(*) FROM "media" WHERE "status" <> 7"#;
         assert_eq!(ints(&h.scratch.db, left).await?, [0], "every title checked");
+        Ok(())
+    }
+
+    /// A TMDB show with seasons 1 to `seasons`, ten episodes each.
+    fn tmdb_show(id: i64, seasons: i64) {
+        crate::tmdb::remember_for_tests(
+            &format!("/tv/{id}"),
+            &[
+                ("language", "en"),
+                ("append_to_response", "keywords,external_ids"),
+            ],
+            json!({
+                "id": id,
+                "seasons": (1..=seasons)
+                    .map(|n| json!({ "season_number": n, "episode_count": 10 }))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+    }
+
+    fn plex_only(port: u16) -> Value {
+        json!({
+            "main": { "mediaServerType": PLEX },
+            "plex": { "ip": "127.0.0.1", "port": port, "useSsl": false },
+            "sonarr": [], "radarr": [],
+        })
+    }
+
+    async fn plex_keys(db: &Db, id: i64) -> Result<Value> {
+        let sql = format!(r#"SELECT "plexRatingKeys" FROM "media" WHERE "id" = {id}"#);
+        Ok(db
+            .rows(&sql, &[])
+            .await?
+            .first()
+            .and_then(|r| r.get("plexRatingKeys").cloned())
+            .unwrap_or(Value::Null))
+    }
+
+    /// Season 1 is in the 1080p library, seasons 2 to 4 in the 4K one,
+    /// which scanned last and took `ratingKey`: both keys are checked.
+    #[tokio::test]
+    async fn a_show_split_across_libraries_stays_available() -> Result<()> {
+        const EPISODES_1080: &str = r#"{"MediaContainer":{"Metadata":[{"Media":[{"width":1920}]},{"Media":[{"width":1920}]}]}}"#;
+        const EPISODES_4K: &str = r#"{"MediaContainer":{"Metadata":[{"Media":[{"width":3840}]},{"Media":[{"width":3840}]}]}}"#;
+        let port = serve(vec![
+            (
+                "/library/metadata/split-1080/children",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"index":1,"ratingKey":"season-a"}]}}"#,
+            ),
+            (
+                "/library/metadata/split-4k/children",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"index":2,"ratingKey":"season-b"},{"index":3,"ratingKey":"season-c"},{"index":4,"ratingKey":"season-d"}]}}"#,
+            ),
+            ("/library/metadata/season-a/children", 200, EPISODES_1080),
+            ("/library/metadata/season-b/children", 200, EPISODES_4K),
+            ("/library/metadata/season-c/children", 200, EPISODES_4K),
+            ("/library/metadata/season-d/children", 200, EPISODES_4K),
+            (
+                "/library/metadata/split-1080",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"split-1080"}]}}"#,
+            ),
+            (
+                "/library/metadata/split-4k",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"split-4k"}]}}"#,
+            ),
+        ])
+        .await?;
+        tmdb_show(2010, 4);
+        let h = harness(
+            "plex-split",
+            plex_only(port),
+            &[
+                ADMIN,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "ratingKey", "ratingKey4k", "plexRatingKeys") VALUES (1, 'tv', 2010, 5, 'split-4k', 'split-4k', '["split-1080","split-4k"]')"#,
+                r#"INSERT INTO "season" ("seasonNumber", "status", "status4k", "mediaId") VALUES (1, 5, 1, 1), (2, 5, 1, 1), (3, 5, 1, 1), (4, 5, 1, 1)"#,
+            ],
+        )
+        .await?;
+        sync(&h.job).await?;
+        let db = &h.scratch.db;
+        let seasons =
+            r#"SELECT "status" FROM "season" WHERE "mediaId" = 1 ORDER BY "seasonNumber""#;
+        assert_eq!(
+            ints(db, seasons).await?,
+            [AVAILABLE; 4],
+            "every season is still available"
+        );
+        let show = r#"SELECT "status" FROM "media" WHERE "id" = 1"#;
+        assert_eq!(ints(db, show).await?, [AVAILABLE], "the show too");
+        assert_eq!(
+            plex_keys(db, 1).await?,
+            json!(r#"["split-1080","split-4k"]"#),
+            "both keys kept"
+        );
+        Ok(())
+    }
+
+    /// A stored key Plex answers 404 for is forgotten; when it was the last
+    /// one, the title is gone.
+    #[tokio::test]
+    async fn a_missing_plex_key_is_dropped() -> Result<()> {
+        let port = serve(vec![
+            (
+                "/library/metadata/live-season/children",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"Media":[{"width":1920}]}]}}"#,
+            ),
+            (
+                "/library/metadata/live/children",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"index":1,"ratingKey":"live-season"}]}}"#,
+            ),
+            (
+                "/library/metadata/live",
+                200,
+                r#"{"MediaContainer":{"Metadata":[{"ratingKey":"live"}]}}"#,
+            ),
+        ])
+        .await?;
+        tmdb_show(2012, 1);
+        tmdb_show(2014, 1);
+        let h = harness(
+            "plex-dropped",
+            plex_only(port),
+            &[
+                ADMIN,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "ratingKey", "ratingKey4k", "plexRatingKeys") VALUES (1, 'tv', 2012, 5, 'dead', 'dead', '["dead","live"]')"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "ratingKey") VALUES (2, 'tv', 2014, 5, 'only-dead')"#,
+                r#"INSERT INTO "season" ("seasonNumber", "status", "mediaId") VALUES (1, 5, 1), (1, 5, 2)"#,
+            ],
+        )
+        .await?;
+        sync(&h.job).await?;
+        let db = &h.scratch.db;
+        assert_eq!(
+            plex_keys(db, 1).await?,
+            json!(r#"["live"]"#),
+            "dead key dropped"
+        );
+        let rows = db
+            .rows(
+                r#"SELECT "status", "ratingKey", "ratingKey4k" FROM "media" WHERE "id" = 1"#,
+                &[],
+            )
+            .await?;
+        let row = rows.first().context("show 1")?;
+        assert_eq!(int(row, "status"), Some(AVAILABLE), "still available");
+        assert_eq!(
+            (text(row, "ratingKey"), text(row, "ratingKey4k")),
+            (Some(String::from("dead")), Some(String::from("dead"))),
+            "the deep-link keys are left alone"
+        );
+        let season = r#"SELECT "status" FROM "season" WHERE "mediaId" = 1"#;
+        assert_eq!(
+            ints(db, season).await?,
+            [AVAILABLE],
+            "found under the live key"
+        );
+
+        // Its only key (from ratingKey, none stored yet) is gone too.
+        assert_eq!(plex_keys(db, 2).await?, json!("[]"), "nothing left");
+        let rows = db
+            .rows(
+                r#"SELECT "status", "ratingKey" FROM "media" WHERE "id" = 2"#,
+                &[],
+            )
+            .await?;
+        let row = rows.first().context("show 2")?;
+        assert_eq!(int(row, "status"), Some(DELETED), "removed");
+        assert_eq!(text(row, "ratingKey"), None, "deep link cleared");
+        let season = r#"SELECT "status" FROM "season" WHERE "mediaId" = 2"#;
+        assert_eq!(ints(db, season).await?, [DELETED], "its season too");
         Ok(())
     }
 }

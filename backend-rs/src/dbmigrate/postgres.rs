@@ -743,4 +743,9 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX \"IDX_servarr_intervention_file\" ON \"servarr_intervention\" (\"serviceId\", \"episodeFileId\")",
         ],
     },
+    Migration {
+        timestamp: 1_794_666_034_616,
+        name: "AddMediaPlexRatingKeys1794666034616",
+        queries: &["ALTER TABLE \"media\" ADD \"plexRatingKeys\" text"],
+    },
 ];

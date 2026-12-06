@@ -1365,6 +1365,28 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX \"IDX_servarr_intervention_file\" ON \"servarr_intervention\" (\"serviceId\", \"episodeFileId\")",
         ],
     },
+    Migration {
+        timestamp: 1_794_666_022_028,
+        name: "AddMediaPlexRatingKeys1794666022028",
+        queries: &[
+            "DROP INDEX \"IDX_f8233358694d1677a67899b90a\"",
+            "DROP INDEX \"IDX_5d6218de4f547909391a5c1347\"",
+            "DROP INDEX \"IDX_c730c2d67f271a372c39a07b7e\"",
+            "DROP INDEX \"IDX_7ff2d11f6a83cb52386eaebe74\"",
+            "DROP INDEX \"IDX_41a289eb1fa489c1bc6f38d9c3\"",
+            "DROP INDEX \"IDX_7157aad07c73f6a6ae3bbd5ef5\"",
+            "CREATE TABLE \"temporary_media\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"mediaType\" varchar NOT NULL, \"tmdbId\" integer NOT NULL, \"tvdbId\" integer, \"imdbId\" varchar, \"status\" integer NOT NULL DEFAULT (1), \"status4k\" integer NOT NULL DEFAULT (1), \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"lastSeasonChange\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"mediaAddedAt\" datetime DEFAULT (CURRENT_TIMESTAMP), \"serviceId\" integer, \"serviceId4k\" integer, \"externalServiceId\" integer, \"externalServiceId4k\" integer, \"externalServiceSlug\" varchar, \"externalServiceSlug4k\" varchar, \"ratingKey\" varchar, \"ratingKey4k\" varchar, \"jellyfinMediaId\" varchar, \"jellyfinMediaId4k\" varchar, \"plexRatingKeys\" text, CONSTRAINT \"UQ_41a289eb1fa489c1bc6f38d9c3c\" UNIQUE (\"tvdbId\"))",
+            "INSERT INTO \"temporary_media\"(\"id\", \"mediaType\", \"tmdbId\", \"tvdbId\", \"imdbId\", \"status\", \"status4k\", \"createdAt\", \"updatedAt\", \"lastSeasonChange\", \"mediaAddedAt\", \"serviceId\", \"serviceId4k\", \"externalServiceId\", \"externalServiceId4k\", \"externalServiceSlug\", \"externalServiceSlug4k\", \"ratingKey\", \"ratingKey4k\", \"jellyfinMediaId\", \"jellyfinMediaId4k\") SELECT \"id\", \"mediaType\", \"tmdbId\", \"tvdbId\", \"imdbId\", \"status\", \"status4k\", \"createdAt\", \"updatedAt\", \"lastSeasonChange\", \"mediaAddedAt\", \"serviceId\", \"serviceId4k\", \"externalServiceId\", \"externalServiceId4k\", \"externalServiceSlug\", \"externalServiceSlug4k\", \"ratingKey\", \"ratingKey4k\", \"jellyfinMediaId\", \"jellyfinMediaId4k\" FROM \"media\"",
+            "DROP TABLE \"media\"",
+            "ALTER TABLE \"temporary_media\" RENAME TO \"media\"",
+            "CREATE INDEX \"IDX_f8233358694d1677a67899b90a\" ON \"media\" (\"tmdbId\", \"mediaType\") ",
+            "CREATE INDEX \"IDX_5d6218de4f547909391a5c1347\" ON \"media\" (\"status4k\") ",
+            "CREATE INDEX \"IDX_c730c2d67f271a372c39a07b7e\" ON \"media\" (\"status\") ",
+            "CREATE INDEX \"IDX_7ff2d11f6a83cb52386eaebe74\" ON \"media\" (\"imdbId\") ",
+            "CREATE INDEX \"IDX_41a289eb1fa489c1bc6f38d9c3\" ON \"media\" (\"tvdbId\") ",
+            "CREATE INDEX \"IDX_7157aad07c73f6a6ae3bbd5ef5\" ON \"media\" (\"tmdbId\") ",
+        ],
+    },
 ];
 
 /// `SeerrMigration1759769291608` from `server/lib/overseerrMerge.ts`,

@@ -157,6 +157,17 @@ fn media_changes(before: &MediaRow, after: &MediaRow) -> Vec<(&'static str, Bind
     text("ratingKey", &before.rating_key, &after.rating_key);
     text("ratingKey4k", &before.rating_key4k, &after.rating_key4k);
     text(
+        "plexRatingKeys",
+        &before
+            .plex_rating_keys
+            .as_deref()
+            .map(crate::db::store_plex_rating_keys),
+        &after
+            .plex_rating_keys
+            .as_deref()
+            .map(crate::db::store_plex_rating_keys),
+    );
+    text(
         "jellyfinMediaId",
         &before.jellyfin_media_id,
         &after.jellyfin_media_id,
@@ -205,6 +216,9 @@ pub(super) fn reset_service_data(media: &mut MediaRow, four_k: Option<bool>) {
         media.external_service_slug4k = None;
         media.rating_key4k = None;
         media.jellyfin_media_id4k = None;
+    }
+    if four_k.is_none() {
+        media.plex_rating_keys = None;
     }
 }
 
@@ -634,6 +648,38 @@ mod tests {
     use anyhow::Context;
 
     use crate::dbtx::scratch::{self, ints, PENDING_SEASON_ONE};
+
+    #[test]
+    fn only_a_full_reset_clears_the_plex_keys() {
+        let keys = Some(vec![String::from("a"), String::from("b")]);
+        let mut media = MediaRow {
+            rating_key: Some(String::from("a")),
+            rating_key4k: Some(String::from("b")),
+            plex_rating_keys: keys.clone(),
+            ..MediaRow::default()
+        };
+        reset_service_data(&mut media, Some(true));
+        assert_eq!(media.rating_key4k, None, "4K link cleared");
+        assert_eq!(media.plex_rating_keys, keys, "4K reset keeps the keys");
+        reset_service_data(&mut media, Some(false));
+        assert_eq!(media.plex_rating_keys, keys, "standard reset keeps them");
+        reset_service_data(&mut media, None);
+        assert_eq!(media.plex_rating_keys, None, "a full reset clears them");
+        assert_eq!(
+            media_changes(
+                &MediaRow::default(),
+                &MediaRow {
+                    plex_rating_keys: Some(vec![String::from("a")]),
+                    ..MediaRow::default()
+                }
+            ),
+            vec![(
+                "plexRatingKeys",
+                Bind::OptText(Some(String::from(r#"["a"]"#)))
+            )],
+            "saved as JSON"
+        );
+    }
 
     #[test]
     fn seasons_out_of_reach_dont_hold_requests_open() {

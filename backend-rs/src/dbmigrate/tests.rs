@@ -166,6 +166,72 @@ async fn backfills_watch_ahead_monitored_at() -> Result<()> {
     Ok(())
 }
 
+/// `AddMediaPlexRatingKeys1794666022028` rebuilds `media`: its rows, ids
+/// and the seasons and requests pointing at them survive, with no keys.
+#[tokio::test]
+async fn adds_plex_rating_keys_to_existing_media() -> Result<()> {
+    let (dir, db) = temp_db("plex-keys")?;
+    let all = super::migrations(&db);
+    let boundary = all
+        .iter()
+        .position(|m| m.name == "AddMediaPlexRatingKeys1794666022028")
+        .context("the migration")?;
+    run(&db, all.get(..boundary).context("earlier migrations")?).await?;
+    for sql in [
+        r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "tvdbId", "status", "ratingKey", "ratingKey4k") VALUES (7, 'tv', 1399, 121361, 5, '100', '200')"#,
+        r#"INSERT INTO "season" ("seasonNumber", "status", "mediaId") VALUES (1, 5, 7)"#,
+        r#"INSERT INTO "media_request" ("status", "type", "mediaId") VALUES (2, 'tv', 7)"#,
+    ] {
+        db.execute(sql, &[]).await?;
+    }
+    let ran = run(&db, &all).await?;
+    assert_eq!(ran, ["AddMediaPlexRatingKeys1794666022028"], "only it ran");
+    let rows = db
+        .rows(
+            r#"SELECT "id", "tvdbId", "ratingKey", "ratingKey4k", "plexRatingKeys" FROM "media""#,
+            &[],
+        )
+        .await?;
+    let row = rows.first().context("the media row")?;
+    assert_eq!(
+        [
+            row.get("id"),
+            row.get("tvdbId"),
+            row.get("ratingKey"),
+            row.get("ratingKey4k"),
+            row.get("plexRatingKeys")
+        ],
+        [
+            Some(&Value::from(7)),
+            Some(&Value::from(121_361)),
+            Some(&Value::from("100")),
+            Some(&Value::from("200")),
+            None
+        ],
+        "the row is kept, without keys (NULL columns are left out)"
+    );
+    let column = db
+        .scalar(
+            r#"SELECT COUNT(*) FROM pragma_table_info('media') WHERE "name" = 'plexRatingKeys' AND lower("type") = 'text'"#,
+            &[],
+        )
+        .await?;
+    assert_eq!(column, 1, "the column is there");
+    let linked = db
+        .scalar(
+            r#"SELECT COUNT(*) FROM "season" s JOIN "media_request" r ON r."mediaId" = s."mediaId" JOIN "media" m ON m."id" = s."mediaId""#,
+            &[],
+        )
+        .await?;
+    assert_eq!(linked, 1, "season and request still point at it");
+    db.execute(r#"DELETE FROM "media" WHERE "id" = 7"#, &[])
+        .await?;
+    let left = db.scalar(r#"SELECT COUNT(*) FROM "season""#, &[]).await?;
+    assert_eq!(left, 0, "the season foreign key still cascades");
+    std::fs::remove_dir_all(&dir).context("cleaning up")?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn missing_table_is_a_fresh_database() -> Result<()> {
     let (dir, db) = temp_db("guard")?;
