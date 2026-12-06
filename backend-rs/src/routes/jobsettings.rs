@@ -330,13 +330,13 @@ fn cache<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
             Value::from(768_i64 * 1024 * 1024),
         );
         out.insert(String::from("browser"), Value::Object(browser));
-        out.insert(
-            String::from("dnsCache"),
-            Value::Object(pick(
-                stats.get("dnsCache").unwrap_or(&Value::Null),
-                &["stats", "entries"],
-            )),
-        );
+        // Left out while the DNS cache is off.
+        if let Some(dns) = stats.get("dnsCache").filter(|v| v.is_object()) {
+            out.insert(
+                String::from("dnsCache"),
+                Value::Object(pick(dns, &["stats", "entries"])),
+            );
+        }
         ctx.json(&Value::Object(out))
     })
 }

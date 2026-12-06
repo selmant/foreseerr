@@ -1702,6 +1702,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Der opstod en fejl under rydning af mediedata.",
   "components.ManageSlideOver.removemediaerror": "Der opstod en fejl under fjernelse af medie.",
   "components.RequestList.RequestItem.removemediaerror": "Der opstod en fejl under fjernelse af mediet.",
+  "components.RequestModal.noSeasonsAvailable": "Alle de valgte sæsoner er allerede anmodet om eller tilgængelige.",
   "components.Settings.Notifications.NotificationsGotify.embedPoster": "Indlejr plakat",
   "components.Settings.jellyfinSyncFailedConnectionError": "Kunne ikke oprette forbindelse til {mediaServerName}-serveren. Kontrollér, at den kører og kan nås fra Foreseerr.",
   "components.Settings.toastPlexSyncFailure": "Synkronisering af Plex-biblioteker mislykkedes.",

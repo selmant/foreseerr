@@ -169,15 +169,23 @@ impl Lc {
     /// `@AfterUpdate` listener, then the subscriber's `afterUpdate`.
     pub async fn after_update(&self, e: &mut Entity) {
         self.notify_approved_or_declined(e, false);
-        if let Err(err) = self.send_to_radarr(e).await {
-            tracing::error!("Error while sending to *arr in afterUpdate subscriber: {err:#}");
+        // A request completed on the way was notified by that save.
+        let mut notified = false;
+        match self.send_to_radarr(e).await {
+            Ok(completed) => notified = completed,
+            Err(err) => {
+                tracing::error!("Error while sending to *arr in afterUpdate subscriber: {err:#}");
+            }
         }
-        if let Err(err) = self.send_to_sonarr(e).await {
-            tracing::error!("Error while sending to *arr in afterUpdate subscriber: {err:#}");
+        match self.send_to_sonarr(e).await {
+            Ok(completed) => notified |= completed,
+            Err(err) => {
+                tracing::error!("Error while sending to *arr in afterUpdate subscriber: {err:#}");
+            }
         }
         match self.update_parent_status(e).await {
             Ok(()) => {
-                if e.row.status == COMPLETED {
+                if !notified && e.row.status == COMPLETED {
                     let tv = e.media.as_ref().is_some_and(|m| m.media_type == "tv");
                     let result = if tv {
                         self.notify_available_series(e).await
@@ -542,41 +550,109 @@ impl Lc {
         Ok(())
     }
 
-    /// `sendToRadarr`.
-    fn send_to_radarr<'a>(&'a self, e: &'a mut Entity) -> Boxed<'a, Result<()>> {
-        Box::pin(async move {
-            if e.row.status != APPROVED || e.row.request_type != "movie" {
-                return Ok(());
+    /// `handleUnresolvedServer`: no Radarr or Sonarr server to send an
+    /// approved request to. Without a server of its own the request waits
+    /// for a default; when the server it names was deleted, it is completed
+    /// if its title is already available and failed otherwise. Whether it
+    /// was completed (and so notified).
+    async fn unresolved_server(&self, e: &mut Entity, service: &str) -> Result<bool> {
+        let tier = if e.row.is4k { "4K " } else { "" };
+        if e.row.server_id.is_none_or(|id| id < 0) {
+            let section = if service == "Radarr" {
+                "/radarr"
+            } else {
+                "/sonarr"
+            };
+            if self
+                .settings
+                .get(section)
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            {
+                tracing::warn!("No {service} server configured, skipping request processing");
+            } else {
+                tracing::warn!("There is no default {tier}{service} server configured. Did you set any of your {tier}{service} servers as default?");
             }
-            if let Err(err) = self.send_to_radarr_inner(e).await {
-                tracing::warn!("Failed to send movie request to Radarr due to connection or configuration error, marking status as FAILED: {err:#}");
-                let media = match e.row.media_id {
-                    Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
-                    None => None,
-                };
-                if let Some(media) = media {
-                    e.row.status = FAILED;
-                    self.save(e).await?;
-                    self.send_request_notification(e, media, Kind::MediaFailed);
+            return Ok(false);
+        }
+        let Some(media_id) = e.row.media_id else {
+            return Ok(false);
+        };
+        let Some(media) = self.state.db.media_by_ids(&[media_id], true).await?.pop() else {
+            return Ok(false);
+        };
+        let four = e.row.is4k;
+        let tv = e.row.request_type == "tv";
+        let available = if tv {
+            !e.row.seasons.is_empty()
+                && e.row.seasons.iter().all(|requested| {
+                    media.seasons.iter().any(|s| {
+                        s.season_number == requested.season_number
+                            && (if four { s.status4k } else { s.status }) == M_AVAILABLE
+                    })
+                })
+        } else {
+            status_of(&media, four) == M_AVAILABLE
+        };
+        if available {
+            tracing::warn!("Media already exists, marking request as COMPLETED");
+            e.row.status = COMPLETED;
+            if tv {
+                for season in &mut e.row.seasons {
+                    season.status = COMPLETED;
                 }
             }
-            Ok(())
+            self.save(e).await?;
+            return Ok(true);
+        }
+        tracing::warn!(
+            "The {tier}{service} server for request {} no longer exists, marking status as FAILED",
+            e.row.id
+        );
+        if e.row.status != FAILED {
+            e.row.status = FAILED;
+            self.save(e).await?;
+            self.send_request_notification(e, media, Kind::MediaFailed);
+        }
+        Ok(false)
+    }
+
+    /// `sendToRadarr`: whether the request was completed, and so notified,
+    /// on the way.
+    fn send_to_radarr<'a>(&'a self, e: &'a mut Entity) -> Boxed<'a, Result<bool>> {
+        Box::pin(async move {
+            if e.row.status != APPROVED || e.row.request_type != "movie" {
+                return Ok(false);
+            }
+            let err = match self.send_to_radarr_inner(e).await {
+                Ok(completed) => return Ok(completed),
+                Err(err) => err,
+            };
+            tracing::warn!("Failed to send movie request to Radarr due to connection or configuration error, marking status as FAILED: {err:#}");
+            let media = match e.row.media_id {
+                Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
+                None => None,
+            };
+            if let Some(media) = media {
+                e.row.status = FAILED;
+                self.save(e).await?;
+                self.send_request_notification(e, media, Kind::MediaFailed);
+            }
+            Ok(false)
         })
     }
 
-    async fn send_to_radarr_inner(&self, e: &mut Entity) -> Result<()> {
+    async fn send_to_radarr_inner(&self, e: &mut Entity) -> Result<bool> {
         if self
             .settings
             .get("/radarr")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty)
         {
-            tracing::info!("No Radarr server configured, skipping request processing");
-            return Ok(());
+            return self.unresolved_server(e, "Radarr").await;
         }
         let Some((server, overrides)) = self.pick_server("/radarr", e) else {
-            tracing::warn!("There is no default Radarr server configured.");
-            return Ok(());
+            return self.unresolved_server(e, "Radarr").await;
         };
         let mut root = server
             .get("activeDirectory")
@@ -614,13 +690,13 @@ impl Lc {
         let media_id = e.row.media_id.context("media data not found")?;
         let Some(media) = self.state.db.media_by_ids(&[media_id], true).await?.pop() else {
             tracing::error!("Media data not found");
-            return Ok(());
+            return Ok(false);
         };
         if status_of(&media, e.row.is4k) == M_AVAILABLE {
             tracing::warn!("Media already exists, marking request as COMPLETED");
             e.row.status = COMPLETED;
             self.save(e).await?;
-            return Ok(());
+            return Ok(true);
         }
         let tmdb_id = e.media.as_ref().map_or(media.tmdb_id, |m| m.tmdb_id);
         let movie = self.state.tmdb.movie(tmdb_id, &self.main_locale()).await?;
@@ -679,7 +755,7 @@ impl Lc {
             }
         });
         tracing::info!("Sent request to Radarr");
-        Ok(())
+        Ok(false)
     }
 
     /// The `.then` of an add: the media row learns its server, id and slug.
@@ -703,25 +779,28 @@ impl Lc {
         Ok(())
     }
 
-    /// `sendToSonarr`.
-    fn send_to_sonarr<'a>(&'a self, e: &'a mut Entity) -> Boxed<'a, Result<()>> {
+    /// `sendToSonarr`: whether the request was completed, and so notified,
+    /// on the way.
+    fn send_to_sonarr<'a>(&'a self, e: &'a mut Entity) -> Boxed<'a, Result<bool>> {
         Box::pin(async move {
             if e.row.status != APPROVED || e.row.request_type != "tv" {
-                return Ok(());
+                return Ok(false);
             }
-            if let Err(err) = self.send_to_sonarr_inner(e).await {
-                tracing::warn!("Failed to send series request to Sonarr due to connection or configuration error, marking status as FAILED: {err:#}");
-                let media = match e.row.media_id {
-                    Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
-                    None => None,
-                };
-                if let Some(media) = media {
-                    e.row.status = FAILED;
-                    self.mark_failed_quietly(e.row.id).await?;
-                    self.send_request_notification(e, media, Kind::MediaFailed);
-                }
+            let err = match self.send_to_sonarr_inner(e).await {
+                Ok(completed) => return Ok(completed),
+                Err(err) => err,
+            };
+            tracing::warn!("Failed to send series request to Sonarr due to connection or configuration error, marking status as FAILED: {err:#}");
+            let media = match e.row.media_id {
+                Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
+                None => None,
+            };
+            if let Some(media) = media {
+                e.row.status = FAILED;
+                self.mark_failed_quietly(e.row.id).await?;
+                self.send_request_notification(e, media, Kind::MediaFailed);
             }
-            Ok(())
+            Ok(false)
         })
     }
 
@@ -737,15 +816,19 @@ impl Lc {
         Ok(())
     }
 
-    async fn send_to_sonarr_inner(&self, e: &mut Entity) -> Result<()> {
+    async fn send_to_sonarr_inner(&self, e: &mut Entity) -> Result<bool> {
         if self
             .settings
             .get("/sonarr")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty)
         {
-            tracing::warn!("No Sonarr server configured, skipping request processing");
-            return Ok(());
+            return self.unresolved_server(e, "Sonarr").await;
+        }
+        // Before the media: a request without a server is neither completed
+        // nor looked up in Sonarr.
+        if self.pick_server("/sonarr", e).is_none() {
+            return self.unresolved_server(e, "Sonarr").await;
         }
         let db = &self.state.db;
         let media_id = e.row.media_id.context("Media data not found")?;
@@ -770,7 +853,7 @@ impl Lc {
                 episode.status = COMPLETED;
             }
             self.save(e).await?;
-            return Ok(());
+            return Ok(true);
         }
         let series = self
             .state
@@ -808,8 +891,7 @@ impl Lc {
         };
         let anime = crate::routes::tv::is_anime(&series);
         let Some((server, overrides)) = self.pick_server("/sonarr", e) else {
-            tracing::warn!("There is no default Sonarr server configured.");
-            return Ok(());
+            return self.unresolved_server(e, "Sonarr").await;
         };
         let field = |k: &str| server.get(k).cloned().unwrap_or(Value::Null);
         let anime_or = |anime_key: &str, key: &str| {
@@ -908,7 +990,7 @@ impl Lc {
         };
         self.spawn_series_add(e.clone(), server, options, media, timeout);
         tracing::info!("Sent request to Sonarr");
-        Ok(())
+        Ok(false)
     }
 
     /// The background `addSeries` of `sendToSonarr` and what follows it.
@@ -1864,6 +1946,88 @@ mod tests {
             format!("{} and 1 more episode", "x".repeat(EXTRA_MAX)),
             "one more"
         );
+    }
+
+    /// The request hooks over `db`, with these settings; the directory to
+    /// remove afterwards.
+    fn hooks(db: &Db, tag: &str, settings: Value) -> Result<(Lc, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-lifecycle-{tag}-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let lc = Lc {
+            state: Arc::new(AppState::for_tests(db.clone(), &dir)?),
+            settings: Arc::new(Settings::from_file_value(settings, None)?),
+        };
+        Ok((lc, dir))
+    }
+
+    // Ported from seerr-team/seerr#3461.
+    #[tokio::test]
+    async fn a_request_whose_server_was_deleted_fails_or_completes() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-deleted-server").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media_request" SET "status" = 2, "serverId" = 7 WHERE "id" = 1"#,
+                r#"UPDATE "season_request" SET "status" = 2 WHERE "requestId" = 1"#,
+            ],
+        )
+        .await?;
+        let (lc, dir) = hooks(db, "deleted-server", serde_json::json!({"sonarr": []}))?;
+        let request = r#"SELECT "status" FROM "media_request" WHERE "id" = 1"#;
+
+        let mut e = lc.load(1).await?.context("request 1")?;
+        lc.after_update(&mut e).await;
+        assert_eq!(ints(db, request).await?, [FAILED], "nothing to send it to");
+
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media_request" SET "status" = 2 WHERE "id" = 1"#,
+                r#"UPDATE "season" SET "status" = 5 WHERE "mediaId" = 1"#,
+            ],
+        )
+        .await?;
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            1399,
+            "en",
+            serde_json::json!({"name": "Show", "first_air_date": "2011-04-17"}),
+        );
+        let mut e = lc.load(1).await?.context("request 1")?;
+        lc.after_update(&mut e).await;
+        assert_eq!(
+            ints(db, request).await?,
+            [COMPLETED],
+            "its season is already available"
+        );
+        let seasons = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
+        assert_eq!(
+            ints(db, seasons).await?,
+            [COMPLETED],
+            "and so is the season"
+        );
+
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "status" = 2, "serverId" = NULL WHERE "id" = 1"#],
+        )
+        .await?;
+        let mut e = lc.load(1).await?.context("request 1")?;
+        lc.after_update(&mut e).await;
+        assert_eq!(
+            ints(db, request).await?,
+            [APPROVED],
+            "without a server of its own it waits for a default"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]

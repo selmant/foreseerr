@@ -1697,6 +1697,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Er is iets misgegaan tijdens het wissen van de mediagegevens.",
   "components.ManageSlideOver.removemediaerror": "Er is iets misgegaan tijdens het wissen van de media.",
   "components.RequestList.RequestItem.removemediaerror": "Er is iets misgegaan tijdens het verwijderen van de media.",
+  "components.RequestModal.noSeasonsAvailable": "Alle geselecteerde seizoenen zijn al aangevraagd of beschikbaar.",
   "components.Settings.SettingsAbout.versionCheckDisabled": "Versiecontrole uitgeschakeld",
   "components.Settings.SettingsMain.versionCheck": "Versiecontrole",
   "components.Settings.SettingsMain.versionCheckTip": "Automatisch controleren op nieuwe versies op GitHub.",

@@ -2946,6 +2946,9 @@ pub struct MediaRow {
     pub rating_key: Option<String>,
     /// `ratingKey4k`.
     pub rating_key4k: Option<String>,
+    /// `plexRatingKeys`: every Plex rating key the scans saw for the
+    /// title, stored as a JSON array; `None` when never recorded.
+    pub plex_rating_keys: Option<Vec<String>>,
     /// `jellyfinMediaId`.
     pub jellyfin_media_id: Option<String>,
     /// `jellyfinMediaId4k`.
@@ -2957,7 +2960,7 @@ pub struct MediaRow {
 const MEDIA_COLUMNS_SQLITE: &str = r#"m."id", m."mediaType", m."tmdbId", m."tvdbId", m."imdbId", m."status", m."status4k",
     m."createdAt", m."updatedAt", m."lastSeasonChange", m."mediaAddedAt", m."serviceId", m."serviceId4k",
     m."externalServiceId", m."externalServiceId4k", m."externalServiceSlug", m."externalServiceSlug4k",
-    m."ratingKey", m."ratingKey4k", m."jellyfinMediaId", m."jellyfinMediaId4k""#;
+    m."ratingKey", m."ratingKey4k", m."plexRatingKeys", m."jellyfinMediaId", m."jellyfinMediaId4k""#;
 
 const MEDIA_COLUMNS_PG: &str = r#"m."id"::bigint AS "id", m."mediaType", m."tmdbId"::bigint AS "tmdbId", m."tvdbId"::bigint AS "tvdbId", m."imdbId",
     m."status"::bigint AS "status", m."status4k"::bigint AS "status4k",
@@ -2967,7 +2970,7 @@ const MEDIA_COLUMNS_PG: &str = r#"m."id"::bigint AS "id", m."mediaType", m."tmdb
     to_char(m."mediaAddedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "mediaAddedAt",
     m."serviceId"::bigint AS "serviceId", m."serviceId4k"::bigint AS "serviceId4k",
     m."externalServiceId"::bigint AS "externalServiceId", m."externalServiceId4k"::bigint AS "externalServiceId4k",
-    m."externalServiceSlug", m."externalServiceSlug4k", m."ratingKey", m."ratingKey4k", m."jellyfinMediaId", m."jellyfinMediaId4k""#;
+    m."externalServiceSlug", m."externalServiceSlug4k", m."ratingKey", m."ratingKey4k", m."plexRatingKeys", m."jellyfinMediaId", m."jellyfinMediaId4k""#;
 
 /// The page and count statements of `media_list`, with the status
 /// placeholders they expect bound before `take` and `skip`.
@@ -3032,6 +3035,56 @@ impl MediaSql {
     }
 }
 
+/// The `plexRatingKeys` column's transformer (`from`): a JSON array, or
+/// `None` for NULL and anything that doesn't parse as one.
+#[must_use]
+pub fn parse_plex_rating_keys(stored: Option<String>) -> Option<Vec<String>> {
+    serde_json::from_str(&stored?).ok()
+}
+
+/// The transformer's `to`: the array as JSON text.
+#[must_use]
+pub fn store_plex_rating_keys(keys: &[String]) -> String {
+    serde_json::Value::from(keys).to_string()
+}
+
+impl MediaRow {
+    /// `Media.getPlexRatingKeys()`: the stored keys, or else the distinct
+    /// `ratingKey` and `ratingKey4k`.
+    #[must_use]
+    pub fn plex_rating_keys(&self) -> Vec<String> {
+        if let Some(keys) = &self.plex_rating_keys {
+            return keys.clone();
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for key in [&self.rating_key, &self.rating_key4k].into_iter().flatten() {
+            if !key.is_empty() && !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    /// `Media.addPlexRatingKey(ratingKey)`: record a key (keeping the
+    /// fallback keys when none were stored yet); whether the row changed.
+    pub fn add_plex_rating_key(&mut self, key: Option<&str>) -> bool {
+        let Some(key) = key.filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        let mut keys = self.plex_rating_keys();
+        if keys.iter().any(|k| k == key) {
+            if self.plex_rating_keys.is_some() {
+                return false;
+            }
+            self.plex_rating_keys = Some(keys);
+            return true;
+        }
+        keys.push(key.to_owned());
+        self.plex_rating_keys = Some(keys);
+        true
+    }
+}
+
 fn media_from_row<R: Row>(r: &R, sqlite_dates: bool) -> Result<MediaRow>
 where
     for<'a> &'a str: sqlx::ColumnIndex<R>,
@@ -3059,6 +3112,7 @@ where
         external_service_slug4k: r.try_get("externalServiceSlug4k")?,
         rating_key: r.try_get("ratingKey")?,
         rating_key4k: r.try_get("ratingKey4k")?,
+        plex_rating_keys: parse_plex_rating_keys(r.try_get("plexRatingKeys")?),
         jellyfin_media_id: r.try_get("jellyfinMediaId")?,
         jellyfin_media_id4k: r.try_get("jellyfinMediaId4k")?,
         seasons: Vec::new(),

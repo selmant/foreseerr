@@ -1684,6 +1684,7 @@
   "components.RequestList.RequestItem.removemediaerror": "S'ha produït un error en esborrar el suport multimèdia.",
   "components.RequestModal.AdvancedRequester.ignoreQuotaDescription": "Aquesta sol·licitud no comptarà per als límits de quota de l'usuari. Utilitza-la amb precaució.",
   "components.RequestModal.AdvancedRequester.ignoreQuotaTitle": "Ometre de la quota d'usuari",
+  "components.RequestModal.noSeasonsAvailable": "Totes les temporades seleccionades ja s'han sol·licitat o ja estan disponibles.",
   "components.Settings.Notifications.NotificationsGotify.embedPoster": "Pòster incrustat",
   "components.Settings.Notifications.validationWebhookThreadId": "Has de proporcionar un ID de fil de Discord vàlid",
   "hooks.useQuickConnect.errorMessage": "No s'ha pogut iniciar la connexió ràpida. Torna-ho a provar.",

@@ -194,18 +194,49 @@ const fn source_proxy(key: &'static str, base_url: &'static str) -> Proxy {
     }
 }
 
+/// A path segment the image proxy caches: a `[\w.-]` name other than a dot
+/// segment, or a TMDB duotone size such as `w780_filter(duotone,ffffff,bababa)`.
+/// Anything else would only make more cache entries for the same image.
+fn allowed_segment(segment: &str) -> bool {
+    if segment == "." || segment == ".." {
+        return false;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    (!segment.is_empty() && segment.bytes().all(word)) || duotone_size(segment)
+}
+
+/// `w\d+_filter(duotone,RRGGBB,RRGGBB)`, any letter case.
+fn duotone_size(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('w') else {
+        return false;
+    };
+    let after_width = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_width.len() == rest.len() {
+        return false;
+    }
+    let Some(colors) = after_width
+        .to_ascii_lowercase()
+        .strip_prefix("_filter(duotone,")
+        .and_then(|c| c.strip_suffix(')'))
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    let hex = |c: &str| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit());
+    matches!(colors.split_once(','), Some((a, b)) if hex(a) && hex(b))
+}
+
 /// `resolveImageProxyFetch` plus `requestPathForFetch`, for a path made of
-/// plain segments and a search that is empty or starts with `?`.
+/// plain segments and a search that is empty or starts with `?`. TMDB and
+/// TVDB images take no query, so theirs is dropped rather than cached as
+/// another entry.
 fn resolve(source: &str, path_segments: &[&str], search: &str) -> Resolved {
     let image_path = format!("/{}", path_segments.join("/"));
     match source {
-        "tmdb" => Resolved::Fetch(
-            source_proxy("tmdb", "https://image.tmdb.org"),
-            format!("{image_path}{search}"),
-        ),
+        "tmdb" => Resolved::Fetch(source_proxy("tmdb", "https://image.tmdb.org"), image_path),
         "tvdb" => Resolved::Fetch(
             source_proxy("tvdb", "https://artworks.thetvdb.com"),
-            format!("{image_path}{search}"),
+            image_path,
         ),
         "anilist" | "simkl" => {
             let Some((host, rest)) = path_segments.split_first() else {
@@ -248,6 +279,13 @@ async fn image(state: &Arc<AppState>, parts: &Parts) -> Decided {
     if path_segments.is_empty() {
         return Err(super::Fallback::status(404, "No image path."));
     }
+    // Nothing is proxied, or cached, unless image caching is on.
+    let cache_images = state.settings.current().await.is_ok_and(|settings| {
+        settings.get("/main/cacheImages").and_then(Value::as_bool) == Some(true)
+    });
+    if !cache_images {
+        return Ok(error(parts, 404, "Image caching is disabled."));
+    }
     let search = match parts.uri.query() {
         None => String::new(),
         Some(q) if !q.is_empty() && plain_query(q) => format!("?{q}"),
@@ -258,7 +296,18 @@ async fn image(state: &Arc<AppState>, parts: &Parts) -> Decided {
         tracing::error!("Invalid URL for image proxy: {image_path}");
         return Ok(error(parts, 403, "Invalid URL for image proxy."));
     }
-    let (proxy, fetch) = match resolve(source, path_segments, &search) {
+    // One cache entry per image: repeated slashes collapse, and segments
+    // that only spell the same path another way are refused.
+    let path_segments: Vec<&str> = path_segments
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !path_segments.iter().all(|s| allowed_segment(s)) {
+        return Ok(error(parts, 400, "Invalid image path."));
+    }
+    let image_path = format!("/{}", path_segments.join("/"));
+    let (proxy, fetch) = match resolve(source, &path_segments, &search) {
         Resolved::Fetch(proxy, fetch) => (proxy, fetch),
         Resolved::Unsupported => {
             tracing::error!("Unsupported image type: {image_path} ({source})");
@@ -483,9 +532,17 @@ mod tests {
             resolve("tmdb", &["t", "p", "w500", "a.jpg"], "?x=1"),
             Resolved::Fetch(
                 source_proxy("tmdb", "https://image.tmdb.org"),
-                String::from("/t/p/w500/a.jpg?x=1")
+                String::from("/t/p/w500/a.jpg")
             ),
-            "tmdb keeps the path"
+            "tmdb keeps the path, not the query"
+        );
+        assert_eq!(
+            resolve("anilist", &["s4.anilist.co", "file", "a.png"], "?x=1"),
+            Resolved::Fetch(
+                source_proxy("anilist", ""),
+                String::from("https://s4.anilist.co/file/a.png?x=1")
+            ),
+            "anilist keeps its query"
         );
         assert_eq!(
             resolve("anilist", &["s4.anilist.co", "file", "a.png"], ""),
@@ -541,6 +598,38 @@ mod tests {
         assert_eq!(plain_segments("tmdb/a%2Fb.jpg"), None, "encoded");
         assert!(plain_query("a=1&b=%20"), "query");
         assert!(!plain_query("a=\"x\""), "quote");
+    }
+
+    #[test]
+    fn cached_segments() {
+        assert!(allowed_segment("w600_and_h900_bestv2"), "a size");
+        assert!(allowed_segment("s4.anilist.co"), "a host");
+        assert!(allowed_segment("bx16498-73IhOXpJZiMF.jpg"), "a file");
+        assert!(
+            allowed_segment("w780_filter(duotone,ffffff,bababa)"),
+            "duotone"
+        );
+        assert!(
+            allowed_segment("w1280_filter(duotone,032541,01B4E4)"),
+            "duotone, upper case"
+        );
+        assert!(!allowed_segment("."), "dot");
+        assert!(!allowed_segment(".."), "dot dot");
+        assert!(!allowed_segment(""), "empty");
+        assert!(!allowed_segment("a;b"), "punctuation");
+        assert!(!allowed_segment("a(b)"), "parentheses");
+        assert!(
+            !allowed_segment("w780_filter(duotone,ffffff,bababa"),
+            "unclosed duotone"
+        );
+        assert!(
+            !allowed_segment("w_filter(duotone,ffffff,bababa)"),
+            "duotone without a width"
+        );
+        assert!(
+            !allowed_segment("w780_filter(duotone,fffff,bababa)"),
+            "short color"
+        );
     }
 
     #[test]

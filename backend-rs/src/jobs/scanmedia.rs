@@ -327,12 +327,24 @@ pub fn apply_movie(existing: &MediaRow, o: &MovieOpts, defer: bool) -> (MediaRow
         }
     }
     if let Some(key) = non_empty(o.rating_key.as_ref()) {
-        let field = if k {
-            &mut m.rating_key4k
+        let previous = if k {
+            m.rating_key4k.clone()
         } else {
-            &mut m.rating_key
+            m.rating_key.clone()
         };
-        changed |= set_if_differs(field, key);
+        if previous.as_ref() != Some(key) {
+            // The key it replaces stays recorded: a show split across
+            // libraries keeps one per library.
+            m.add_plex_rating_key(previous.as_deref());
+            let field = if k {
+                &mut m.rating_key4k
+            } else {
+                &mut m.rating_key
+            };
+            *field = Some(key.clone());
+            changed = true;
+        }
+        changed |= m.add_plex_rating_key(Some(key));
     }
     if let Some(id) = non_empty(o.jellyfin_media_id.as_ref()) {
         let field = if k {
@@ -448,6 +460,7 @@ pub fn new_movie(tmdb_id: i64, o: &MovieOpts, enable4k: bool) -> Option<MediaRow
     if non_empty(o.rating_key.as_ref()).is_some() {
         m.rating_key = pick(!k, &o.rating_key);
         m.rating_key4k = pick(k && enable4k, &o.rating_key);
+        m.add_plex_rating_key(o.rating_key.as_deref());
     }
     if non_empty(o.jellyfin_media_id.as_ref()).is_some() {
         m.jellyfin_media_id = pick(!k, &o.jellyfin_media_id);
@@ -535,7 +548,13 @@ pub fn apply_show(
     for season in scanned {
         let (episodes, episodes4k) = counted(season);
         if episodes > 0 {
-            if let Some(key) = &o.rating_key {
+            if let Some(key) = o
+                .rating_key
+                .as_ref()
+                .filter(|k| m.rating_key.as_ref() != Some(*k))
+            {
+                let previous = m.rating_key.clone();
+                m.add_plex_rating_key(previous.as_deref());
                 m.rating_key = Some(key.clone());
             }
             if let Some(id) = &o.jellyfin_media_id {
@@ -543,7 +562,13 @@ pub fn apply_show(
             }
         }
         if episodes4k > 0 && enable4k {
-            if let Some(key) = &o.rating_key {
+            if let Some(key) = o
+                .rating_key
+                .as_ref()
+                .filter(|k| m.rating_key4k.as_ref() != Some(*k))
+            {
+                let previous = m.rating_key4k.clone();
+                m.add_plex_rating_key(previous.as_deref());
                 m.rating_key4k = Some(key.clone());
             }
             if let Some(id) = &o.jellyfin_media_id {
@@ -588,6 +613,7 @@ pub fn apply_show(
             });
         }
     }
+    m.add_plex_rating_key(o.rating_key.as_deref());
     let more_standard =
         available_count(&m.seasons, false).saturating_sub(available_count(&media.seasons, false));
     let more_4k =
@@ -689,6 +715,7 @@ pub fn new_show(
         o.external_service_id,
         o.external_service_slug.as_ref(),
     );
+    m.add_plex_rating_key(o.rating_key.as_deref());
     m.seasons = seasons;
     m
 }
@@ -779,6 +806,7 @@ pub async fn insert_media(db: &Db, m: &MediaRow) -> Result<i64> {
         "externalServiceSlug4k",
         "ratingKey",
         "ratingKey4k",
+        "plexRatingKeys",
         "jellyfinMediaId",
         "jellyfinMediaId4k",
     ];
@@ -797,6 +825,11 @@ pub async fn insert_media(db: &Db, m: &MediaRow) -> Result<i64> {
         Bind::OptText(m.external_service_slug4k.clone()),
         Bind::OptText(m.rating_key.clone()),
         Bind::OptText(m.rating_key4k.clone()),
+        Bind::OptText(
+            m.plex_rating_keys
+                .as_deref()
+                .map(crate::db::store_plex_rating_keys),
+        ),
         Bind::OptText(m.jellyfin_media_id.clone()),
         Bind::OptText(m.jellyfin_media_id4k.clone()),
     ];
@@ -1481,6 +1514,9 @@ mod tests {
         existing.rating_key = Some(String::from("1"));
         let mut o = MovieOpts::new("M");
         o.rating_key = Some(String::from("1"));
+        let (recorded, changed) = apply_movie(&existing, &o, false);
+        assert!(changed, "the key isn't recorded yet");
+        existing = recorded;
         let (_, changed) = apply_movie(&existing, &o, false);
         assert!(!changed, "same key");
         o.media_added_at = Some(0);
@@ -1498,5 +1534,153 @@ mod tests {
             Some((UNKNOWN, UNKNOWN, None, None)),
             "4K without 4K servers"
         );
+    }
+
+    #[test]
+    fn plex_rating_keys_fall_back_and_dedupe() {
+        let mut m = MediaRow {
+            rating_key: Some(String::from("a")),
+            rating_key4k: Some(String::from("a")),
+            ..MediaRow::default()
+        };
+        assert_eq!(m.plex_rating_keys(), ["a"], "the deep-link keys, once");
+        assert!(!m.add_plex_rating_key(None), "no key");
+        assert!(!m.add_plex_rating_key(Some("")), "an empty key");
+        assert!(m.add_plex_rating_key(Some("a")), "the fallback is stored");
+        assert_eq!(m.plex_rating_keys, Some(vec![String::from("a")]));
+        assert!(!m.add_plex_rating_key(Some("a")), "already stored");
+        assert!(m.add_plex_rating_key(Some("b")), "a new key");
+        assert_eq!(m.plex_rating_keys(), ["a", "b"], "appended");
+        m.plex_rating_keys = Some(Vec::new());
+        assert!(
+            m.plex_rating_keys().is_empty(),
+            "stored keys win over the fallback, even none"
+        );
+        let parse = |s: Option<&str>| crate::db::parse_plex_rating_keys(s.map(str::to_owned));
+        assert_eq!(
+            parse(Some(r#"["x","y"]"#)),
+            Some(vec![String::from("x"), String::from("y")])
+        );
+        assert_eq!(parse(Some("{}")), None, "not an array");
+        assert_eq!(parse(Some("nope")), None, "not JSON");
+        assert_eq!(parse(None), None, "NULL");
+        assert_eq!(
+            crate::db::store_plex_rating_keys(&[String::from("x")]),
+            r#"["x"]"#
+        );
+    }
+
+    #[test]
+    fn plex_scans_record_every_rating_key() {
+        // A show split across a 1080p and a 4K library (one Sonarr, so
+        // both count as standard): each library's scan keeps the other's key.
+        let media = MediaRow {
+            rating_key: Some(String::from("hd")),
+            ..show(
+                vec![season(1, AVAILABLE, UNKNOWN), season(2, UNKNOWN, UNKNOWN)],
+                PARTIAL,
+            )
+        };
+        let plex = |key: &str| ShowOpts {
+            rating_key: Some(key.to_owned()),
+            ..ShowOpts::default()
+        };
+        let update = apply_show(&media, &[scanned(2, 10, 10)], &plex("uhd"), false, 0, false);
+        assert_eq!(
+            update.after.rating_key.as_deref(),
+            Some("uhd"),
+            "the last scan links"
+        );
+        assert_eq!(update.after.plex_rating_keys(), ["hd", "uhd"], "both kept");
+        let again = apply_show(
+            &update.after,
+            &[scanned(1, 10, 10)],
+            &plex("hd"),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(
+            again.after.plex_rating_keys(),
+            ["hd", "uhd"],
+            "no duplicates"
+        );
+        let arr = apply_show(
+            &again.after,
+            &[scanned(1, 10, 10)],
+            &ShowOpts::default(),
+            false,
+            0,
+            false,
+        );
+        assert_eq!(
+            arr.after.plex_rating_keys, again.after.plex_rating_keys,
+            "an *arr scan has no key"
+        );
+        let created = new_show(9, None, &[scanned(1, 10, 0)], &plex("new"), false);
+        assert_eq!(
+            (created.rating_key, created.plex_rating_keys),
+            (None, Some(vec![String::from("new")])),
+            "a new show records its key even without episodes"
+        );
+
+        // A 4K version of a movie in another library.
+        let movie = MediaRow {
+            rating_key: Some(String::from("m1")),
+            ..movie(AVAILABLE)
+        };
+        let mut uhd = MovieOpts::new("M");
+        uhd.is4k = true;
+        uhd.rating_key = Some(String::from("m2"));
+        let (m, changed) = apply_movie(&movie, &uhd, false);
+        assert!(changed, "a new key");
+        assert_eq!(m.rating_key4k.as_deref(), Some("m2"), "the 4K link");
+        assert_eq!(m.plex_rating_keys(), ["m1", "m2"], "both recorded");
+        let (_, changed) = apply_movie(&m, &uhd, false);
+        assert!(!changed, "nothing new");
+        let created = new_movie(3, &uhd, true);
+        assert_eq!(
+            created.and_then(|m| m.plex_rating_keys),
+            Some(vec![String::from("m2")]),
+            "a new movie records its key"
+        );
+    }
+
+    #[tokio::test]
+    async fn plex_rating_keys_round_trip() -> Result<()> {
+        let scratch = scratch::sqlite("scanmedia-plex-keys").await?;
+        let db = &scratch.db;
+        let row = MediaRow {
+            media_type: String::from("tv"),
+            tmdb_id: 300,
+            status: 1,
+            status4k: 1,
+            rating_key: Some(String::from("b")),
+            plex_rating_keys: Some(vec![String::from("a"), String::from("b")]),
+            ..MediaRow::default()
+        };
+        insert_media(db, &row).await?;
+        let stored = find_media(db, 300, "tv").await?.context("stored")?;
+        assert_eq!(stored.plex_rating_keys, row.plex_rating_keys, "read back");
+        let none = MediaRow {
+            tmdb_id: 301,
+            plex_rating_keys: None,
+            ..row.clone()
+        };
+        insert_media(db, &none).await?;
+        let none = find_media(db, 301, "tv").await?.context("stored")?;
+        assert_eq!(none.plex_rating_keys, None, "NULL");
+        assert_eq!(none.plex_rating_keys(), ["b"], "falls back to ratingKey");
+        db.execute(
+            r#"UPDATE "media" SET "plexRatingKeys" = '{"not":"a list"}' WHERE "tmdbId" = 300"#,
+            &[],
+        )
+        .await?;
+        let garbled = find_media(db, 300, "tv").await?.context("stored")?;
+        assert_eq!(
+            garbled.plex_rating_keys, None,
+            "anything else reads as NULL"
+        );
+        Ok(())
     }
 }

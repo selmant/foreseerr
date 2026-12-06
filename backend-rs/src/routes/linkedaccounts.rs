@@ -12,7 +12,8 @@ use axum::http::Method;
 use serde_json::{Map, Value};
 
 use super::userwrite::{
-    body_object, invalidate_sync_cache, own_or_admin, own_profile, SERVER_EMBY, SERVER_JELLYFIN,
+    body_object, can_modify_user, invalidate_sync_cache, may_modify, own_or_admin, own_profile,
+    SERVER_EMBY, SERVER_JELLYFIN, SETTINGS_FORBIDDEN,
 };
 use super::{Outcome, Ready, Table};
 use crate::db::Bind;
@@ -183,6 +184,9 @@ fn trakt_patch<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
         let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         match try_forward!(patch_actions(ctx, id, viewer.id, "mediaActionsTraktEnabled", 404).await)
         {
             Patched::Answer(outcome) => outcome,
@@ -210,6 +214,9 @@ fn simkl_patch<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
         let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         match try_forward!(patch_actions(ctx, id, viewer.id, "mediaActionsSimklEnabled", 500).await)
         {
             Patched::Answer(outcome) => outcome,
@@ -227,6 +234,9 @@ fn anilist_patch<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
         let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         match try_forward!(
             patch_actions(ctx, id, viewer.id, "mediaActionsAnilistEnabled", 404).await
         ) {
@@ -270,7 +280,10 @@ fn trakt_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
-        try_forward!(own_or_admin(ctx, id));
+        let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         if jellyfin_trakt(ctx) {
             return ctx.json_with(
                 409,
@@ -305,7 +318,10 @@ fn anilist_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
-        try_forward!(own_or_admin(ctx, id));
+        let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         let cleared = clear_settings(
             ctx,
             id,
@@ -334,7 +350,10 @@ fn simkl_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
-        try_forward!(own_or_admin(ctx, id));
+        let viewer = try_forward!(own_or_admin(ctx, id));
+        if !try_forward!(may_modify(ctx, id, viewer).await) {
+            return ctx.json_with(403, &message(SETTINGS_FORBIDDEN));
+        }
         match crate::simklapi::stored_refresh_token(&ctx.state.db, id).await {
             Ok(Some(refresh_token)) => revoke_simkl(ctx, &refresh_token).await,
             Ok(None) => {}
@@ -396,12 +415,13 @@ async fn revoke_simkl(ctx: &Ready<'_>, refresh_token: &str) {
 async fn unlink_target(
     ctx: &Ready<'_>,
     id: i64,
+    viewer: &crate::auth::CurrentUser,
 ) -> Result<Result<Map<String, Value>, Outcome>, String> {
     let rows = ctx
         .state
         .db
         .rows(
-            r#"SELECT CAST("id" AS BIGINT) AS "id", "email", "password", CAST("userType" AS BIGINT) AS "userType", CAST("plexId" AS BIGINT) AS "plexId", "plexUsername", "jellyfinUserId", "jellyfinUsername" FROM "user" WHERE "id" = ?1"#,
+            r#"SELECT CAST("id" AS BIGINT) AS "id", "email", "password", CAST("userType" AS BIGINT) AS "userType", CAST("permissions" AS BIGINT) AS "permissions", CAST("plexId" AS BIGINT) AS "plexId", "plexUsername", "jellyfinUserId", "jellyfinUsername" FROM "user" WHERE "id" = ?1"#,
             &[Bind::Int(id)],
         )
         .await
@@ -414,6 +434,10 @@ async fn unlink_target(
             400,
             &message("Cannot unlink media server accounts for the primary administrator."),
         )));
+    }
+    let permissions = row.get("permissions").and_then(Value::as_i64).unwrap_or(0);
+    if !can_modify_user(id, permissions, viewer) {
+        return Ok(Err(ctx.json_with(403, &message(SETTINGS_FORBIDDEN))));
     }
     let filled = |k: &str| {
         row.get(k)
@@ -469,7 +493,7 @@ fn plex_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
-        try_forward!(own_or_admin(ctx, id));
+        let viewer = try_forward!(own_or_admin(ctx, id));
         if ctx
             .settings
             .get("/main/mediaServerType")
@@ -478,7 +502,7 @@ fn plex_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         {
             return ctx.json_with(500, &message("Plex login is disabled"));
         }
-        let row = match try_forward!(unlink_target(ctx, id).await) {
+        let row = match try_forward!(unlink_target(ctx, id, viewer).await) {
             Ok(row) => row,
             Err(outcome) => return outcome,
         };
@@ -491,7 +515,7 @@ fn jellyfin_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         let id = try_forward!(linked_id(ctx));
-        try_forward!(own_or_admin(ctx, id));
+        let viewer = try_forward!(own_or_admin(ctx, id));
         let server = ctx
             .settings
             .get("/main/mediaServerType")
@@ -499,7 +523,7 @@ fn jellyfin_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         if server != Some(SERVER_JELLYFIN) && server != Some(SERVER_EMBY) {
             return ctx.json_with(500, &message("Jellyfin/Emby login is disabled"));
         }
-        let row = match try_forward!(unlink_target(ctx, id).await) {
+        let row = match try_forward!(unlink_target(ctx, id, viewer).await) {
             Ok(row) => row,
             Err(outcome) => return outcome,
         };

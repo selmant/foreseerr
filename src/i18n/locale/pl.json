@@ -1705,6 +1705,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Wystąpił błąd podczas czyszczenia danych multimediów.",
   "components.ManageSlideOver.removemediaerror": "Wystąpił błąd podczas usuwania multimediów.",
   "components.RequestList.RequestItem.removemediaerror": "Wystąpił błąd podczas usuwania multimedia.",
+  "components.RequestModal.noSeasonsAvailable": "Wszystkie wybrane sezony zostały już poproszone lub są dostępne.",
   "components.Settings.Notifications.NotificationsGotify.embedPoster": "Dołącz plakat",
   "components.Settings.Notifications.NotificationsNtfy.tags": "Tagi",
   "components.Settings.Notifications.NotificationsNtfy.tagsPlaceholder": "oczy,ostrzeżenie",

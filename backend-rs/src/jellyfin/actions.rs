@@ -143,6 +143,12 @@ pub async fn episodes(
     Ok(items(&body, false)?
         .into_iter()
         .filter(|item| item.get("LocationType").and_then(Value::as_str) != Some("Virtual"))
+        // Some servers answer with other seasons' episodes as well.
+        .filter(|item| {
+            item.get("SeasonId")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id.is_empty() || id == season_id)
+        })
         .collect())
 }
 

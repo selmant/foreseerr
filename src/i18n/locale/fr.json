@@ -1702,6 +1702,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Une erreur s'est produite lors de l'effacement des données du média.",
   "components.ManageSlideOver.removemediaerror": "Une erreur s'est produite lors de la suppression du média.",
   "components.RequestList.RequestItem.removemediaerror": "Une erreur s'est produite lors de la suppression du média.",
+  "components.RequestModal.noSeasonsAvailable": "Toutes les saisons sélectionnées sont déjà demandées ou disponibles.",
   "components.Settings.Notifications.NotificationsGotify.embedPoster": "Intégrer l'affiche",
   "components.Settings.jellyfinSyncFailedConnectionError": "Impossible de joindre le serveur {mediaServerName}. Vérifiez qu'il est en cours d'exécution et accessible depuis Foreseerr.",
   "components.Settings.toastPlexSyncFailure": "Échec de la synchronisation des bibliothèques Plex.",

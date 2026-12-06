@@ -53,7 +53,7 @@ pub(super) struct Draft(Vec<(String, Option<Value>)>);
 pub(super) type Column = (&'static str, bool, bool);
 
 /// `Media`'s columns in declaration order.
-pub(super) const MEDIA_COLUMNS: [Column; 21] = [
+pub(super) const MEDIA_COLUMNS: [Column; 22] = [
     ("id", false, true),
     ("mediaType", false, false),
     ("tmdbId", false, false),
@@ -73,6 +73,7 @@ pub(super) const MEDIA_COLUMNS: [Column; 21] = [
     ("externalServiceSlug4k", true, false),
     ("ratingKey", true, false),
     ("ratingKey4k", true, false),
+    ("plexRatingKeys", true, false),
     ("jellyfinMediaId", true, false),
     ("jellyfinMediaId4k", true, false),
 ];

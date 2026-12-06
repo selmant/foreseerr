@@ -33,7 +33,7 @@ import type { RequestResultsResponse } from '@shared/interfaces/api/requestInter
 import type { MovieDetails } from '@shared/models/Movie';
 import type { TvDetails } from '@shared/models/Tv';
 import axios from 'axios';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useInView } from 'react-intersection-observer';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import { Link } from 'react-router';
@@ -331,6 +331,10 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     NonFunctionProperties<MediaRequest>
   >(`/api/v1/request/${request.id}`, {
     fallbackData: request,
+    // The list already brought this row; only a download needs polling.
+    revalidateOnMount: false,
+    revalidateOnFocus: false,
+    revalidateOnReconnect: false,
     refreshInterval: refreshIntervalHelper(
       {
         downloadStatus: request.media.downloadStatus,
@@ -339,6 +343,10 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
       15000
     ),
   });
+
+  useEffect(() => {
+    void revalidate(request, false);
+  }, [request, revalidate]);
 
   const [isRetrying, setRetrying] = useState(false);
   const [updatingType, setUpdatingType] = useState<
@@ -390,6 +398,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     try {
       const result = await axios.post(`/api/v1/request/${request.id}/retry`);
       revalidate(result.data);
+      revalidateList();
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
         autoDismiss: true,

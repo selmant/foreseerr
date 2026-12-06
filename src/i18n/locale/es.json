@@ -1691,6 +1691,7 @@
   "components.Settings.SettingsMain.versionCheck": "Comprobación de versión",
   "components.Settings.SettingsMain.versionCheckTip": "Comprobar automáticamente GitHub para buscar nuevas versiones.",
   "components.RequestModal.AdvancedRequester.ignoreQuotaTitle": "Omitir de la cuota de usuario",
+  "components.RequestModal.noSeasonsAvailable": "Todas las temporadas seleccionadas ya han sido pedidas o ya están disponibles.",
   "components.UserProfile.UserSettings.LinkJellyfinQuickConnectModal.subtitle": "Conexión rápida",
   "components.UserProfile.UserSettings.LinkJellyfinQuickConnectModal.title": "Vincular cuenta de {mediaServerName}",
   "components.UserProfile.UserSettings.LinkJellyfinQuickConnectModal.usePassword": "Usar contraseña en su lugar",
