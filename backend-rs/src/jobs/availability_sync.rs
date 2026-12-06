@@ -121,13 +121,19 @@ impl Plex {
         }
     }
 
-    /// `getChildrenMetadata(key)`: `MediaContainer.Metadata`.
+    /// `getChildrenMetadata(key)`: `MediaContainer.Metadata`. Plex leaves
+    /// `Metadata` out of an empty container, so that is an empty list;
+    /// `None` is a `Metadata` that isn't a list, which says nothing.
     async fn children(&self, key: &str) -> Result<Option<Vec<Value>>, CallError> {
         let body = self
             .get(&format!("/library/metadata/{key}/children"))
             .await?;
         match body.get("MediaContainer") {
-            Some(Value::Object(c)) => Ok(c.get("Metadata").and_then(Value::as_array).cloned()),
+            Some(Value::Object(c)) => Ok(match c.get("Metadata") {
+                None => Some(Vec::new()),
+                Some(Value::Array(items)) => Some(items.clone()),
+                Some(_) => None,
+            }),
             _ => Err(CallError {
                 not_found: false,
                 message: String::from("Metadata is missing"),
@@ -1047,8 +1053,23 @@ impl Sync<'_> {
         };
         self.plex_metadata.insert(key.to_owned(), item);
         if media.media_type == "tv" {
-            let children = self.plex_children(key).await?;
-            self.plex_seasons.insert(key.to_owned(), children);
+            // Plex just confirmed the title, so a failed or unusable season
+            // listing (even a 404) leaves it unverified, never missing.
+            match plex.children(key).await {
+                Ok(Some(children)) => {
+                    self.plex_seasons.insert(key.to_owned(), children);
+                }
+                Ok(None) => return Ok(Probe::Error),
+                Err(e) => {
+                    tracing::debug!(
+                        label = "AvailabilitySync",
+                        error_message = %e.message,
+                        "Failure listing the Plex seasons of rating key {key} [TMDB ID {}].",
+                        media.tmdb_id
+                    );
+                    return Ok(Probe::Error);
+                }
+            }
         }
         Ok(Probe::Exists)
     }

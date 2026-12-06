@@ -18,7 +18,6 @@ use crate::jobs::syncutil::Tx;
 use crate::lifecycle::{Entity, Lc, APPROVED, COMPLETED, FAILED, PENDING};
 
 /// `MediaStatus` values.
-pub(super) const M_PENDING: i64 = 2;
 pub(super) const M_PARTIAL: i64 = 4;
 pub(super) const M_AVAILABLE: i64 = 5;
 pub(super) const M_DELETED: i64 = 7;
@@ -438,8 +437,8 @@ async fn before_update(lc: &Lc, edit: &MediaEdit) -> Result<Vec<SeasonRow>> {
 }
 
 /// `completePendingRequests`: the pending requests of a title that turned
-/// available are done, seasons and all. Not approved, which would send
-/// them to Radarr or Sonarr.
+/// available are done, seasons and selected episodes and all. Not
+/// approved, which would send them to Radarr or Sonarr.
 async fn complete_pending(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
     let pending = load_requests(
         lc,
@@ -449,9 +448,16 @@ async fn complete_pending(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
     )
     .await?;
     for mut entity in pending {
+        // Declined or approved since the selection: no longer ours to close.
+        if entity.row.status != PENDING {
+            continue;
+        }
         entity.row.status = COMPLETED;
         for season in &mut entity.row.seasons {
             season.status = COMPLETED;
+        }
+        for episode in &mut entity.row.episodes {
+            episode.status = COMPLETED;
         }
         lc.save(&mut entity).await?;
     }
@@ -461,9 +467,12 @@ async fn complete_pending(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
 /// `afterUpdate`.
 async fn after_update(lc: &Lc, edit: &MediaEdit, db_seasons: &[SeasonRow]) {
     // After the write, so the request hooks read the media as available.
+    // Upstream only looks at pending → available; a title that got there
+    // through processing or partly available would keep its pending
+    // requests open forever, so any turn to available counts.
     for four_k in [false, true] {
         if status_of(&edit.after, four_k) == M_AVAILABLE
-            && status_of(&edit.before, four_k) == M_PENDING
+            && status_of(&edit.before, four_k) != M_AVAILABLE
         {
             if let Err(e) = complete_pending(lc, edit.after.id, four_k).await {
                 tracing::error!(
@@ -649,6 +658,9 @@ mod tests {
 
     use crate::dbtx::scratch::{self, ints, PENDING_SEASON_ONE};
 
+    /// `MediaStatus.PENDING`.
+    const M_PENDING: i64 = 2;
+
     #[test]
     fn only_a_full_reset_clears_the_plex_keys() {
         let keys = Some(vec![String::from("a"), String::from("b")]);
@@ -828,6 +840,30 @@ mod tests {
         );
         let seasons = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
         assert_eq!(ints(db, seasons).await?, [COMPLETED], "with its season");
+
+        // Through partly available rather than straight from pending.
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media_request" SET "status" = 1 WHERE "id" = 1"#,
+                r#"UPDATE "season_request" SET "status" = 1 WHERE "requestId" = 1"#,
+                r#"UPDATE "media" SET "status" = 4 WHERE "id" = 1"#,
+            ],
+        )
+        .await?;
+        let media = db
+            .media_by_ids(&[1], true)
+            .await?
+            .pop()
+            .context("media 1")?;
+        let mut edit = MediaEdit::new(media);
+        edit.after.status = M_AVAILABLE;
+        save(&lc, &mut edit).await?;
+        assert_eq!(
+            ints(db, request).await?,
+            [COMPLETED],
+            "partly available to available"
+        );
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
