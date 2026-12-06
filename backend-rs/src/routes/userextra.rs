@@ -270,6 +270,23 @@ pub(super) fn push_subscription_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let id = try_forward!(super::params::path_int(ctx, 2));
         try_forward!(own_or_admin(ctx, id));
         let endpoint = try_forward!(endpoint(ctx));
+        let viewer = try_forward!(ctx.authenticated(0));
+        if !try_forward!(super::userwrite::may_modify(ctx, id, viewer).await) {
+            // Only an existing subscription is refused; a missing one is 204.
+            let exists = try_db!(
+                ctx.state
+                    .db
+                    .scalar(
+                        r#"SELECT COUNT(*) FROM "user_push_subscription" WHERE "userId" = ?1 AND "endpoint" = ?2"#,
+                        &[Bind::Int(id), Bind::Text(endpoint.clone())],
+                    )
+                    .await
+            );
+            if exists == 0 {
+                return Ready::no_content();
+            }
+            return ctx.error(403, super::userwrite::SETTINGS_FORBIDDEN);
+        }
         let removed = ctx
             .state
             .db

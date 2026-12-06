@@ -84,6 +84,43 @@ pub(super) const fn can_make_permissions_change(permissions: i64, viewer: &Curre
     !(permissions & ADMIN != 0 && viewer.id != 1)
 }
 
+/// `canModifyUser`: an admin's account, settings and linked accounts are
+/// only the owner's and that admin's own to change, not every
+/// `MANAGE_USERS` holder's.
+pub(super) const fn can_modify_user(
+    target_id: i64,
+    target_permissions: i64,
+    viewer: &CurrentUser,
+) -> bool {
+    target_permissions & ADMIN == 0 || viewer.id == 1 || viewer.id == target_id
+}
+
+/// [`can_modify_user`] for a target the route hasn't loaded; a missing user
+/// passes, so the route's own "not found" answer still comes first.
+pub(super) async fn may_modify(
+    ctx: &Ready<'_>,
+    target_id: i64,
+    viewer: &CurrentUser,
+) -> Result<bool, String> {
+    if viewer.id == 1 || viewer.id == target_id {
+        return Ok(true);
+    }
+    let permissions = ctx
+        .state
+        .db
+        .scalar(
+            r#"SELECT CAST(COALESCE((SELECT "permissions" FROM "user" WHERE "id" = ?1), 0) AS BIGINT)"#,
+            &[Bind::Int(target_id)],
+        )
+        .await
+        .map_err(|e| format!("database: {e:#}"))?;
+    Ok(can_modify_user(target_id, permissions, viewer))
+}
+
+/// The 403 message of the settings routes [`can_modify_user`] guards.
+pub(super) const SETTINGS_FORBIDDEN: &str =
+    "You do not have permission to modify this user's settings.";
+
 /// `isOwnProfileOrAdmin()`.
 pub(super) fn own_or_admin<'a>(
     ctx: &'a Ready<'_>,
@@ -455,7 +492,13 @@ fn bulk_update<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let mut users = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(loaded) = try_db!(ctx.state.db.user_record(id).await) {
-                users.push(loaded);
+                // Never the viewer's own permissions, nor another admin's
+                // unless the owner asks.
+                if loaded.0.id != viewer.id
+                    && can_modify_user(loaded.0.id, loaded.0.permissions, viewer)
+                {
+                    users.push(loaded);
+                }
             }
         }
         // By id; Node answers in the order the database returns them.
@@ -526,6 +569,13 @@ fn update<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Err(outcome) => return outcome,
         };
         if user.id == 1 && viewer.id != 1 {
+            return ctx.error(403, "You do not have permission to modify this user");
+        }
+        // No one changes their own permissions here, and only the owner
+        // changes another admin.
+        if !can_modify_user(user.id, user.permissions, viewer)
+            || (viewer.id == user.id && permissions.is_some_and(|p| p != user.permissions))
+        {
             return ctx.error(403, "You do not have permission to modify this user");
         }
         if !can_make_permissions_change(permissions.unwrap_or(0), viewer) {
@@ -1169,6 +1219,24 @@ mod tests {
         );
         assert!(has_permission(2, MANAGE_USERS), "admin has everything");
         assert!(!has_permission(32, MANAGE_USERS), "missing bit");
+        // Ported from seerr-team/seerr's admin-account advisory fix.
+        assert!(
+            !can_modify_user(7, ADMIN, &viewer(5)),
+            "another admin is the owner's to change"
+        );
+        assert!(
+            !can_modify_user(7, ADMIN | MANAGE_USERS, &viewer(5)),
+            "admin with more bits"
+        );
+        assert!(can_modify_user(7, ADMIN, &viewer(1)), "the owner may");
+        assert!(
+            can_modify_user(7, ADMIN, &viewer(7)),
+            "the admin themselves"
+        );
+        assert!(
+            can_modify_user(7, MANAGE_USERS, &viewer(5)),
+            "a non-admin is anyone's with Manage Users"
+        );
     }
 
     #[test]

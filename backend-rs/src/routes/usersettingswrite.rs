@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use super::draft::fail_on_err;
 use super::userwrite::{
-    body_object, can_make_permissions_change, check_fields, flag, has_permission, int, load_user,
-    own_or_admin, text, Kind, ADMIN, MANAGE_USERS, USER_TYPE_PLEX,
+    body_object, can_make_permissions_change, can_modify_user, check_fields, flag, has_permission,
+    int, load_user, may_modify, own_or_admin, text, Kind, ADMIN, MANAGE_USERS, USER_TYPE_PLEX,
 };
 use super::{Outcome, Ready, Table};
 use crate::db::{Bind, Db, UserRecord, UserSettingsRecord};
@@ -194,7 +194,7 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(loaded) => loaded,
             Err(outcome) => return outcome,
         };
-        if user.id == 1 && viewer.id != 1 {
+        if (user.id == 1 && viewer.id != 1) || !can_modify_user(user.id, user.permissions, viewer) {
             return ctx.error(403, OWNER_ONLY);
         }
         if !has_permission(user.permissions, MANAGE_USERS) && viewer.id != user.id {
@@ -566,7 +566,10 @@ fn permissions<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(loaded) => loaded,
             Err(outcome) => return outcome,
         };
-        if user.id == 1 || viewer.id == user.id {
+        if user.id == 1
+            || viewer.id == user.id
+            || !can_modify_user(user.id, user.permissions, viewer)
+        {
             return ctx.error(403, "You do not have permission to modify this user");
         }
         if !can_make_permissions_change(permissions, viewer) {
@@ -666,7 +669,7 @@ fn notifications<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(loaded) => loaded,
             Err(outcome) => return outcome,
         };
-        if user.id == 1 && viewer.id != 1 {
+        if (user.id == 1 && viewer.id != 1) || !can_modify_user(user.id, user.permissions, viewer) {
             return ctx.error(403, OWNER_ONLY);
         }
         let out = match settings.as_ref() {
@@ -844,7 +847,7 @@ fn discover<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         if exists == 0 {
             return ctx.error(404, "User not found.");
         }
-        if id == 1 && viewer.id != 1 {
+        if (id == 1 && viewer.id != 1) || !try_forward!(may_modify(ctx, id, viewer).await) {
             return ctx.error(403, OWNER_ONLY);
         }
         let Some(parsed) = typeorm::parse_filter_defaults(body) else {
