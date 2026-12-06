@@ -915,9 +915,10 @@ pub(super) fn tv_genre<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     by_genre(ctx, true)
 }
 
-/// `/discover/movies/studio/{id}` and `/discover/tv/network/{id}`: a plain
-/// client, so no region preferences. The studio goes to TMDB as written
-/// in the path; the network as `Number()` reads it.
+/// `/discover/movies/studio/{id}` and `/discover/tv/network/{id}`, with the
+/// viewer's region and original language like the other discover lists.
+/// The studio goes to TMDB as written in the path; the network as
+/// `Number()` reads it.
 fn by_company<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
     Box::pin(async move {
         let (lookup, message, key) = if tv {
@@ -947,7 +948,7 @@ fn by_company<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
             Ok(entity) => entity,
             Err(e) => return finish(ctx, Err(Fail::Error(format!("{e:#}"))), message),
         };
-        let mut options = plain_options(&pre, true);
+        let mut options = plain_options(&pre, false);
         options.company_or_network = Some(id.to_string());
         let source = Source::Discover {
             tv,
