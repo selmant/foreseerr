@@ -23,9 +23,11 @@ const HEAD: &str = concat!(
     "<meta http-equiv=\"x-ua-compatible\" content=\"ie=edge\">",
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
     "<meta name=\"format-detection\" content=\"telephone=no, date=no, address=no, email=no\">",
+    "<meta name=\"color-scheme\" content=\"light only\">",
+    "<meta name=\"supported-color-schemes\" content=\"light only\">",
     "<style>.title:hover * {\ntext-decoration: underline;\n}\n@media only screen and (max-width:600px) {\ntable {\nfont-size: 20px !important;\nwidth: 100% !important;\n}\n}</style></head>",
 );
-const WRAP_OPEN: &str = "<div style=\"display: block; background-color: #111827; padding: 2.5rem 0;\"><table style=\"margin: 0 auto; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, Oxygen, Ubuntu, Cantarell, &quot;Helvetica Neue&quot;, Arial, sans-serif; color: #fff; font-size: 16px; width: 26rem;\">";
+const WRAP_OPEN: &str = "<div bgcolor=\"#111827\" style=\"display: block; background-color: #111827; padding: 2.5rem 0;\"><table bgcolor=\"#111827\" style=\"margin: 0 auto; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, Oxygen, Ubuntu, Cantarell, &quot;Helvetica Neue&quot;, Arial, sans-serif; color: #fff; font-size: 16px; width: 26rem;\">";
 const WRAP_CLOSE: &str = "</table></div>";
 const BUTTON: &str = "padding: 0.2rem; font-weight: 500; text-align: center; border-radius: 10px; background-color: rgb(99,102,241); color: #fff; display: block; border: 1px solid rgba(255,255,255,0.2);";
 const LOGO_STYLE: &str =
@@ -208,15 +210,13 @@ pub struct MediaRequestMail {
 /// `media-request`.
 #[must_use]
 pub fn media_request(frame: &Frame, m: &MediaRequestMail) -> Rendered {
-    let image = m.image_url.as_deref().unwrap_or("undefined");
     let href = m
         .action_url
         .as_deref()
         .map(|u| format!(" href=\"{}\"", escape(u)))
         .unwrap_or_default();
     let mut rows = format!("{PARAGRAPH}{}{PARAGRAPH_END}", escape(&m.body));
-    push(&mut rows, format_args!("<tr><td><div style=\"box-sizing: border-box; margin: 1.5rem 0 0; width: 100%; color: #fff; border-radius: .75rem; padding: 1rem; border: 1px solid rgb(100,100,100); background: linear-gradient(135deg, rgba(17,24,39,0.47) 0%, rgb(17,24,39) 75%), url({}) center 25%/cover\"><table style=\"color: #fff; width: 100%;\"><tr><td style=\"vertical-align: top;\"><a{href} style=\"display: block; max-width: 20rem; color: #fff; font-weight: 700; text-decoration: none; margin: 0 1rem 0.25rem 0; font-size: 1.3em; line-height: 1.25em; margin-bottom: 5px;\" class=\"title\">{}</a><div style=\"overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d1d5db; font-size: .975em; line-height: 1.45em; padding-top: .25rem; padding-bottom: .25rem;\"><span style=\"display: block;\"><b style=\"color: #9ca3af; font-weight: 700;\">Requested By&nbsp;</b>{}</span>",
-        escape(image),
+    push(&mut rows, format_args!("<tr><td><div bgcolor=\"#111827\" style=\"box-sizing: border-box; margin: 1.5rem 0 0; width: 100%; color: #fff; border-radius: .75rem; padding: 1rem; border: 1px solid rgb(100,100,100); background-color: #111827;\"><table bgcolor=\"#111827\" style=\"color: #fff; width: 100%; background-color: #111827;\"><tr><td style=\"vertical-align: top;\"><a{href} style=\"display: block; max-width: 20rem; color: #fff; font-weight: 700; text-decoration: none; margin: 0 1rem 0.25rem 0; font-size: 1.3em; line-height: 1.25em; margin-bottom: 5px;\" class=\"title\">{}</a><div style=\"overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d1d5db; font-size: .975em; line-height: 1.45em; padding-top: .25rem; padding-bottom: .25rem;\"><span style=\"display: block;\"><b style=\"color: #9ca3af; font-weight: 700;\">Requested By&nbsp;</b>{}</span>",
         escape(&m.media_name),
         escape(&unlink(&m.requested_by))));
     for (name, value) in &m.extra {
