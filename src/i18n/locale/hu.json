@@ -1699,6 +1699,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Hiba történt a médiaadatok törlése közben.",
   "components.ManageSlideOver.removemediaerror": "A média eltávolítása közben hiba történt.",
   "components.RequestList.RequestItem.removemediaerror": "A média eltávolítása közben hiba történt.",
+  "components.RequestModal.noSeasonsAvailable": "Az összes kiválasztott évad már korábban kérve vagy elérhető.",
   "components.Settings.SettingsAbout.versionCheckDisabled": "Verzióellenőrzés kikapcsolva",
   "components.Settings.SettingsMain.versionCheck": "Verzióellenőrzés",
   "components.Settings.SettingsMain.versionCheckTip": "Új verziók elérhetőségének automatikus ellenőrizése a GitHubon.",

@@ -1702,6 +1702,7 @@
   "components.ManageSlideOver.clearmediadataerror": "Något gick fel när mediadatan rensades.",
   "components.ManageSlideOver.removemediaerror": "Något gick fel när median togs bort.",
   "components.RequestList.RequestItem.removemediaerror": "Något gick fel när median togs bort.",
+  "components.RequestModal.noSeasonsAvailable": "Alla valda säsonger är begärda eller tillgängliga redan.",
   "components.Settings.Notifications.NotificationsGotify.embedPoster": "Inkludera affisch",
   "components.Settings.jellyfinSyncFailedConnectionError": "Det gick inte att nå servern {mediaServerName}. Kontrollera att den körs och kan nås från Foreseerr.",
   "components.Settings.toastPlexSyncFailure": "Misslyckades med att synkronisera Plex-bibliotek.",
