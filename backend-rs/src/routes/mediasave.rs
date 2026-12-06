@@ -2,9 +2,9 @@
 //!
 //! The writes `TypeORM` computes (new seasons inserted, changed columns
 //! updated with `updatedAt`) wrapped in `MediaSubscriber`'s `beforeUpdate`
-//! and `afterUpdate`. Those approve pending requests when a title becomes
-//! available and complete the approved or failed ones whose titles or
-//! seasons are now available or deleted; the request saves go through
+//! and `afterUpdate`. Those complete pending requests when a title becomes
+//! available, and the approved or failed ones whose titles or seasons are
+//! now available or deleted; the request saves go through
 //! `crate::lifecycle`, which runs the request hooks and notifications.
 
 use std::sync::Arc;
@@ -410,21 +410,9 @@ async fn load_requests(
     Ok(out)
 }
 
-/// `beforeUpdate`: approve the pending requests of a title that turned
-/// available, then the seasons as stored, which `afterUpdate` compares
+/// `beforeUpdate`: the seasons as stored, which `afterUpdate` compares
 /// against.
 async fn before_update(lc: &Lc, edit: &MediaEdit) -> Result<Vec<SeasonRow>> {
-    for four_k in [false, true] {
-        if status_of(&edit.after, four_k) == M_AVAILABLE
-            && status_of(&edit.before, four_k) == M_PENDING
-        {
-            if let Err(e) = approve_children(lc, edit.after.id, four_k).await {
-                tracing::error!(
-                    "Error while updating child request status in beforeUpdate subscriber: {e:#}"
-                );
-            }
-        }
-    }
     Ok(lc
         .state
         .db
@@ -435,19 +423,41 @@ async fn before_update(lc: &Lc, edit: &MediaEdit) -> Result<Vec<SeasonRow>> {
         .unwrap_or_default())
 }
 
-/// `updateChildRequestStatus`.
-async fn approve_children(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
-    for mut entity in load_requests(lc, media_id, "", Vec::new()).await? {
-        if entity.row.is4k == four_k && entity.row.status == PENDING {
-            entity.row.status = APPROVED;
-            lc.save(&mut entity).await?;
+/// `completePendingRequests`: the pending requests of a title that turned
+/// available are done, seasons and all. Not approved, which would send
+/// them to Radarr or Sonarr.
+async fn complete_pending(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
+    let pending = load_requests(
+        lc,
+        media_id,
+        r#" AND r."status" = ?2 AND r."is4k" = ?3"#,
+        vec![Bind::Int(PENDING), Bind::Bool(four_k)],
+    )
+    .await?;
+    for mut entity in pending {
+        entity.row.status = COMPLETED;
+        for season in &mut entity.row.seasons {
+            season.status = COMPLETED;
         }
+        lc.save(&mut entity).await?;
     }
     Ok(())
 }
 
 /// `afterUpdate`.
 async fn after_update(lc: &Lc, edit: &MediaEdit, db_seasons: &[SeasonRow]) {
+    // After the write, so the request hooks read the media as available.
+    for four_k in [false, true] {
+        if status_of(&edit.after, four_k) == M_AVAILABLE
+            && status_of(&edit.before, four_k) == M_PENDING
+        {
+            if let Err(e) = complete_pending(lc, edit.after.id, four_k).await {
+                tracing::error!(
+                    "Error while completing pending requests in afterUpdate subscriber: {e:#}"
+                );
+            }
+        }
+    }
     let tv = edit.after.media_type == "tv";
     for four_k in [false, true] {
         let changed = status_of(&edit.after, four_k) != status_of(&edit.before, four_k);
@@ -727,6 +737,53 @@ mod tests {
         assert_eq!(edit.after.rating_key4k.as_deref(), Some("k"), "4k kept");
         let changes = media_changes(&edit.before, &edit.after);
         assert_eq!(changes.len(), 1, "only serviceId changed");
+    }
+
+    // Ported from seerr-team/seerr#3659.
+    #[tokio::test]
+    async fn pending_requests_complete_when_the_title_turns_available() -> Result<()> {
+        let scratch = scratch::sqlite("mediasave-pending").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-mediasave-pending-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let lc = Lc {
+            state: Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?),
+            settings: Arc::new(crate::settings::Settings::from_file_value(
+                serde_json::json!({}),
+                None,
+            )?),
+        };
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            1399,
+            "en",
+            serde_json::json!({"name": "Show", "first_air_date": "2011-04-17"}),
+        );
+        let media = db
+            .media_by_ids(&[1], true)
+            .await?
+            .pop()
+            .context("media 1")?;
+        let mut edit = MediaEdit::new(media);
+        edit.after.status = M_AVAILABLE;
+        edit.set_season_status(1, false, M_AVAILABLE);
+        save(&lc, &mut edit).await?;
+        let request = r#"SELECT "status" FROM "media_request" WHERE "id" = 1"#;
+        assert_eq!(
+            ints(db, request).await?,
+            [COMPLETED],
+            "completed, not approved and sent to Sonarr"
+        );
+        let seasons = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
+        assert_eq!(ints(db, seasons).await?, [COMPLETED], "with its season");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]
