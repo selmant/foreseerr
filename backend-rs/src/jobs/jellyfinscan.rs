@@ -250,7 +250,11 @@ impl JfClient {
             .get("Items")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("filter is missing"))?;
-        Ok(not_virtual(items))
+        // Some servers answer with other seasons' episodes as well.
+        Ok(not_virtual(items)
+            .into_iter()
+            .filter(|i| str_of(i, "SeasonId").is_none_or(|id| id.is_empty() || id == season_id))
+            .collect())
     }
 }
 

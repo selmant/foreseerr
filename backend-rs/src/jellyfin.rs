@@ -661,7 +661,14 @@ impl JellyfinClient {
             .await?;
         match body.get("Items") {
             None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
-            Some(_) => Ok(not_virtual(items_or_empty(&body)?)),
+            // Some servers answer with other seasons' episodes as well.
+            Some(_) => Ok(not_virtual(items_or_empty(&body)?)
+                .into_iter()
+                .filter(|item| {
+                    item.str("SeasonId")
+                        .is_none_or(|id| id.is_empty() || id == season_id)
+                })
+                .collect()),
         }
     }
 
