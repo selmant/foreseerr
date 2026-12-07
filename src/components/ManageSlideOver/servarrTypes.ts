@@ -5,6 +5,8 @@ export type Episode = {
   title: string;
   hasFile: boolean;
   monitored: boolean;
+  /** Sonarr's air date, absent for an episode without one. */
+  airDateUtc?: string;
   queueStatus?: 'downloading' | 'queued' | 'importing' | 'manual-import';
   /** Sonarr 5: when the episode was last grabbed. */
   grabDate?: string;
@@ -67,9 +69,14 @@ export type Release = {
   downloadAllowed: boolean;
   /** Sonarr 5: when the release was grabbed before, and when that failed. */
   history?: { grabbed?: string; failed?: string };
-  /** Sonarr 5: a pack of several seasons, which it won't import itself. */
+  /**
+   * Sonarr 5: a pack of several seasons. Sonarr never grabs one on its own,
+   * but imports every season of one grabbed from here.
+   */
   multiSeason?: boolean;
   seasonNumbers?: number[];
+  /** The TMDB id the indexer announced, when it isn't this title's. */
+  otherTmdbId?: number;
 };
 
 export type ImportCandidate = {
@@ -107,7 +114,10 @@ export type ImportCandidate = {
     | 'executableFile'
     | 'userRejectedExtension'
     | 'unsupportedExtension';
-  /** From a multi-season download: import only to episodes picked for it. */
+  /**
+   * From a multi-season download whose season Sonarr couldn't tell for this
+   * file: import only to episodes picked for it.
+   */
   multiSeason?: boolean;
 };
 
