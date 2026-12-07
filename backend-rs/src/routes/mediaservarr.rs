@@ -105,6 +105,8 @@ pub(super) fn answer(ctx: &Ready<'_>, fail: Fail, _may_forward: bool) -> Outcome
 #[derive(Debug, Clone)]
 pub(super) struct Context {
     pub(super) media_id: i64,
+    /// The title's TMDB id.
+    pub(super) tmdb_id: i64,
     pub(super) is4k: bool,
     pub(super) radarr: bool,
     pub(super) external_id: i64,
@@ -206,6 +208,7 @@ pub(super) async fn resolve(ctx: &Ready<'_>, media_id: i64, is4k: bool) -> Step<
         })?;
     Ok(Context {
         media_id: media.id,
+        tmdb_id: media.tmdb_id,
         is4k,
         radarr,
         external_id,
@@ -500,8 +503,10 @@ fn context_episode(
     Value::Object(e)
 }
 
-/// One release as the search answers it, with its token.
-fn release_json(token: String, release: &Value) -> Value {
+/// One release as the search answers it, with its token. `otherTmdbId` is
+/// the TMDB id the indexer announced for the release when it isn't the
+/// title's (`tmdb_id`): Sonarr 5 (from 5.0.0.3119) and Radarr pass it on.
+fn release_json(token: String, release: &Value, tmdb_id: i64) -> Value {
     let mut out = Map::new();
     out.insert(String::from("token"), Value::from(token));
     put(&mut out, "title", release.get("title").cloned());
@@ -529,6 +534,7 @@ fn release_json(token: String, release: &Value) -> Value {
     );
     put(&mut out, "rejectionDetails", rejection_details(release));
     put(&mut out, "history", release_history(release));
+    put(&mut out, "otherTmdbId", other_tmdb_id(release, tmdb_id));
     if truthy(release.get("multiSeason")) {
         out.insert(String::from("multiSeason"), Value::Bool(true));
         put(
@@ -541,6 +547,16 @@ fn release_json(token: String, release: &Value) -> Value {
         );
     }
     Value::Object(out)
+}
+
+/// The release's announced TMDB id, when there is one and it isn't
+/// `tmdb_id`. Indexers that announce none send 0.
+fn other_tmdb_id(release: &Value, tmdb_id: i64) -> Option<Value> {
+    release
+        .get("tmdbId")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0 && *id != tmdb_id)
+        .map(Value::from)
 }
 
 /// Sonarr 5's typed rejections (`{ message, code, type }`), text fields
@@ -715,7 +731,7 @@ async fn search(ctx: &Ready<'_>, id: i64, is4k: bool, target: Target, user_id: i
             let mut token = c.token(user_id, "release", release.clone());
             token.episode_id = episode_id;
             token.season_number = season_number;
-            release_json(servarrtokens::issue(token, 1500), release)
+            release_json(servarrtokens::issue(token, 1500), release, c.tmdb_id)
         })
         .collect();
     let mut out = Map::new();
@@ -1092,19 +1108,19 @@ mod tests {
     fn release_details() {
         let release = json!({
             "title": "Show.S01-S02", "rejected": true, "multiSeason": true, "seasonNumbers": [1, 2],
-            "rejections": ["Multi-season releases are not supported"],
+            "rejections": ["Multi-season release, not grabbed automatically. Grab it from interactive search to import all seasons"],
             "rejectionDetails": [
-                {"message": "Multi-season releases are not supported", "code": "multiSeason", "type": "permanent"},
+                {"message": "Multi-season release, not grabbed automatically. Grab it from interactive search to import all seasons", "code": "multiSeason", "type": "permanent"},
                 {"code": "noMessage"},
                 {"message": "Blocklisted", "code": 3}
             ],
             "history": {"grabbed": "2026-10-30T10:00:00Z", "failed": null}
         });
-        let out = release_json(String::from("tok"), &release);
+        let out = release_json(String::from("tok"), &release, 1);
         assert_eq!(
             out.get("rejectionDetails"),
             Some(&json!([
-                {"message": "Multi-season releases are not supported", "code": "multiSeason", "type": "permanent"},
+                {"message": "Multi-season release, not grabbed automatically. Grab it from interactive search to import all seasons", "code": "multiSeason", "type": "permanent"},
                 {"message": "Blocklisted"}
             ])),
             "text fields of the typed rejections"
@@ -1116,9 +1132,23 @@ mod tests {
         );
         assert_eq!(out.get("multiSeason"), Some(&json!(true)));
         assert_eq!(out.get("seasonNumbers"), Some(&json!([1, 2])));
+        assert!(out.get("otherTmdbId").is_none(), "no TMDB id announced");
+        let tmdb = |id: Value| {
+            release_json(
+                String::from("tok"),
+                &json!({"title": "t", "tmdbId": id}),
+                1396,
+            )
+            .get("otherTmdbId")
+            .cloned()
+        };
+        assert_eq!(tmdb(json!(1399)), Some(json!(1399)), "another title");
+        assert_eq!(tmdb(json!(1396)), None, "this title");
+        assert_eq!(tmdb(json!(0)), None, "none announced");
         let v4 = release_json(
             String::from("tok"),
             &json!({"title": "t", "rejections": ["x"], "seasonNumbers": [1, 2], "history": {}}),
+            1,
         );
         assert_eq!(
             v4,
@@ -1151,7 +1181,7 @@ mod tests {
             "manual import"
         );
         let release = json!({"title": "t", "rejected": false});
-        let out = release_json(String::from("tok"), &release);
+        let out = release_json(String::from("tok"), &release, 1);
         assert_eq!(
             out,
             json!({"token": "tok", "title": "t", "rejections": []}),
