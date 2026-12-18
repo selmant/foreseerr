@@ -14,6 +14,7 @@ pub mod authcommon;
 pub mod authjellyfin;
 pub mod authplex;
 pub mod authreset;
+pub mod authsilo;
 pub mod autorequest;
 pub mod bettertrakt;
 pub mod blocklist;
@@ -78,6 +79,7 @@ pub mod settings_main;
 pub mod settings_notify;
 mod settings_util;
 pub mod settingswrite;
+pub mod silosettings;
 pub mod simkldiscover;
 mod simklunconfigured;
 mod sonarrstorage;
@@ -145,6 +147,8 @@ const TABLES: &[&Table] = &[
     mappingsettings::ROUTES,
     plexsettings::ROUTES,
     jellyfinsettings::ROUTES,
+    silosettings::ROUTES,
+    authsilo::ROUTES,
     mediawrite::ROUTES,
     mediaservarr::ROUTES,
     interventions::ROUTES,
@@ -379,7 +383,7 @@ const ROUTES: [(&str, Native); 75] = [
 ];
 
 /// Admin routes that return one section of settings.json as it is.
-const SETTINGS_SECTIONS: [(&str, &str); 18] = [
+const SETTINGS_SECTIONS: [(&str, &str); 19] = [
     ("/api/v1/settings/network", "/network"),
     ("/api/v1/settings/plex/library", "/plex/libraries"),
     ("/api/v1/settings/jellyfin/library", "/jellyfin/libraries"),
@@ -389,6 +393,7 @@ const SETTINGS_SECTIONS: [(&str, &str); 18] = [
     ),
     ("/api/v1/settings/plex", "/plex"),
     ("/api/v1/settings/jellyfin", "/jellyfin"),
+    ("/api/v1/settings/silo/library", "/silo/libraries"),
     ("/api/v1/settings/tautulli", "/tautulli"),
     ("/api/v1/settings/radarr", "/radarr"),
     ("/api/v1/settings/sonarr", "/sonarr"),

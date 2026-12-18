@@ -340,8 +340,14 @@ components:
         jellyfinAuthToken:
           type: string
           readOnly: true
+        siloUsername:
+          type: string
+          nullable: true
+          description: The linked Silo account's username (Foreseerr).
+          readOnly: true
         userType:
           type: integer
+          description: 1 Plex, 2 local, 3 Jellyfin, 4 Emby, 5 Silo
           example: 1
           readOnly: true
         permissions:
@@ -563,6 +569,7 @@ components:
           example: true
         mediaServerType:
           type: number
+          description: 1 Plex, 2 Jellyfin, 3 Emby, 4 not configured, 5 Silo
           example: 1
         newPlexLogin:
           type: boolean
@@ -848,6 +855,59 @@ components:
           items:
             $ref: '#/components/schemas/JellyfinLibrary'
         serverID:
+          type: string
+          readOnly: true
+    SiloLibrary:
+      type: object
+      properties:
+        id:
+          type: string
+          example: '1'
+        name:
+          type: string
+          example: Movies
+        enabled:
+          type: boolean
+          example: false
+        type:
+          type: string
+          enum: [movie, show]
+        lastScan:
+          type: number
+      required:
+        - id
+        - name
+        - enabled
+    SiloSettings:
+      type: object
+      properties:
+        name:
+          type: string
+          example: 'Silo'
+          readOnly: true
+        ip:
+          type: string
+          example: '127.0.0.1'
+        port:
+          type: number
+          example: 8090
+        useSsl:
+          type: boolean
+        urlBase:
+          type: string
+          example: ''
+        externalHostname:
+          type: string
+          example: 'https://silo.example.com'
+        apiKey:
+          type: string
+          description: An administrator's Silo API key. Reads answer `********` when one is saved; saving `********` keeps it.
+        libraries:
+          type: array
+          readOnly: true
+          items:
+            $ref: '#/components/schemas/SiloLibrary'
+        serverId:
           type: string
           readOnly: true
     MetadataSettings:
@@ -4802,6 +4862,210 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/JellyfinLibrary'
+  /settings/silo:
+    get:
+      x-foreseerr: true
+      summary: Get Silo settings
+      description: Retrieves the current Silo settings, with the API key masked.
+      tags:
+        - settings
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiloSettings'
+    post:
+      x-foreseerr: true
+      summary: Update Silo settings
+      description: Tests the Silo server and API key with the provided values merged in, then saves them with the server's id and name. The key must belong to an administrator.
+      tags:
+        - settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SiloSettings'
+      responses:
+        '200':
+          description: 'Values were successfully updated'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiloSettings'
+        '401':
+          description: 'The API key was refused'
+        '502':
+          description: 'Silo could not be reached'
+  /settings/silo/library:
+    get:
+      x-foreseerr: true
+      summary: Get Silo libraries
+      description: Returns the saved Silo libraries in a JSON array.
+      tags:
+        - settings
+      responses:
+        '200':
+          description: 'Silo libraries returned'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SiloLibrary'
+  /settings/silo/library/{libraryId}:
+    put:
+      x-foreseerr: true
+      summary: Update a single Silo library
+      description: Enables or disables a single Silo library.
+      tags:
+        - settings
+      parameters:
+        - in: path
+          name: libraryId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - enabled
+              properties:
+                enabled:
+                  type: boolean
+                  example: true
+      responses:
+        '200':
+          description: 'Silo library returned'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiloLibrary'
+        '400':
+          description: 'Invalid request body'
+        '404':
+          description: 'Library does not exist'
+  /settings/silo/library/sync:
+    post:
+      x-foreseerr: true
+      summary: Sync Silo libraries
+      description: Reads the movie, series and mixed libraries from the Silo server. Enabled flags are preserved.
+      tags:
+        - settings
+      responses:
+        '200':
+          description: 'Silo libraries returned'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SiloLibrary'
+        '404':
+          description: 'No libraries found'
+  /settings/silo/users:
+    get:
+      x-foreseerr: true
+      summary: Get Silo users
+      description: Returns the enabled Silo accounts in a JSON array.
+      tags:
+        - settings
+        - users
+      responses:
+        '200':
+          description: Silo users returned
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    username:
+                      type: string
+                    id:
+                      type: string
+                    thumb:
+                      type: string
+                    email:
+                      type: string
+  /settings/silo/sync:
+    get:
+      x-foreseerr: true
+      summary: Get status of full Silo library sync
+      description: Returns sync progress in a JSON object.
+      tags:
+        - settings
+      responses:
+        '200':
+          description: Status of Silo sync
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  running:
+                    type: boolean
+                    example: false
+                  progress:
+                    type: number
+                    example: 0
+                  total:
+                    type: number
+                    example: 100
+                  currentLibrary:
+                    $ref: '#/components/schemas/SiloLibrary'
+                  libraries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SiloLibrary'
+    post:
+      x-foreseerr: true
+      summary: Start full Silo library sync
+      description: Starts or cancels a full Silo library sync and returns the progress.
+      tags:
+        - settings
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cancel:
+                  type: boolean
+                  example: false
+                start:
+                  type: boolean
+                  example: false
+      responses:
+        '200':
+          description: Status of Silo sync
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  running:
+                    type: boolean
+                    example: false
+                  progress:
+                    type: number
+                    example: 0
+                  total:
+                    type: number
+                    example: 100
+                  currentLibrary:
+                    $ref: '#/components/schemas/SiloLibrary'
+                  libraries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SiloLibrary'
   /settings/plex:
     get:
       summary: Get Plex settings
@@ -7536,6 +7800,59 @@ paths:
           description: Quick Connect not authorized or access denied
         '500':
           description: Authentication failed
+  /auth/silo:
+    post:
+      x-foreseerr: true
+      summary: Sign in using a Silo username and password
+      description: |
+        Signs in with a Silo account and sets the session cookie. During setup
+        the hostname fields are required and the account must be a Silo
+        administrator: Foreseerr mints an API key with that session, saves the
+        server, and makes the account the Foreseerr owner. Later sign-ins link
+        to the account and its primary profile, creating a user when new
+        Silo sign-ins are allowed. The Silo session is signed out afterwards.
+      security: []
+      tags:
+        - auth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                hostname:
+                  type: string
+                port:
+                  type: number
+                urlBase:
+                  type: string
+                useSsl:
+                  type: boolean
+                email:
+                  type: string
+              required:
+                - username
+                - password
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          description: Invalid credentials
+        '403':
+          description: Not an administrator during setup, sign-ins of new users disabled, or the password must be changed in Silo first
+        '429':
+          description: Silo is rate limiting sign-ins
+        '502':
+          description: Silo could not be reached
   /auth/local:
     post:
       summary: Sign in using a local account
@@ -7809,6 +8126,39 @@ paths:
                   type: array
                   items:
                     type: string
+      responses:
+        '201':
+          description: A list of the newly created users
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+  /user/import-from-silo:
+    post:
+      x-foreseerr: true
+      summary: Import users from Silo
+      description: |
+        Creates a user for each listed Silo account that isn't linked yet,
+        acting for the account's primary profile.
+
+        Requires the `MANAGE_USERS` permission.
+      tags:
+        - users
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                siloUserIds:
+                  type: array
+                  items:
+                    type: string
+              required:
+                - siloUserIds
       responses:
         '201':
           description: A list of the newly created users

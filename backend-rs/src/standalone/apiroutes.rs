@@ -4,7 +4,7 @@
 use super::fallback::ApiRoute;
 
 /// Every documented route.
-pub(super) static ROUTES: [ApiRoute; 283] = [
+pub(super) static ROUTES: [ApiRoute; 291] = [
     ApiRoute {
         template: "/api/v1/ai/feedback",
         segments: &[Some("api"), Some("v1"), Some("ai"), Some("feedback")],
@@ -128,6 +128,11 @@ pub(super) static ROUTES: [ApiRoute; 283] = [
     ApiRoute {
         template: "/api/v1/auth/reset-password",
         segments: &[Some("api"), Some("v1"), Some("auth"), Some("reset-password")],
+        methods: &[("POST", false)],
+    },
+    ApiRoute {
+        template: "/api/v1/auth/silo",
+        segments: &[Some("api"), Some("v1"), Some("auth"), Some("silo")],
         methods: &[("POST", false)],
     },
     ApiRoute {
@@ -1166,6 +1171,36 @@ pub(super) static ROUTES: [ApiRoute; 283] = [
         methods: &[("GET", true), ("POST", true)],
     },
     ApiRoute {
+        template: "/api/v1/settings/silo/library/sync",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo"), Some("library"), Some("sync")],
+        methods: &[("POST", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/settings/silo/library/{libraryId}",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo"), Some("library"), None],
+        methods: &[("PUT", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/settings/silo/library",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo"), Some("library")],
+        methods: &[("GET", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/settings/silo/sync",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo"), Some("sync")],
+        methods: &[("GET", true), ("POST", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/settings/silo/users",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo"), Some("users")],
+        methods: &[("GET", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/settings/silo",
+        segments: &[Some("api"), Some("v1"), Some("settings"), Some("silo")],
+        methods: &[("GET", true), ("POST", true)],
+    },
+    ApiRoute {
         template: "/api/v1/settings/simkl/actions",
         segments: &[Some("api"), Some("v1"), Some("settings"), Some("simkl"), Some("actions")],
         methods: &[("POST", true)],
@@ -1258,6 +1293,11 @@ pub(super) static ROUTES: [ApiRoute; 283] = [
     ApiRoute {
         template: "/api/v1/user/import-from-plex",
         segments: &[Some("api"), Some("v1"), Some("user"), Some("import-from-plex")],
+        methods: &[("POST", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/user/import-from-silo",
+        segments: &[Some("api"), Some("v1"), Some("user"), Some("import-from-silo")],
         methods: &[("POST", true)],
     },
     ApiRoute {

@@ -46,6 +46,7 @@ section_route!(plex, "/plex");
 section_route!(plex_libraries, "/plex/libraries");
 section_route!(jellyfin_libraries, "/jellyfin/libraries");
 section_route!(jellyfin, "/jellyfin");
+section_route!(silo_libraries, "/silo/libraries");
 section_route!(tautulli, "/tautulli");
 section_route!(radarr, "/radarr");
 section_route!(sonarr, "/sonarr");
@@ -59,13 +60,14 @@ section_route!(webpush, "/notifications/agents/webpush");
 section_route!(gotify, "/notifications/agents/gotify");
 section_route!(ntfy, "/notifications/agents/ntfy");
 
-const SECTION_ROUTES: [(&str, super::Native); 18] = [
+const SECTION_ROUTES: [(&str, super::Native); 19] = [
     ("/network", network),
     ("/plex/libraries", plex_libraries),
     ("/jellyfin/libraries", jellyfin_libraries),
     ("/servarrInterventions", servarr_interventions),
     ("/plex", plex),
     ("/jellyfin", jellyfin),
+    ("/silo/libraries", silo_libraries),
     ("/tautulli", tautulli),
     ("/radarr", radarr),
     ("/sonarr", sonarr),

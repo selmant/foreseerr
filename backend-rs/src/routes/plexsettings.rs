@@ -206,7 +206,7 @@ fn plex_save<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
 }
 
 /// `PUT /settings/{plex,jellyfin}/library/{id}`: toggle one library.
-async fn library_toggle(ctx: &Ready<'_>, server: &str) -> Outcome {
+pub(super) async fn library_toggle(ctx: &Ready<'_>, server: &str) -> Outcome {
     if let Err(why) = admin(ctx) {
         return Outcome::forward(why);
     }

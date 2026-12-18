@@ -43,6 +43,8 @@ pub(super) const ROUTES: &Table = &[
         Method::POST,
         jellyfin_sync,
     ),
+    ("/api/v1/settings/silo/sync", Method::GET, silo_sync_status),
+    ("/api/v1/settings/silo/sync", Method::POST, silo_sync),
     ("/api/v1/settings/cache", Method::GET, cache),
     (
         "/api/v1/settings/cache/images/flush",
@@ -233,10 +235,10 @@ async fn rust_schedule(ctx: &Ready<'_>, body: &Map<String, Value>) -> Outcome {
 /// The Rust full scanner behind `/settings/{server}/sync` when Rust runs
 /// the jobs.
 fn rust_scanner(server: &str) -> &'static Kind {
-    if server == "plex" {
-        &crate::jobs::plexscan::FULL
-    } else {
-        &crate::jobs::jellyfinscan::FULL
+    match server {
+        "plex" => &crate::jobs::plexscan::FULL,
+        "silo" => &crate::jobs::siloscan::FULL,
+        _ => &crate::jobs::jellyfinscan::FULL,
     }
 }
 
@@ -308,6 +310,14 @@ fn jellyfin_sync_status<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
 
 fn jellyfin_sync<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
     Box::pin(std::future::ready(scan_control(ctx, "jellyfin")))
+}
+
+fn silo_sync_status<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
+    Box::pin(std::future::ready(scan_status(ctx, "silo")))
+}
+
+fn silo_sync<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
+    Box::pin(std::future::ready(scan_control(ctx, "silo")))
 }
 
 /// `GET /settings/cache`: the cache, image and DNS statistics, plus the
