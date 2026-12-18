@@ -385,13 +385,15 @@ fn remove_lunasea(settings: &mut Map<String, Value>) {
 
 /// The user's display name as `@AfterLoad` computes it.
 fn display_name(user: &crate::db::UserRecord) -> String {
-    [&user.username, &user.plex_username, &user.jellyfin_username]
-        .into_iter()
-        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-        .map_or_else(
-            || user.email.as_deref().unwrap_or("").to_lowercase(),
-            str::to_owned,
-        )
+    crate::user::display_name(
+        [
+            &user.username,
+            &user.plex_username,
+            &user.jellyfin_username,
+            &user.silo_username,
+        ],
+        &user.email.as_deref().unwrap_or("").to_lowercase(),
+    )
 }
 
 /// 0007: user tags in Radarr and Sonarr renamed to `<id>-<name>`.

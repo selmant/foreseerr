@@ -2123,6 +2123,7 @@ where
         username: r.try_get("username")?,
         plex_username: r.try_get("plexUsername")?,
         jellyfin_username: r.try_get("jellyfinUsername")?,
+        silo_username: r.try_get("siloUsername")?,
         avatar: r
             .try_get::<Option<String>, _>("avatar")?
             .unwrap_or_default(),
@@ -2198,6 +2199,8 @@ pub struct UserProfile {
     pub plex_username: Option<String>,
     /// `user.jellyfinUsername`.
     pub jellyfin_username: Option<String>,
+    /// `user.siloUsername`.
+    pub silo_username: Option<String>,
     /// `user.avatar`.
     pub avatar: String,
     /// `user.permissions` as its bits (`ToInt32`).
@@ -2251,7 +2254,7 @@ pub struct UserSettingsRow {
 /// `relations: { settings: true }` loads it.
 const PROFILE_SQLITE: &str = concat!(
     r#"SELECT u."id" AS "id", u."email" AS "email", u."username" AS "username",
-    u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."avatar" AS "avatar",
+    u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."siloUsername" AS "siloUsername", u."avatar" AS "avatar",
     u."permissions" AS "permissions", u."userType" AS "userType", u."plexId" AS "plexId",
     s."id" AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
     s."streamingRegion" AS "streamingRegion", s."originalLanguage" AS "originalLanguage",
@@ -2271,7 +2274,7 @@ const PROFILE_SQLITE: &str = concat!(
 /// The same for Postgres, with its casts and UTC date formatting.
 const PROFILE_PG: &str = concat!(
     r#"SELECT u."id"::bigint AS "id", u."email" AS "email", u."username" AS "username",
-    u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."avatar" AS "avatar",
+    u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."siloUsername" AS "siloUsername", u."avatar" AS "avatar",
     u."permissions"::bigint AS "permissions", u."userType"::bigint AS "userType", u."plexId"::bigint AS "plexId",
     s."id"::bigint AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
     s."streamingRegion" AS "streamingRegion", s."originalLanguage" AS "originalLanguage",
@@ -2450,6 +2453,10 @@ pub struct UserRecord {
     pub plex_id: Option<i64>,
     /// `jellyfinUserId`.
     pub jellyfin_user_id: Option<String>,
+    /// `siloUsername`.
+    pub silo_username: Option<String>,
+    /// `siloUserId`.
+    pub silo_user_id: Option<String>,
     /// `permissions`.
     pub permissions: i64,
     /// `avatar`.
@@ -2556,14 +2563,14 @@ pub struct UserListQuery {
 }
 
 const USER_COLUMNS_SQLITE: &str = r#"u."id", u."email", u."plexUsername", u."jellyfinUsername", u."username",
-    u."recoveryLinkExpirationDate", u."userType", u."plexId", u."jellyfinUserId", u."permissions", u."avatar",
+    u."recoveryLinkExpirationDate", u."userType", u."plexId", u."jellyfinUserId", u."siloUsername", u."siloUserId", u."permissions", u."avatar",
     u."avatarETag", u."avatarVersion", u."movieQuotaLimit", u."movieQuotaDays", u."tvQuotaLimit", u."tvQuotaDays",
     u."createdAt", u."updatedAt",
     (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount""#;
 
 const USER_COLUMNS_PG: &str = r#"u."id"::bigint AS "id", u."email", u."plexUsername", u."jellyfinUsername", u."username",
     to_char(u."recoveryLinkExpirationDate" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "recoveryLinkExpirationDate",
-    u."userType"::bigint AS "userType", u."plexId"::bigint AS "plexId", u."jellyfinUserId", u."permissions"::bigint AS "permissions", u."avatar",
+    u."userType"::bigint AS "userType", u."plexId"::bigint AS "plexId", u."jellyfinUserId", u."siloUsername", u."siloUserId", u."permissions"::bigint AS "permissions", u."avatar",
     u."avatarETag", u."avatarVersion", u."movieQuotaLimit"::bigint AS "movieQuotaLimit", u."movieQuotaDays"::bigint AS "movieQuotaDays",
     u."tvQuotaLimit"::bigint AS "tvQuotaLimit", u."tvQuotaDays"::bigint AS "tvQuotaDays",
     to_char(u."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
@@ -2601,8 +2608,12 @@ const fn user_sort_key(sort: UserSort) -> &'static str {
         UserSort::DisplayName => {
             r#"CASE WHEN (u."username" IS NULL OR u."username" = '') THEN (
                 CASE WHEN (u."plexUsername" IS NULL OR u."plexUsername" = '') THEN (
-                  CASE WHEN (u."jellyfinUsername" IS NULL OR u."jellyfinUsername" = '') THEN
-                    u."email"
+                  CASE WHEN (u."jellyfinUsername" IS NULL OR u."jellyfinUsername" = '') THEN (
+                    CASE WHEN (u."siloUsername" IS NULL OR u."siloUsername" = '') THEN
+                      u."email"
+                    ELSE
+                      LOWER(u."siloUsername")
+                    END)
                   ELSE
                     LOWER(u."jellyfinUsername")
                   END)
@@ -2632,7 +2643,7 @@ fn user_list_where(query: &UserListQuery, ph: fn(usize) -> String) -> String {
     if query.search.is_some() {
         let p = ph(1);
         parts.push(format!(
-            r#"LOWER(u."username") LIKE {p} OR LOWER(u."email") LIKE {p} OR LOWER(u."plexUsername") LIKE {p} OR LOWER(u."jellyfinUsername") LIKE {p}"#
+            r#"LOWER(u."username") LIKE {p} OR LOWER(u."email") LIKE {p} OR LOWER(u."plexUsername") LIKE {p} OR LOWER(u."jellyfinUsername") LIKE {p} OR LOWER(u."siloUsername") LIKE {p}"#
         ));
     }
     if !query.include_ids.is_empty() {
@@ -2683,6 +2694,8 @@ where
         user_type: r.try_get::<Option<i64>, _>("userType")?.unwrap_or_default(),
         plex_id: r.try_get("plexId")?,
         jellyfin_user_id: r.try_get("jellyfinUserId")?,
+        silo_username: r.try_get("siloUsername")?,
+        silo_user_id: r.try_get("siloUserId")?,
         permissions: permissions_of(r.try_get("permissions")?),
         avatar: r
             .try_get::<Option<String>, _>("avatar")?

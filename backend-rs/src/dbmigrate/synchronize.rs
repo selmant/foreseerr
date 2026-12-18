@@ -216,4 +216,7 @@ pub(super) const STATEMENTS: &[&str] = &[
     "CREATE TABLE \"ai_signal\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"mediaType\" varchar NOT NULL, \"tmdbId\" integer NOT NULL, \"kind\" varchar NOT NULL, \"rating\" integer, \"title\" varchar NOT NULL DEFAULT (''), \"model\" varchar, \"learned\" boolean NOT NULL DEFAULT (0), \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"userId\" integer NOT NULL, CONSTRAINT \"UQ_ai_signal_user_title_kind\" UNIQUE (\"userId\", \"mediaType\", \"tmdbId\", \"kind\"), CONSTRAINT \"FK_ai_signal_user\" FOREIGN KEY (\"userId\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE)",
     "CREATE TABLE \"ai_history_ignore\" (\"userId\" integer NOT NULL, \"mediaType\" varchar NOT NULL, \"tmdbId\" integer NOT NULL, PRIMARY KEY (\"userId\", \"mediaType\", \"tmdbId\"), CONSTRAINT \"FK_ai_history_ignore_user\" FOREIGN KEY (\"userId\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE)",
     "ALTER TABLE \"user_settings\" ADD \"showAdultContent\" boolean",
+    "ALTER TABLE \"user\" ADD \"siloUserId\" varchar",
+    "ALTER TABLE \"user\" ADD \"siloProfileId\" varchar",
+    "ALTER TABLE \"user\" ADD \"siloUsername\" varchar",
 ];

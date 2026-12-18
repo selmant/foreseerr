@@ -184,7 +184,7 @@ async fn adds_plex_rating_keys_to_existing_media() -> Result<()> {
     ] {
         db.execute(sql, &[]).await?;
     }
-    let ran = run(&db, &all).await?;
+    let ran = run(&db, all.get(..=boundary).context("through it")?).await?;
     assert_eq!(ran, ["AddMediaPlexRatingKeys1794666022028"], "only it ran");
     let rows = db
         .rows(
@@ -228,6 +228,55 @@ async fn adds_plex_rating_keys_to_existing_media() -> Result<()> {
         .await?;
     let left = db.scalar(r#"SELECT COUNT(*) FROM "season""#, &[]).await?;
     assert_eq!(left, 0, "the season foreign key still cascades");
+    std::fs::remove_dir_all(&dir).context("cleaning up")?;
+    Ok(())
+}
+
+/// `AddSiloUserColumns1795000000000` adds the Silo account columns to
+/// existing users, empty, next to their Jellyfin links.
+#[tokio::test]
+async fn adds_silo_columns_to_existing_users() -> Result<()> {
+    let (dir, db) = temp_db("silo-users")?;
+    let all = super::migrations(&db);
+    let boundary = all
+        .iter()
+        .position(|m| m.name == "AddSiloUserColumns1795000000000")
+        .context("the migration")?;
+    run(&db, all.get(..boundary).context("earlier migrations")?).await?;
+    db.execute(
+        r#"INSERT INTO "user" ("id", "email", "avatar", "userType", "jellyfinUserId") VALUES (4, 'a@b.c', '/a.png', 3, 'jf-4')"#,
+        &[],
+    )
+    .await?;
+    let ran = run(&db, all.get(..=boundary).context("through it")?).await?;
+    assert_eq!(ran, ["AddSiloUserColumns1795000000000"], "only it ran");
+    db.execute(
+        r#"UPDATE "user" SET "siloUserId" = '2', "siloProfileId" = 'p', "siloUsername" = 'alice' WHERE "id" = 4"#,
+        &[],
+    )
+    .await?;
+    let rows = db
+        .rows(
+            r#"SELECT "jellyfinUserId", "siloUserId", "siloProfileId", "siloUsername" FROM "user""#,
+            &[],
+        )
+        .await?;
+    let row = rows.first().context("the user row")?;
+    assert_eq!(
+        [
+            row.get("jellyfinUserId"),
+            row.get("siloUserId"),
+            row.get("siloProfileId"),
+            row.get("siloUsername")
+        ],
+        [
+            Some(&Value::from("jf-4")),
+            Some(&Value::from("2")),
+            Some(&Value::from("p")),
+            Some(&Value::from("alice"))
+        ],
+        "the Jellyfin link is kept and the Silo columns take values"
+    );
     std::fs::remove_dir_all(&dir).context("cleaning up")?;
     Ok(())
 }

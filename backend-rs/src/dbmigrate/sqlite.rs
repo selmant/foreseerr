@@ -1387,6 +1387,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX \"IDX_7157aad07c73f6a6ae3bbd5ef5\" ON \"media\" (\"tmdbId\") ",
         ],
     },
+    Migration {
+        timestamp: 1_795_000_000_000,
+        name: "AddSiloUserColumns1795000000000",
+        queries: &[
+            "ALTER TABLE \"user\" ADD \"siloUserId\" varchar",
+            "ALTER TABLE \"user\" ADD \"siloProfileId\" varchar",
+            "ALTER TABLE \"user\" ADD \"siloUsername\" varchar",
+        ],
+    },
 ];
 
 /// `SeerrMigration1759769291608` from `server/lib/overseerrMerge.ts`,

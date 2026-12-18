@@ -214,13 +214,15 @@ pub(super) fn flag(v: Option<bool>) -> Value {
 
 /// The user's display name as `@AfterLoad` computed it.
 fn display_name(user: &UserRecord) -> String {
-    [&user.username, &user.plex_username, &user.jellyfin_username]
-        .into_iter()
-        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-        .map_or_else(
-            || user.email.as_deref().unwrap_or("").to_lowercase(),
-            str::to_owned,
-        )
+    crate::user::display_name(
+        [
+            &user.username,
+            &user.plex_username,
+            &user.jellyfin_username,
+            &user.silo_username,
+        ],
+        &user.email.as_deref().unwrap_or("").to_lowercase(),
+    )
 }
 
 /// Load a user with the eager settings, or the 404 Node sends.

@@ -208,6 +208,7 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 .and_then(Value::as_str)
                 .filter(|e| !e.is_empty())
                 .or_else(|| user.jellyfin_username.as_deref().filter(|n| !n.is_empty()))
+                .or_else(|| user.silo_username.as_deref().filter(|n| !n.is_empty()))
                 .map_or_else(|| old_email.clone(), str::to_owned)
         };
         if old_email != email {

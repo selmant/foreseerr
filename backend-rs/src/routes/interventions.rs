@@ -378,10 +378,15 @@ struct ListQuery {
 /// lower-cased email.
 fn display_name(user: &crate::db::UserRecord) -> String {
     let email = user.email.as_deref().unwrap_or("").to_lowercase();
-    [&user.username, &user.plex_username, &user.jellyfin_username]
-        .into_iter()
-        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-        .map_or(email, str::to_owned)
+    crate::user::display_name(
+        [
+            &user.username,
+            &user.plex_username,
+            &user.jellyfin_username,
+            &user.silo_username,
+        ],
+        &email,
+    )
 }
 
 /// `GET /servarr/interventions`.

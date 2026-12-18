@@ -748,4 +748,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         name: "AddMediaPlexRatingKeys1794666034616",
         queries: &["ALTER TABLE \"media\" ADD \"plexRatingKeys\" text"],
     },
+    Migration {
+        timestamp: 1_795_000_000_000,
+        name: "AddSiloUserColumns1795000000000",
+        queries: &[
+            "ALTER TABLE \"user\" ADD \"siloUserId\" character varying",
+            "ALTER TABLE \"user\" ADD \"siloProfileId\" character varying",
+            "ALTER TABLE \"user\" ADD \"siloUsername\" character varying",
+        ],
+    },
 ];

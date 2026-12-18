@@ -27,10 +27,12 @@ pub(super) const PLEX: i64 = 1;
 pub(super) const JELLYFIN: i64 = 2;
 pub(super) const EMBY: i64 = 3;
 pub(super) const NOT_CONFIGURED: i64 = 4;
+pub(super) const SILO: i64 = crate::silo::SERVER_TYPE;
 /// `UserType`.
 pub(super) const USER_PLEX: i64 = 1;
 pub(super) const USER_JELLYFIN: i64 = 3;
 pub(super) const USER_EMBY: i64 = 4;
+pub(super) const USER_SILO: i64 = crate::silo::USER_TYPE;
 
 /// A handler's result: an answer, or why Node has to give it.
 pub(super) type Step = Result<Outcome, super::Fallback>;
@@ -114,12 +116,13 @@ fn first_ip(header: &str) -> Option<String> {
 }
 
 /// The `User` properties `toPublicJSON` prints, in its order.
-const PUBLIC_KEYS: [&str; 15] = [
+const PUBLIC_KEYS: [&str; 16] = [
     "id",
     "email",
     "username",
     "plexUsername",
     "jellyfinUsername",
+    "siloUsername",
     "displayName",
     "avatar",
     "permissions",
@@ -258,11 +261,14 @@ pub(super) struct NewUser {
     pub(super) plex_token: Option<String>,
     pub(super) permissions: i64,
     pub(super) avatar: String,
+    pub(super) silo_user_id: Option<String>,
+    pub(super) silo_profile_id: Option<String>,
+    pub(super) silo_username: Option<String>,
 }
 
 /// Every insertable `user` column other than `id` and the two dates, in
 /// entity order.
-const INSERT_COLUMNS: &str = r#""email", "plexUsername", "jellyfinUsername", "username", "password", "resetPasswordGuid", "recoveryLinkExpirationDate", "userType", "plexId", "jellyfinUserId", "jellyfinDeviceId", "jellyfinAuthToken", "plexToken", "permissions", "avatar", "avatarETag", "avatarVersion", "movieQuotaLimit", "movieQuotaDays", "tvQuotaLimit", "tvQuotaDays""#;
+const INSERT_COLUMNS: &str = r#""email", "plexUsername", "jellyfinUsername", "username", "password", "resetPasswordGuid", "recoveryLinkExpirationDate", "userType", "plexId", "jellyfinUserId", "jellyfinDeviceId", "jellyfinAuthToken", "plexToken", "permissions", "avatar", "avatarETag", "avatarVersion", "movieQuotaLimit", "movieQuotaDays", "tvQuotaLimit", "tvQuotaDays", "siloUserId", "siloProfileId", "siloUsername""#;
 
 impl NewUser {
     /// The INSERT `save()` runs (the email transformer lowercases, and
@@ -288,10 +294,13 @@ impl NewUser {
             text(&self.plex_token),
             Bind::Int(self.permissions),
             Bind::Text(self.avatar.clone()),
+            text(&self.silo_user_id),
+            text(&self.silo_profile_id),
+            text(&self.silo_username),
         ];
-        let values = "?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL, NULL, NULL, NULL";
+        let values = "?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL, NULL, NULL, NULL, ?13, ?14, ?15";
         let (id_column, id_value) = if self.id.is_some() {
-            (r#""id", "#, "?13, ")
+            (r#""id", "#, "?16, ")
         } else {
             ("", "")
         };
@@ -315,6 +324,7 @@ impl NewUser {
         };
         opt("plexUsername", &self.plex_username);
         opt("jellyfinUsername", &self.jellyfin_username);
+        opt("siloUsername", &self.silo_username);
         entity.set("avatar", Value::from(self.avatar.as_str()));
         entity.set("permissions", Value::from(self.permissions));
         entity.set("userType", Value::from(self.user_type));

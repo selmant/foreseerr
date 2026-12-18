@@ -41,6 +41,16 @@ const FILTER_STRING_KEYS: [&str; 22] = [
     "traktRatingLte",
 ];
 
+/// The name a user goes by: the first non-empty of `username`,
+/// `plexUsername`, `jellyfinUsername` and `siloUsername`, else the email.
+#[must_use]
+pub fn display_name(names: [&Option<String>; 4], email: &str) -> String {
+    names
+        .into_iter()
+        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
+        .map_or_else(|| email.to_owned(), str::to_owned)
+}
+
 /// The JSON `/auth/me` sends, or why Node would fail to build it.
 ///
 /// # Errors
@@ -59,11 +69,18 @@ pub fn public_json(user: &UserProfile) -> Result<Value, &'static str> {
         String::from("jellyfinUsername"),
         text(&user.jellyfin_username),
     );
-    // `@AfterLoad`: username || plexUsername || jellyfinUsername || email.
-    let display_name = [&user.username, &user.plex_username, &user.jellyfin_username]
-        .into_iter()
-        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-        .map_or_else(|| email.clone(), str::to_owned);
+    out.insert(String::from("siloUsername"), text(&user.silo_username));
+    // `@AfterLoad`: username || plexUsername || jellyfinUsername ||
+    // siloUsername || email.
+    let display_name = display_name(
+        [
+            &user.username,
+            &user.plex_username,
+            &user.jellyfin_username,
+            &user.silo_username,
+        ],
+        &email,
+    );
     out.insert(String::from("displayName"), Value::from(display_name));
     out.insert(String::from("avatar"), Value::from(user.avatar.as_str()));
     out.insert(String::from("permissions"), Value::from(user.permissions));
@@ -232,10 +249,15 @@ pub fn filtered_json(
     let text = |v: &Option<String>| v.as_deref().map_or(Value::Null, Value::from);
     let number = |v: Option<i64>| v.map_or(Value::Null, Value::from);
     let email = user.email.as_deref().unwrap_or("").to_lowercase();
-    let display_name = [&user.username, &user.plex_username, &user.jellyfin_username]
-        .into_iter()
-        .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-        .map_or_else(|| email.clone(), str::to_owned);
+    let display_name = display_name(
+        [
+            &user.username,
+            &user.plex_username,
+            &user.jellyfin_username,
+            &user.silo_username,
+        ],
+        &email,
+    );
     let mut out = Map::new();
     out.insert(String::from("displayName"), Value::from(display_name));
     out.insert(String::from("warnings"), Value::Array(Vec::new()));
@@ -249,6 +271,7 @@ pub fn filtered_json(
         String::from("jellyfinUsername"),
         text(&user.jellyfin_username),
     );
+    out.insert(String::from("siloUsername"), text(&user.silo_username));
     out.insert(String::from("username"), text(&user.username));
     out.insert(
         String::from("recoveryLinkExpirationDate"),
@@ -259,6 +282,7 @@ pub fn filtered_json(
         out.insert(String::from("plexId"), number(user.plex_id));
     }
     out.insert(String::from("jellyfinUserId"), text(&user.jellyfin_user_id));
+    out.insert(String::from("siloUserId"), text(&user.silo_user_id));
     out.insert(String::from("avatar"), Value::from(user.avatar.as_str()));
     out.insert(String::from("avatarETag"), text(&user.avatar_etag));
     out.insert(String::from("avatarVersion"), text(&user.avatar_version));
@@ -508,7 +532,7 @@ mod tests {
         let json = public_json(&user).unwrap_or_default();
         assert_eq!(
             serde_json::to_string(&json).unwrap_or_default(),
-            r#"{"id":1,"email":"admin@seerr.dev","username":"admin","plexUsername":"admin","jellyfinUsername":null,"displayName":"admin","avatar":"a","permissions":2,"userType":1,"createdAt":"2026-08-20T12:08:46.000Z","updatedAt":"2026-08-20T12:08:46.000Z","requestCount":0,"warnings":[],"plexId":1}"#,
+            r#"{"id":1,"email":"admin@seerr.dev","username":"admin","plexUsername":"admin","jellyfinUsername":null,"siloUsername":null,"displayName":"admin","avatar":"a","permissions":2,"userType":1,"createdAt":"2026-08-20T12:08:46.000Z","updatedAt":"2026-08-20T12:08:46.000Z","requestCount":0,"warnings":[],"plexId":1}"#,
             "matches a recorded /auth/me body"
         );
     }

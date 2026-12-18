@@ -178,10 +178,15 @@ impl Person {
     #[must_use]
     pub fn from_records(user: &UserRecord, settings: Option<&UserSettingsRecord>) -> Self {
         let email = user.email.as_deref().unwrap_or("").to_lowercase();
-        let display_name = [&user.username, &user.plex_username, &user.jellyfin_username]
-            .into_iter()
-            .find_map(|v| v.as_deref().filter(|s| !s.is_empty()))
-            .map_or_else(|| email.clone(), str::to_owned);
+        let display_name = crate::user::display_name(
+            [
+                &user.username,
+                &user.plex_username,
+                &user.jellyfin_username,
+                &user.silo_username,
+            ],
+            &email,
+        );
         Self {
             id: user.id,
             display_name,

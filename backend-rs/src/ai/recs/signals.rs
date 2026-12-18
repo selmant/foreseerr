@@ -566,7 +566,7 @@ pub async fn by_model(db: &Db, since_iso: &str) -> Result<Vec<Value>> {
         .collect())
 }
 
-const DISPLAY_NAME: &str = r#"COALESCE(NULLIF(u."username", ''), NULLIF(u."jellyfinUsername", ''), NULLIF(u."plexUsername", ''), u."email")"#;
+const DISPLAY_NAME: &str = r#"COALESCE(NULLIF(u."username", ''), NULLIF(u."jellyfinUsername", ''), NULLIF(u."plexUsername", ''), NULLIF(u."siloUsername", ''), u."email")"#;
 
 /// Per person since `since_iso`: requests (asked for or automatic), failures,
 /// today's count toward the daily limit (`today_iso`) and tokens.
@@ -593,7 +593,7 @@ pub async fn people_usage(
             MAX({created}) AS "lastRunAt"
             FROM "ai_run" r JOIN "user" u ON u."id" = r."userId"
             WHERE {created} >= ?1
-            GROUP BY r."userId", u."username", u."jellyfinUsername", u."plexUsername", u."email", u."avatar"
+            GROUP BY r."userId", u."username", u."jellyfinUsername", u."plexUsername", u."siloUsername", u."email", u."avatar"
             ORDER BY COUNT(*) DESC"#
         ),
         &[
