@@ -20,6 +20,7 @@ import {
   type LibraryBrowsePageState,
 } from '@app/components/Library/browseUrlState';
 import useLibraryInfiniteScroll from '@app/components/Library/useLibraryInfiniteScroll';
+import useMediaServerName from '@app/hooks/useMediaServerName';
 import defineMessages from '@app/utils/defineMessages';
 import { buildPath } from '@app/utils/routing';
 import {
@@ -43,20 +44,23 @@ const messages = defineMessages('components.Library.LibraryBrowse', {
   library: 'Library',
   browse: 'Browse',
   searchDiscover: 'Search Discover for “{query}”',
-  subtitle: 'Search and filter everything in your Jellyfin library.',
-  notLinkedTitle: 'Jellyfin account not linked',
-  notLinked: 'Link your Jellyfin account in settings to browse your library.',
+  subtitle: 'Search and filter everything in your {mediaServerName} library.',
+  notLinkedTitle: '{mediaServerName} account not linked',
+  notLinked:
+    'Link your {mediaServerName} account in settings to browse your library.',
   linkAccount: 'Link Account',
-  unsupportedTitle: 'Library needs Jellyfin',
-  unsupported: 'Complete Library browse requires a Jellyfin media server.',
-  unreachable: 'Could not reach Jellyfin.',
+  unsupportedTitle: 'Library needs Jellyfin or Silo',
+  unsupported:
+    'Complete Library browse requires a Jellyfin or Silo media server.',
+  unreachable: 'Could not reach {mediaServerName}.',
   unreachableDescription:
-    'Check that your Jellyfin server is running, then try again.',
+    'Check that your {mediaServerName} server is running, then try again.',
   retry: 'Retry',
 });
 
 const LibraryBrowse = () => {
   const intl = useIntl();
+  const serverName = useMediaServerName();
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
@@ -186,8 +190,12 @@ const LibraryBrowse = () => {
     code === 'not_linked'
       ? {
           icon: LinkIcon,
-          title: intl.formatMessage(messages.notLinkedTitle),
-          description: intl.formatMessage(messages.notLinked),
+          title: intl.formatMessage(messages.notLinkedTitle, {
+            mediaServerName: serverName,
+          }),
+          description: intl.formatMessage(messages.notLinked, {
+            mediaServerName: serverName,
+          }),
           action: (
             <LinkButton
               className="min-h-11"
@@ -208,8 +216,12 @@ const LibraryBrowse = () => {
         : code === 'server_unreachable' && !items.length
           ? {
               icon: ExclamationTriangleIcon,
-              title: intl.formatMessage(messages.unreachable),
-              description: intl.formatMessage(messages.unreachableDescription),
+              title: intl.formatMessage(messages.unreachable, {
+                mediaServerName: serverName,
+              }),
+              description: intl.formatMessage(messages.unreachableDescription, {
+                mediaServerName: serverName,
+              }),
               action: (
                 <Button
                   className="min-h-11"
@@ -233,7 +245,11 @@ const LibraryBrowse = () => {
         ]}
       />
       <div className="mb-4">
-        <Header subtext={intl.formatMessage(messages.subtitle)}>
+        <Header
+          subtext={intl.formatMessage(messages.subtitle, {
+            mediaServerName: serverName,
+          })}
+        >
           {intl.formatMessage(messages.library)}
         </Header>
       </div>

@@ -16,3 +16,10 @@ export const mediaServerName = (type: MediaServerType | undefined): string => {
       return ServerType.JELLYFIN;
   }
 };
+
+/**
+ * Whether the Foreseerr app's player can play the media server's items:
+ * Jellyfin, and Silo (whose content ids sit where Jellyfin's item ids do).
+ */
+export const playsInApp = (type: MediaServerType | undefined): boolean =>
+  type === MediaServerType.JELLYFIN || type === MediaServerType.SILO;

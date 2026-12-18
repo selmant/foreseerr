@@ -38,7 +38,7 @@ import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import { sortCrewPriority } from '@app/utils/creditHelpers';
 import defineMessages from '@app/utils/defineMessages';
-import { mediaServerName } from '@app/utils/mediaServer';
+import { mediaServerName, playsInApp } from '@app/utils/mediaServer';
 import { mediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
 import {
   Disclosure,
@@ -62,7 +62,6 @@ import {
   MediaStatus,
   MediaType,
 } from '@shared/constants/media';
-import { MediaServerType } from '@shared/constants/server';
 import { isAnimeMedia } from '@shared/lib/anime/detect';
 import { isSeasonCoveredForFullRequest } from '@shared/lib/seasonRequests';
 import type { TvDetails as TvDetailsType } from '@shared/models/Tv';
@@ -220,7 +219,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
       url: plexUrl,
       svg: <PlayIcon />,
       native:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN &&
+        playsInApp(settings.currentSettings.mediaServerType) &&
         data.mediaInfo?.jellyfinMediaId
           ? {
               provider: 'jellyfin',
@@ -245,7 +244,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
       url: plexUrl4k,
       svg: <PlayIcon />,
       native:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN &&
+        playsInApp(settings.currentSettings.mediaServerType) &&
         data.mediaInfo?.jellyfinMediaId4k
           ? {
               provider: 'jellyfin',

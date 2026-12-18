@@ -29,7 +29,7 @@ import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import { sortCrewPriority } from '@app/utils/creditHelpers';
 import defineMessages from '@app/utils/defineMessages';
-import { mediaServerName } from '@app/utils/mediaServer';
+import { mediaServerName, playsInApp } from '@app/utils/mediaServer';
 import { mediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
 import {
   ArrowRightCircleIcon,
@@ -49,7 +49,6 @@ import {
 } from '@heroicons/react/24/solid';
 import { IssueStatus } from '@shared/constants/issue';
 import { MediaStatus, MediaType } from '@shared/constants/media';
-import { MediaServerType } from '@shared/constants/server';
 import type { MovieDetails as MovieDetailsType } from '@shared/models/Movie';
 import { countries } from 'country-flag-icons';
 import 'country-flag-icons/3x2/flags.css';
@@ -211,7 +210,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
       url: plexUrl,
       svg: <PlayIcon />,
       native:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN &&
+        playsInApp(settings.currentSettings.mediaServerType) &&
         data.mediaInfo?.jellyfinMediaId
           ? {
               provider: 'jellyfin',
@@ -236,7 +235,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
       url: plexUrl4k,
       svg: <PlayIcon />,
       native:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN &&
+        playsInApp(settings.currentSettings.mediaServerType) &&
         data.mediaInfo?.jellyfinMediaId4k
           ? {
               provider: 'jellyfin',

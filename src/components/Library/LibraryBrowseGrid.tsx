@@ -4,6 +4,7 @@ import EmptyState from '@app/components/Common/EmptyState';
 import LibraryPlayCard from '@app/components/Library/LibraryPlayCard';
 import { libraryMediaActionRefs } from '@app/components/Library/libraryPosterWatchMark';
 import { TitleCardBatchProvider } from '@app/components/TitleCard/TitleCardBatchContext';
+import useMediaServerName from '@app/hooks/useMediaServerName';
 import defineMessages from '@app/utils/defineMessages';
 import { FunnelIcon } from '@heroicons/react/24/outline';
 import type { LibraryTitle } from '@shared/interfaces/api/libraryInterfaces';
@@ -17,7 +18,7 @@ const messages = defineMessages('components.Library.LibraryBrowseGrid', {
     'Try a different search or remove some filters to find more titles.',
   emptyLibrary: 'Your library is empty',
   emptyLibraryDescription:
-    'Movies and series available in Jellyfin will appear here.',
+    'Movies and series available in {mediaServerName} will appear here.',
   reset: 'Reset search and filters',
   end: 'End of library.',
   retry: 'Retry',
@@ -64,6 +65,7 @@ const LibraryBrowseGrid = ({
   sentinelRef,
 }: LibraryBrowseGridProps) => {
   const intl = useIntl();
+  const serverName = useMediaServerName();
   const minWidth = density === 'compact' ? '7.5rem' : '10rem';
   const batchRefs = libraryMediaActionRefs(items);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -141,7 +143,8 @@ const LibraryBrowseGrid = ({
           description={intl.formatMessage(
             hasFilters
               ? messages.emptyDescription
-              : messages.emptyLibraryDescription
+              : messages.emptyLibraryDescription,
+            { mediaServerName: serverName }
           )}
           action={
             hasFilters ? (

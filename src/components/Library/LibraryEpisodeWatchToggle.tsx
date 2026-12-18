@@ -28,11 +28,18 @@ const messages = defineMessages(
     markUnwatched: 'Mark episode unwatched',
     actionFailed: 'Could not update episode watch status.',
     actionPartial: 'Updated, but {providers} could not be synchronized.',
+    signInAgain:
+      'Sign out and sign in with your Silo account again to mark episodes here.',
   }
 );
 
 interface LibraryEpisodeWatchToggleProps {
-  tmdbId: number;
+  /**
+   * Silo: mark through `/api/v1/library/items/{id}/watched` as the user's
+   * Silo profile, instead of media actions.
+   */
+  viaLibrary?: boolean;
+  tmdbId?: number;
   jellyfinItemId: string;
   seasonNumber: number;
   episodeNumber: number;
@@ -43,6 +50,7 @@ interface LibraryEpisodeWatchToggleProps {
 }
 
 const LibraryEpisodeWatchToggle = ({
+  viaLibrary = false,
   tmdbId,
   jellyfinItemId,
   seasonNumber,
@@ -55,6 +63,8 @@ const LibraryEpisodeWatchToggle = ({
   const intl = useIntl();
   const { addToast } = useToasts();
   const { data: capabilities } = useMediaActionCapabilities();
+  const canMark =
+    viaLibrary || Boolean(tmdbId && capabilities?.episode.watched);
   const [busy, setBusy] = useState(false);
   const [localWatched, setLocalWatched] = useState(watched);
 
@@ -63,7 +73,7 @@ const LibraryEpisodeWatchToggle = ({
   }, [watched]);
 
   const toggle = useCallback(async () => {
-    if (!capabilities?.episode.watched || busy) {
+    if (!canMark || busy) {
       return;
     }
     const nextWatched = !localWatched;
@@ -72,6 +82,12 @@ const LibraryEpisodeWatchToggle = ({
     onLocalChange?.(nextWatched);
     setBusy(true);
     try {
+      if (viaLibrary) {
+        const url = `/api/v1/library/items/${encodeURIComponent(jellyfinItemId)}/watched`;
+        await (nextWatched ? axios.post(url) : axios.delete(url));
+        await globalMutate(episodesKey);
+        return;
+      }
       const action = nextWatched ? 'watched' : 'unwatched';
       const response = await axios.post<MediaActionWriteResponse>(
         `/api/v1/media-actions/tv/${tmdbId}/seasons/${seasonNumber}/episodes/${episodeNumber}/${action}`,
@@ -93,27 +109,39 @@ const LibraryEpisodeWatchToggle = ({
         );
       }
       await globalMutate(episodesKey);
-      await invalidateMediaActionCaches({
-        mediaType: 'tv',
-        tmdbId,
-        tvId: tmdbId,
-        seasonNumber,
-      });
-      await globalMutate(mediaActionSeasonStatusKey(tmdbId, seasonNumber));
-    } catch {
+      if (tmdbId) {
+        await invalidateMediaActionCaches({
+          mediaType: 'tv',
+          tmdbId,
+          tvId: tmdbId,
+          seasonNumber,
+        });
+        await globalMutate(mediaActionSeasonStatusKey(tmdbId, seasonNumber));
+      }
+    } catch (e) {
       setLocalWatched(previous);
       onLocalChange?.(previous);
-      addToast(intl.formatMessage(messages.actionFailed), {
-        appearance: 'error',
-        autoDismiss: true,
-      });
+      const code = axios.isAxiosError(e)
+        ? (e.response?.data as { code?: string } | undefined)?.code
+        : undefined;
+      addToast(
+        intl.formatMessage(
+          code === 'silo_sign_in_required'
+            ? messages.signInAgain
+            : messages.actionFailed
+        ),
+        {
+          appearance: 'error',
+          autoDismiss: true,
+        }
+      );
     } finally {
       setBusy(false);
     }
   }, [
     addToast,
     busy,
-    capabilities?.episode.watched,
+    canMark,
     episodeNumber,
     episodesKey,
     intl,
@@ -122,9 +150,10 @@ const LibraryEpisodeWatchToggle = ({
     onLocalChange,
     seasonNumber,
     tmdbId,
+    viaLibrary,
   ]);
 
-  if (!capabilities?.episode.watched) {
+  if (!canMark) {
     return null;
   }
 

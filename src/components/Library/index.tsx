@@ -12,6 +12,7 @@ import useLibrarySeeMorePosters from '@app/components/Library/useLibrarySeeMoreP
 import Slider from '@app/components/Slider';
 import { TitleCardBatchProvider } from '@app/components/TitleCard/TitleCardBatchContext';
 import useHashNavigation from '@app/hooks/useHashNavigation';
+import useMediaServerName from '@app/hooks/useMediaServerName';
 import defineMessages from '@app/utils/defineMessages';
 import {
   ArrowPathIcon,
@@ -35,20 +36,20 @@ import useSWR from 'swr';
 const messages = defineMessages('components.Library', {
   library: 'Library',
   subtitle: 'Continue watching and jump back into what you already own.',
-  notLinkedTitle: 'Jellyfin account not linked',
+  notLinkedTitle: '{mediaServerName} account not linked',
   notLinked:
-    'Link your Jellyfin account in settings to see Continue Watching and Recently Added.',
+    'Link your {mediaServerName} account in settings to see Continue Watching and Recently Added.',
   linkAccount: 'Link Account',
-  serverUnreachable: 'Could not reach Jellyfin.',
+  serverUnreachable: 'Could not reach {mediaServerName}.',
   serverUnreachableDescription:
-    'Check that your Jellyfin server is running, then try again.',
+    'Check that your {mediaServerName} server is running, then try again.',
   retry: 'Retry',
-  unsupportedTitle: 'Library needs Jellyfin',
+  unsupportedTitle: 'Library needs Jellyfin or Silo',
   unsupported:
-    'Library shelves require a Jellyfin media server. You can still explore titles in Discover.',
+    'Library shelves require a Jellyfin or Silo media server. You can still explore titles in Discover.',
   emptyShelvesTitle: 'No highlights right now',
   emptyShelves:
-    'Browse your full Jellyfin catalog, or request more titles from Discover. New titles appear here once Jellyfin adds them.',
+    'Browse your full {mediaServerName} catalog, or request more titles from Discover. New titles appear here once {mediaServerName} adds them.',
   discover: 'Discover Titles',
   searchLibrary: 'Search library',
   browseAll: 'Browse all titles',
@@ -64,9 +65,9 @@ const messages = defineMessages('components.Library', {
   recentEpisodes: 'Recently Added Episodes',
   ready: 'Ready to Watch',
   continueDescription: 'Pick up a paused movie or episode.',
-  recentDescription: 'The latest movies and series added to Jellyfin.',
-  recentEpisodesDescription: 'New episode files added to Jellyfin.',
-  readyDescription: 'Your requested titles that Jellyfin can play.',
+  recentDescription: 'The latest movies and series added to {mediaServerName}.',
+  recentEpisodesDescription: 'New episode files added to {mediaServerName}.',
+  readyDescription: 'Your requested titles that {mediaServerName} can play.',
   jumpContinue: 'Continue',
   jumpRecent: 'New titles',
   jumpEpisodes: 'New episodes',
@@ -116,6 +117,7 @@ const LibraryShelfSlider = ({
 
 const Library = () => {
   const intl = useIntl();
+  const serverName = useMediaServerName();
   const [inspectorItem, setInspectorItem] = useState<LibraryTitle | null>(null);
   const refreshRef = useRef<HTMLButtonElement>(null);
 
@@ -165,18 +167,24 @@ const Library = () => {
     },
     recent: {
       title: intl.formatMessage(messages.recent),
-      description: intl.formatMessage(messages.recentDescription),
+      description: intl.formatMessage(messages.recentDescription, {
+        mediaServerName: serverName,
+      }),
       jump: intl.formatMessage(messages.jumpRecent),
       href: '/library/browse?sort=dateAdded&order=desc',
     },
     'recent-episodes': {
       title: intl.formatMessage(messages.recentEpisodes),
-      description: intl.formatMessage(messages.recentEpisodesDescription),
+      description: intl.formatMessage(messages.recentEpisodesDescription, {
+        mediaServerName: serverName,
+      }),
       jump: intl.formatMessage(messages.jumpEpisodes),
     },
     forgotten: {
       title: intl.formatMessage(messages.ready),
-      description: intl.formatMessage(messages.readyDescription),
+      description: intl.formatMessage(messages.readyDescription, {
+        mediaServerName: serverName,
+      }),
       jump: intl.formatMessage(messages.jumpReady),
       href: '/library/browse?watched=unwatched',
       endLabel: intl.formatMessage(messages.browseUnwatched),
@@ -192,8 +200,12 @@ const Library = () => {
     if (watchNow?.code === 'not_linked') {
       return {
         icon: LinkIcon,
-        title: intl.formatMessage(messages.notLinkedTitle),
-        description: intl.formatMessage(messages.notLinked),
+        title: intl.formatMessage(messages.notLinkedTitle, {
+          mediaServerName: serverName,
+        }),
+        description: intl.formatMessage(messages.notLinked, {
+          mediaServerName: serverName,
+        }),
         action: (
           <LinkButton
             to="/profile/settings/linked-accounts"
@@ -224,8 +236,12 @@ const Library = () => {
     ) {
       return {
         icon: ExclamationTriangleIcon,
-        title: intl.formatMessage(messages.serverUnreachable),
-        description: intl.formatMessage(messages.serverUnreachableDescription),
+        title: intl.formatMessage(messages.serverUnreachable, {
+          mediaServerName: serverName,
+        }),
+        description: intl.formatMessage(messages.serverUnreachableDescription, {
+          mediaServerName: serverName,
+        }),
         action: (
           <Button
             className="min-h-11"
@@ -241,7 +257,9 @@ const Library = () => {
       return {
         icon: RectangleStackIcon,
         title: intl.formatMessage(messages.emptyShelvesTitle),
-        description: intl.formatMessage(messages.emptyShelves),
+        description: intl.formatMessage(messages.emptyShelves, {
+          mediaServerName: serverName,
+        }),
         action: (
           <div className="flex flex-wrap justify-center gap-2">
             <LinkButton

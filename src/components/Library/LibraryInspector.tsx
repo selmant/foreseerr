@@ -9,6 +9,7 @@ import { handleLibraryPlayClick } from '@app/components/Library/libraryPlayActio
 import MediaActionDetailBar from '@app/components/MediaActions/MediaActionDetailBar';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
 import { Permission, useUser } from '@app/hooks/useUser';
+import useMediaServerName from '@app/hooks/useMediaServerName';
 import defineMessages from '@app/utils/defineMessages';
 import { registerLibraryShelfRevalidator } from '@app/utils/mediaActionInvalidation';
 import {
@@ -36,18 +37,18 @@ const messages = defineMessages('components.Library.LibraryInspector', {
   viewDetails: 'View Details',
   manage: 'Manage downloads',
   retry: 'Retry',
-  linkAccount: 'Link Jellyfin account',
+  linkAccount: 'Link {mediaServerName} account',
   cached:
-    'Jellyfin could not refresh this title. Showing the last loaded information.',
+    '{mediaServerName} could not refresh this title. Showing the last loaded information.',
   playTitle: '{action}: {title}',
   episodes: 'Episodes',
   watched: 'Watched',
   emptySeason: 'No episodes in this season.',
   loadFailed: 'Could not load episodes. Try again.',
   notFound: 'This title is no longer in your library.',
-  notLinked: 'Link your Jellyfin account to inspect library titles.',
-  unreachable: 'Could not reach Jellyfin.',
-  unsupported: 'Library inspector requires a Jellyfin media server.',
+  notLinked: 'Link your {mediaServerName} account to inspect library titles.',
+  unreachable: 'Could not reach {mediaServerName}.',
+  unsupported: 'Library inspector requires a Jellyfin or Silo media server.',
   seasons: 'Season',
   runtime: '{minutes} min',
   progress: '{percent, number}% watched',
@@ -67,6 +68,7 @@ const LibraryInspector = ({
   onManage,
 }: LibraryInspectorProps) => {
   const intl = useIntl();
+  const serverName = useMediaServerName();
   const play = usePlayInApp();
   const { hasPermission } = useUser();
   const show = Boolean(item);
@@ -295,12 +297,19 @@ const LibraryInspector = ({
   const renderBody = () => {
     if (data?.code === 'not_linked') {
       return (
-        <Alert type="info" title={intl.formatMessage(messages.notLinked)}>
+        <Alert
+          type="info"
+          title={intl.formatMessage(messages.notLinked, {
+            mediaServerName: serverName,
+          })}
+        >
           <LinkButton
             to="/profile/settings/linked-accounts"
             className="mt-3 min-h-11"
           >
-            {intl.formatMessage(messages.linkAccount)}
+            {intl.formatMessage(messages.linkAccount, {
+              mediaServerName: serverName,
+            })}
           </LinkButton>
         </Alert>
       );
@@ -317,7 +326,12 @@ const LibraryInspector = ({
     }
     if ((error && !data) || data?.code === 'server_unreachable') {
       return (
-        <Alert type="error" title={intl.formatMessage(messages.unreachable)}>
+        <Alert
+          type="error"
+          title={intl.formatMessage(messages.unreachable, {
+            mediaServerName: serverName,
+          })}
+        >
           {retry('title')}
         </Alert>
       );
@@ -329,7 +343,12 @@ const LibraryInspector = ({
     return (
       <div className="space-y-6">
         {error ? (
-          <Alert type="warning" title={intl.formatMessage(messages.cached)}>
+          <Alert
+            type="warning"
+            title={intl.formatMessage(messages.cached, {
+              mediaServerName: serverName,
+            })}
+          >
             {retry('title')}
           </Alert>
         ) : null}
@@ -428,7 +447,8 @@ const LibraryInspector = ({
                 title={intl.formatMessage(
                   episodes?.code === 'not_linked'
                     ? messages.notLinked
-                    : messages.loadFailed
+                    : messages.loadFailed,
+                  { mediaServerName: serverName }
                 )}
               >
                 {episodes?.code === 'not_linked' ? (
@@ -436,7 +456,9 @@ const LibraryInspector = ({
                     to="/profile/settings/linked-accounts"
                     className="mt-3 min-h-11"
                   >
-                    {intl.formatMessage(messages.linkAccount)}
+                    {intl.formatMessage(messages.linkAccount, {
+                      mediaServerName: serverName,
+                    })}
                   </LinkButton>
                 ) : (
                   retry('episodes')
@@ -456,6 +478,7 @@ const LibraryInspector = ({
                 episodes={episodes.episodes}
                 episodesKey={episodesKey}
                 tmdbId={tmdbId}
+                canMarkWatched={episodes.canMarkWatched}
                 playItemId={data.playItemId}
                 onPlay={(event, episode) =>
                   playTarget(

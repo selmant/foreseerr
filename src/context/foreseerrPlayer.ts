@@ -1,26 +1,31 @@
+import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import axios from 'axios';
 import { useCallback } from 'react';
 import { useIntl } from 'react-intl';
 
 /**
- * Hands Jellyfin playback to the Foreseerr app's own player. Only inside the
- * app (Foreseerr's page in its window); a browser keeps Jellyfin's links.
+ * Hands Jellyfin and Silo playback to the Foreseerr app's own player. Only
+ * inside the app (Foreseerr's page in its window); a browser keeps the media
+ * server's links.
  *
  * Every play sends the app a fresh single-use ticket in a
  * `foreseerr-player://open` link, which the app takes instead of loading.
  * It plays at once when it is already signed in as the ticket's user, and
- * otherwise redeems the ticket for the user's linked Jellyfin session and
- * signs in with it. A ticket it didn't need just expires, so nothing about
- * the pairing is kept here.
+ * otherwise redeems the ticket: on Jellyfin for the user's linked session,
+ * on Silo to have its own device sign-in approved. A ticket it didn't need
+ * just expires, so nothing about the pairing is kept here. On Silo the item
+ * id is the Silo content id, which the Library and the media rows carry
+ * where Jellyfin's item ids go.
  */
 const SCHEME = 'foreseerr-player';
 
 const messages = defineMessages('context.foreseerrPlayer', {
   notLinked:
-    'Link your Jellyfin account in your profile settings to play here.',
+    'Link your {mediaServerName} account in your profile settings to play here.',
   rateLimited: 'Too many plays at once. Try again in a minute.',
   playFailed: 'The player could not be opened: {error}',
 });
@@ -94,14 +99,17 @@ export interface PlayTarget {
 }
 
 /**
- * `play(target)` for play buttons: plays a Jellyfin item in the app's player
- * for a signed-in user and answers true, or answers false so the button
- * keeps its link (outside the app, or anything else).
+ * `play(target)` for play buttons: plays a Jellyfin or Silo item (provider
+ * `jellyfin`: the media server's item id) in the app's player for a
+ * signed-in user and answers true, or answers false so the button keeps its
+ * link (outside the app, or anything else).
  */
 export const usePlayInApp = (): ((target: PlayTarget) => boolean) => {
   const { user, error } = useUser();
   const intl = useIntl();
   const { addToast } = useToasts();
+  const settings = useSettings();
+  const serverName = mediaServerName(settings.currentSettings.mediaServerType);
   const signedIn = !error && !!user;
   return useCallback(
     (target: PlayTarget) =>
@@ -111,14 +119,16 @@ export const usePlayInApp = (): ((target: PlayTarget) => boolean) => {
       playInForeseerrPlayer(target.itemId, (code) =>
         addToast(
           code === 'not_linked'
-            ? intl.formatMessage(messages.notLinked)
+            ? intl.formatMessage(messages.notLinked, {
+                mediaServerName: serverName,
+              })
             : code === 'rate_limited'
               ? intl.formatMessage(messages.rateLimited)
               : intl.formatMessage(messages.playFailed, { error: code }),
           { appearance: 'error', autoDismiss: true }
         )
       ),
-    [addToast, intl, signedIn]
+    [addToast, intl, serverName, signedIn]
   );
 };
 

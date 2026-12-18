@@ -33,6 +33,8 @@ interface LibraryEpisodeListProps {
   episodes: LibraryEpisode[];
   episodesKey: string;
   tmdbId?: number;
+  /** Silo: whether episodes can be marked here (see the episodes answer). */
+  canMarkWatched?: boolean;
   playItemId?: string;
   onPlay: (
     event: React.MouseEvent<HTMLAnchorElement | HTMLButtonElement>,
@@ -44,9 +46,12 @@ const LibraryEpisodeList = ({
   episodes,
   episodesKey,
   tmdbId,
+  canMarkWatched,
   playItemId,
   onPlay,
 }: LibraryEpisodeListProps) => {
+  // Silo answers canMarkWatched; Jellyfin marks through media actions.
+  const viaLibrary = canMarkWatched !== undefined;
   const intl = useIntl();
   const [query, setQuery] = useState('');
   const searchInput = useRef<HTMLInputElement>(null);
@@ -180,10 +185,11 @@ const LibraryEpisodeList = ({
                     </div>
                   ) : null}
                 </div>
-                {tmdbId &&
+                {(viaLibrary ? canMarkWatched : tmdbId) &&
                 episode.parentIndexNumber != null &&
                 episode.indexNumber != null ? (
                   <LibraryEpisodeWatchToggle
+                    viaLibrary={viaLibrary}
                     tmdbId={tmdbId}
                     jellyfinItemId={episode.jellyfinItemId}
                     seasonNumber={episode.parentIndexNumber}

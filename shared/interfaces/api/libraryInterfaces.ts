@@ -159,6 +159,13 @@ export interface LibrarySeasonEpisodesResponse {
   jellyfinSeriesId: string;
   jellyfinSeasonId: string;
   episodes: LibraryEpisode[];
+  /**
+   * Silo only: episodes are marked through
+   * `/api/v1/library/items/{id}/watched` (true when Foreseerr keeps a Silo
+   * session for the user). Absent on Jellyfin, which marks through
+   * media actions.
+   */
+  canMarkWatched?: boolean;
   code?:
     | 'not_linked'
     | 'server_unreachable'
