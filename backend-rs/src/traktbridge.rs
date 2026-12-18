@@ -26,6 +26,19 @@ const INCOMPLETE: &str =
     "Better Trakt returned an incomplete token bridge response. Update Better Trakt and try again.";
 const UNREACHABLE: &str =
     "Unable to reach Better Trakt through Jellyfin. Check the Jellyfin connection and plugin setup.";
+/// Better Trakt is a Jellyfin plugin; Silo has no counterpart yet.
+const NOT_ON_SILO: &str =
+    "Better Trakt runs inside Jellyfin and isn't supported on Silo yet. Connect Trakt directly instead.";
+
+/// Whether the media server is Silo, where the Better Trakt bridge can't
+/// run.
+#[must_use]
+pub fn on_silo(settings: &Settings) -> bool {
+    settings
+        .get("/main/mediaServerType")
+        .and_then(Value::as_i64)
+        == Some(crate::silo::SERVER_TYPE)
+}
 
 /// `MediaServerType.EMBY`.
 const EMBY: i64 = 3;
@@ -70,6 +83,9 @@ impl Bridge {
         settings: &Settings,
         user_id: i64,
     ) -> Result<Self, TraktError> {
+        if on_silo(settings) {
+            return Err(provider_error(NOT_ON_SILO));
+        }
         let rows = state
             .db
             .rows(
@@ -209,7 +225,7 @@ pub async fn user_client(
 /// "unavailable" rather than rethrowing).
 #[must_use]
 pub fn is_provider_error(error: &TraktError) -> bool {
-    matches!(error, TraktError::Other(m) if [NOT_LINKED, NOT_AVAILABLE, INCOMPLETE, UNREACHABLE].contains(&m.as_str()))
+    matches!(error, TraktError::Other(m) if [NOT_LINKED, NOT_AVAILABLE, INCOMPLETE, UNREACHABLE, NOT_ON_SILO].contains(&m.as_str()))
 }
 
 /// `isJellyfinTraktProvider()`.

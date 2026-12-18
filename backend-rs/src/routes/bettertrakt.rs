@@ -122,7 +122,9 @@ pub(super) async fn linked_payload(
     actions_enabled: bool,
 ) -> anyhow::Result<Value> {
     let user = link(ctx, user_id).await?;
-    let connected = set(user.user_id.as_ref()) && set(user.token.as_ref());
+    // On Silo the Jellyfin columns are from an earlier server.
+    let silo = crate::traktbridge::on_silo(&ctx.settings);
+    let connected = !silo && set(user.user_id.as_ref()) && set(user.token.as_ref());
     let mut out = Map::new();
     out.insert(String::from("provider"), Value::from("jellyfin"));
     out.insert(String::from("connected"), Value::Bool(connected));
@@ -144,7 +146,9 @@ pub(super) async fn linked_payload(
     );
     out.insert(String::from("actionsEnabled"), Value::Bool(actions_enabled));
     if include_plugin_status {
-        let state = if set(user.user_id.as_ref()) {
+        let state = if silo {
+            "unavailable"
+        } else if set(user.user_id.as_ref()) {
             plugin_state(ctx, &user).await
         } else {
             "needs_jellyfin"
