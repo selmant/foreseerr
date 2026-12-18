@@ -3,6 +3,9 @@ import EmptyState from '@app/components/Common/EmptyState';
 import Header from '@app/components/Common/Header';
 import ListView from '@app/components/Common/ListView';
 import PageTitle from '@app/components/Common/PageTitle';
+import LibrarySearchResults, {
+  useLibrarySearch,
+} from '@app/components/Library/LibrarySearchResults';
 import useDiscover from '@app/hooks/useDiscover';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import { Permission, useUser } from '@app/hooks/useUser';
@@ -22,6 +25,8 @@ import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.Search', {
   search: 'Search',
+  discover: 'Discover',
+  noDiscoverMatches: 'No additional matches in Discover.',
   searchresults: 'Search Results',
   queryContext: 'Results for “{query}”',
   resultsLoaded:
@@ -52,6 +57,7 @@ const Search = () => {
     Array.isArray(query.query) ? query.query[0] : (query.query ?? '')
   ).trim();
   const { hasPermission } = useUser();
+  const library = useLibrarySearch(term);
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
@@ -63,7 +69,6 @@ const Search = () => {
 
   const {
     isLoadingInitialData,
-    isEmpty,
     isLoadingMore,
     isReachingEnd,
     titles,
@@ -84,6 +89,23 @@ const Search = () => {
       title.mediaInfo?.status !== MediaStatus.BLOCKLISTED
   );
   const busy = isLoadingInitialData || isLoadingMore || refreshing;
+  const hasLibraryMatches = library.items.length > 0;
+  const discoverEmpty =
+    !loadError && !isLoadingInitialData && !visibleTitles.length;
+  const waitingForLibrary = discoverEmpty && library.isLoading;
+  const resultStatus = () => {
+    if (isLoadingInitialData || waitingForLibrary) {
+      return intl.formatMessage(messages.searching);
+    }
+    if (visibleTitles.length) {
+      return intl.formatMessage(messages.resultsLoaded, {
+        count: visibleTitles.length,
+      });
+    }
+    return discoverEmpty && hasLibraryMatches
+      ? intl.formatMessage(messages.noDiscoverMatches)
+      : null;
+  };
 
   useEffect(() => {
     const pending = pendingMore.current;
@@ -132,9 +154,7 @@ const Search = () => {
     refreshingRef.current = true;
     setRefreshing(true);
     try {
-      await Promise.resolve(mutate?.());
-    } catch {
-      /* Keep cached results available beside the retry action. */
+      await Promise.allSettled([mutate?.(), library.mutate()]);
     } finally {
       refreshingRef.current = false;
       setRefreshing(false);
@@ -181,14 +201,16 @@ const Search = () => {
         />
       ) : (
         <>
+          <LibrarySearchResults key={term} {...library} />
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <p role="status" className="text-sm text-gray-400">
-              {isLoadingInitialData
-                ? intl.formatMessage(messages.searching)
-                : intl.formatMessage(messages.resultsLoaded, {
-                    count: visibleTitles.length,
-                  })}
-            </p>
+            <div>
+              <h2 className="text-xl font-bold text-gray-200 sm:text-2xl">
+                {intl.formatMessage(messages.discover)}
+              </h2>
+              <p role="status" className="mt-1 text-sm text-gray-400">
+                {resultStatus()}
+              </p>
+            </div>
             <Button
               type="button"
               className="min-h-11"
@@ -229,9 +251,7 @@ const Search = () => {
             <ListView
               items={visibleTitles}
               isEmpty={
-                !loadError &&
-                (isEmpty ||
-                  (!isLoadingInitialData && visibleTitles.length === 0))
+                discoverEmpty && !library.isLoading && !hasLibraryMatches
               }
               isLoading={
                 isLoadingInitialData ||

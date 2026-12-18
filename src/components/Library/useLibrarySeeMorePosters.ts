@@ -1,5 +1,6 @@
 import {
-  browseStateFromQuery,
+  browseStateFromParams,
+  LIBRARY_PAGE_SIZE,
   libraryBrowseApiPath,
 } from '@app/components/Library/browseUrlState';
 import type {
@@ -10,9 +11,6 @@ import useSWR from 'swr';
 
 /** How many posters a See More card collages. */
 const POSTER_COUNT = 4;
-
-/** The browse page's first page size, so the preview shares its cache entry. */
-const BROWSE_PAGE_SIZE = 24;
 
 /** The browse API's largest page. */
 const MAX_TAKE = 50;
@@ -38,12 +36,12 @@ const useLibrarySeeMorePosters = (
   const { data } = useSWR<LibraryBrowseResponse>(
     href
       ? libraryBrowseApiPath({
-          ...browseStateFromQuery(
-            Object.fromEntries(new URLSearchParams(href.split('?')[1] ?? ''))
+          ...browseStateFromParams(
+            new URLSearchParams(href.split('?')[1] ?? '')
           ),
           take: Math.min(
             MAX_TAKE,
-            Math.max(BROWSE_PAGE_SIZE, items.length + POSTER_COUNT)
+            Math.max(LIBRARY_PAGE_SIZE, items.length + POSTER_COUNT)
           ),
           skip: 0,
         })

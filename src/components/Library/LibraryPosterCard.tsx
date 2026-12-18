@@ -219,26 +219,34 @@ const LibraryPosterCard = ({
                 </p>
               ) : null}
             </button>
-            <Button
-              as="a"
-              href={item.mediaUrl}
-              buttonType="primary"
-              buttonSize="sm"
-              className="w-full"
-              data-testid="library-overview-play"
-              onClick={(event) => {
-                event.stopPropagation();
-                if (!item.mediaUrl) {
-                  event.preventDefault();
-                }
-                void playItem(event, item, onOpen);
-              }}
-            >
-              <PlayIcon />
-              <span>
-                {intl.formatMessage(isResume ? messages.resume : messages.play)}
-              </span>
-            </Button>
+            {watchMark === 'unavailable' ? (
+              <p className="whitespace-normal text-sm text-gray-300">
+                {watchLabel}
+              </p>
+            ) : (
+              <Button
+                as="a"
+                href={item.mediaUrl}
+                buttonType="primary"
+                buttonSize="sm"
+                className="w-full"
+                data-testid="library-overview-play"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (!item.mediaUrl) {
+                    event.preventDefault();
+                  }
+                  void playItem(event, item, onOpen);
+                }}
+              >
+                <PlayIcon />
+                <span>
+                  {intl.formatMessage(
+                    isResume ? messages.resume : messages.play
+                  )}
+                </span>
+              </Button>
+            )}
           </div>
         ) : null}
       </div>
