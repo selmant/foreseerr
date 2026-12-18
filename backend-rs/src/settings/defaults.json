@@ -53,6 +53,17 @@
     "serverId": "",
     "apiKey": ""
   },
+  "silo": {
+    "name": "",
+    "ip": "",
+    "port": 8090,
+    "useSsl": false,
+    "urlBase": "",
+    "externalHostname": "",
+    "libraries": [],
+    "serverId": "",
+    "apiKey": ""
+  },
   "tautulli": {},
   "trakt": {
     "clientId": "",
@@ -243,6 +254,12 @@
       "schedule": "0 */5 * * * *"
     },
     "jellyfin-full-scan": {
+      "schedule": "0 0 3 * * *"
+    },
+    "silo-recently-added-scan": {
+      "schedule": "0 */5 * * * *"
+    },
+    "silo-full-scan": {
       "schedule": "0 0 3 * * *"
     },
     "image-cache-cleanup": {

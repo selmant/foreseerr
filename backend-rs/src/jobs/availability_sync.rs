@@ -34,6 +34,7 @@ const DELETED: i64 = 7;
 const PLEX: i64 = 1;
 const JELLYFIN: i64 = 2;
 const EMBY: i64 = 3;
+const SILO: i64 = crate::silo::SERVER_TYPE;
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -179,6 +180,8 @@ struct Sync<'a> {
     server_type: i64,
     plex: Option<Plex>,
     jellyfin: Option<JellyfinClient>,
+    /// The whole Silo catalog, read once per run.
+    silo: Option<super::siloscan::Catalog>,
     radarr: Vec<Value>,
     sonarr: Vec<Value>,
     enable_4k_movie: bool,
@@ -239,6 +242,7 @@ async fn sync(job: &JobCtx) -> Result<()> {
         server_type,
         plex: None,
         jellyfin: None,
+        silo: None,
         enable_4k_movie: radarr.iter().any(|r| truthy(r.get("is4k"))),
         enable_4k_show: sonarr.iter().any(|r| truthy(r.get("is4k"))),
         radarr,
@@ -360,6 +364,25 @@ impl Sync<'_> {
                 };
                 self.connect_jellyfin(&admin).await
             }
+            SILO => {
+                let silo =
+                    crate::silo::Silo::from_settings(self.job.state.outbound.clone(), settings);
+                match super::siloscan::Catalog::load(&silo).await {
+                    Ok(catalog) => {
+                        self.silo = Some(catalog);
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        // Nothing can be judged without the catalog.
+                        tracing::error!(
+                            label = "AvailabilitySync",
+                            error = %e,
+                            "Sync interrupted."
+                        );
+                        Ok(false)
+                    }
+                }
+            }
             _ => {
                 tracing::error!("An admin is not configured.");
                 Ok(false)
@@ -424,6 +447,7 @@ impl Sync<'_> {
         match self.server_type {
             PLEX => "plex",
             JELLYFIN => "jellyfin",
+            SILO => "silo",
             _ => "emby",
         }
     }
@@ -434,6 +458,45 @@ impl Sync<'_> {
 
     const fn uses_jellyfin(&self) -> bool {
         self.server_type == JELLYFIN || self.server_type == EMBY
+    }
+
+    const fn uses_silo(&self) -> bool {
+        self.server_type == SILO
+    }
+
+    /// Whether the title's Silo item still has a file of the quality, and
+    /// which of its available seasons still have an episode of it.
+    fn exists_in_silo(&self, media: &MediaRow, four_k: bool) -> (bool, Option<Vec<(i64, bool)>>) {
+        let Some(catalog) = &self.silo else {
+            return (false, Some(Vec::new()));
+        };
+        let enable4k = if media.media_type == "tv" {
+            self.enable_4k_show
+        } else {
+            self.enable_4k_movie
+        };
+        let key = if four_k {
+            &media.jellyfin_media_id4k
+        } else {
+            &media.jellyfin_media_id
+        };
+        let Some(key) = key.as_ref().filter(|k| !k.is_empty()) else {
+            return (false, Some(Vec::new()));
+        };
+        let exists = catalog.has(key, four_k, enable4k);
+        let mut seasons = Vec::new();
+        if media.media_type == "tv" {
+            for season in media
+                .seasons
+                .iter()
+                .filter(|s| available_or_partial(season_status(s, four_k)))
+            {
+                if catalog.season_has(key, season.season_number, four_k, enable4k) {
+                    merge(&mut seasons, &[(season.season_number, true)]);
+                }
+            }
+        }
+        (exists, Some(seasons))
     }
 
     async fn check_movie(&mut self, mut media: MediaRow, mut detach: Vec<i64>) {
@@ -453,6 +516,10 @@ impl Sync<'_> {
             let jf = self.exists_in_jellyfin(&media, false).await.0;
             let jf4k = self.exists_in_jellyfin(&media, true).await.0;
             (jf || radarr, jf4k || radarr4k)
+        } else if self.uses_silo() {
+            let silo = self.exists_in_silo(&media, false).0;
+            let silo4k = self.exists_in_silo(&media, true).0;
+            (silo || radarr, silo4k || radarr4k)
         } else {
             (false, false)
         };
@@ -478,13 +545,22 @@ impl Sync<'_> {
             }
         }
         let ((plex, plex_seasons), (plex4k, plex_seasons4k)) = (plex, plex4k);
-        let (jf, jf_seasons) = self.exists_in_jellyfin(&media, false).await;
-        let (jf4k, jf_seasons4k) = self.exists_in_jellyfin(&media, true).await;
+        let ((jf, jf_seasons), (jf4k, jf_seasons4k)) = if self.uses_silo() {
+            (
+                self.exists_in_silo(&media, false),
+                self.exists_in_silo(&media, true),
+            )
+        } else {
+            (
+                self.exists_in_jellyfin(&media, false).await,
+                self.exists_in_jellyfin(&media, true).await,
+            )
+        };
         let (sonarr, sonarr_seasons) = self.exists_in_sonarr(&media, false).await;
         let (sonarr4k, sonarr_seasons4k) = self.exists_in_sonarr(&media, true).await;
         let (exists, exists4k) = if self.uses_plex() {
             (plex || sonarr, plex4k || sonarr4k)
-        } else if self.uses_jellyfin() {
+        } else if self.uses_jellyfin() || self.uses_silo() {
             (jf || sonarr, jf4k || sonarr4k)
         } else {
             (false, false)

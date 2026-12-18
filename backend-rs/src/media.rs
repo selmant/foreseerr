@@ -224,8 +224,9 @@ impl Links {
     }
 
     /// `setPlexUrls`: Plex web, Plex iOS and Tautulli links from the rating
-    /// key, or a Jellyfin/Emby web link from the Jellyfin item id for every
-    /// other server type (`NOT_CONFIGURED` included).
+    /// key, a Silo web link from the item id the Silo scan keeps in
+    /// `jellyfinMediaId`, or a Jellyfin/Emby web link from the Jellyfin
+    /// item id for every other server type (`NOT_CONFIGURED` included).
     fn media_urls(&mut self, row: &MediaRow, settings: &Settings) {
         let server_type = settings.get("/main/mediaServerType");
         if loose_eq(server_type, PLEX) {
@@ -256,6 +257,14 @@ impl Links {
                 plex(row.rating_key.as_deref());
             (self.media_url4k, self.ios_plex_url4k, self.tautulli_url4k) =
                 plex(row.rating_key4k.as_deref());
+        } else if loose_eq(server_type, crate::silo::SERVER_TYPE) {
+            let host = crate::silo::web_host(settings);
+            let silo = |id: Option<&str>| {
+                id.filter(|i| !i.is_empty())
+                    .map(|id| crate::silo::item_url(&host, id))
+            };
+            self.media_url = silo(row.jellyfin_media_id.as_deref());
+            self.media_url4k = silo(row.jellyfin_media_id4k.as_deref());
         } else {
             let page = if loose_eq(server_type, EMBY) {
                 "item"
@@ -463,6 +472,43 @@ mod tests {
             json.get("downloadStatus"),
             Some(&json!([])),
             "no tracker items"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn silo_links() -> anyhow::Result<()> {
+        let s = settings(json!({
+            "main": {"mediaServerType": 5},
+            "silo": {"ip": "silo.lan", "port": 8090, "useSsl": false, "urlBase": "", "externalHostname": "https://silo.example/"}
+        }))?;
+        let row = MediaRow {
+            id: 8,
+            media_type: String::from("movie"),
+            jellyfin_media_id: Some(String::from("movie-tmdb-27205")),
+            jellyfin_media_id4k: Some(String::from("movie-tmdb-27205")),
+            ..MediaRow::default()
+        };
+        let json = media_json(&row, &s, &Downloads::default(), false);
+        assert_eq!(
+            json.get("mediaUrl").and_then(Value::as_str),
+            Some("https://silo.example/item/movie-tmdb-27205"),
+            "the external address"
+        );
+        assert_eq!(
+            json.get("mediaUrl4k"),
+            json.get("mediaUrl"),
+            "both qualities are one Silo item"
+        );
+        let internal = settings(json!({
+            "main": {"mediaServerType": 5},
+            "silo": {"ip": "silo.lan", "port": 8090, "useSsl": true, "urlBase": "/silo", "externalHostname": ""}
+        }))?;
+        let json = media_json(&row, &internal, &Downloads::default(), false);
+        assert_eq!(
+            json.get("mediaUrl").and_then(Value::as_str),
+            Some("https://silo.lan:8090/silo/item/movie-tmdb-27205"),
+            "the address Foreseerr uses"
         );
         Ok(())
     }

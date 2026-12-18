@@ -30,6 +30,7 @@ pub mod scanbase;
 pub mod scanmedia;
 pub mod scantmdb;
 pub mod scheduler;
+pub mod siloscan;
 pub mod syncutil;
 pub mod watchlist_sync;
 

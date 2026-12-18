@@ -124,6 +124,25 @@ const JELLYFIN_JOBS: [JobDef; 2] = [
     ),
 ];
 
+const SILO_JOBS: [JobDef; 2] = [
+    def(
+        "silo-recently-added-scan",
+        "Silo Recently Added Scan",
+        "Silo Recently Added Scan",
+        "minutes",
+        Weight::Heavy,
+        Cancel::StopsRunning,
+    ),
+    def(
+        "silo-full-scan",
+        "Silo Full Library Scan",
+        "Silo Full Library Scan",
+        "hours",
+        Weight::Heavy,
+        Cancel::StopsRunning,
+    ),
+];
+
 const COMMON_JOBS: [JobDef; 11] = [
     def(
         "radarr-scan",
@@ -227,6 +246,7 @@ pub fn definition(id: &str) -> Option<&'static JobDef> {
     PLEX_JOBS
         .iter()
         .chain(JELLYFIN_JOBS.iter())
+        .chain(SILO_JOBS.iter())
         .chain(COMMON_JOBS.iter())
         .find(|d| d.id == id)
 }
@@ -249,6 +269,8 @@ async fn run_job(id: &str, job: &JobCtx) -> anyhow::Result<()> {
         "plex-full-scan" => super::plexscan::run_full(job).await,
         "jellyfin-recently-added-scan" => super::jellyfinscan::run_recent(job).await,
         "jellyfin-full-scan" => super::jellyfinscan::run_full(job).await,
+        "silo-recently-added-scan" => super::siloscan::run_recent(job).await,
+        "silo-full-scan" => super::siloscan::run_full(job).await,
         "radarr-scan" => super::arrscan::run_radarr(job).await,
         "sonarr-scan" => super::arrscan::run_sonarr(job).await,
         "availability-sync" => super::availability_sync::run(job).await,
@@ -425,6 +447,7 @@ pub async fn start(state: Arc<AppState>) {
     {
         Some(1) => &PLEX_JOBS,
         Some(2 | 3) => &JELLYFIN_JOBS,
+        Some(crate::silo::SERVER_TYPE) => &SILO_JOBS,
         _ => &[],
     };
     let now = crate::clock::now_millis();
@@ -844,9 +867,10 @@ mod tests {
         let count = PLEX_JOBS
             .iter()
             .chain(JELLYFIN_JOBS.iter())
+            .chain(SILO_JOBS.iter())
             .chain(COMMON_JOBS.iter())
             .count();
-        assert_eq!(count, 17, "every JobId");
+        assert_eq!(count, 19, "every JobId");
         assert_eq!(
             definition("jellyfin-full-scan").map(|d| (d.name, d.log_name)),
             Some(("Jellyfin Full Library Scan", "Jellyfin Full Scan")),
