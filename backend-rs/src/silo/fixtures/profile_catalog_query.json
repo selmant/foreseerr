@@ -1,0 +1,139 @@
+{
+  "window_cursor": "CURSOR",
+  "items": [
+    {
+      "content_id": "series-tvdb-81189",
+      "play_content_id": "episode-tvdb-81189-1-2",
+      "type": "series",
+      "title": "Breaking Bad",
+      "year": 2008,
+      "genres": ["Drama", "Crime", "Thriller", "Western"],
+      "studios": [
+        "Sony Pictures Television",
+        "High Bridge Productions",
+        "Gran Via Productions"
+      ],
+      "networks": ["AMC"],
+      "content_rating": "TV-MA",
+      "status": "matched",
+      "show_status": "ended",
+      "rating_tmdb": 8.962,
+      "imdb_id": "tt0903747",
+      "tmdb_id": "1396",
+      "tvdb_id": "81189",
+      "original_language": "en",
+      "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security.",
+      "last_air_date": "2013-09-29",
+      "added_at": "2026-12-18T21:20:10.273Z",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w500.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=1797652800&sig=SIGNATURE",
+      "poster_thumbhash": "0fgJFQIYaH+FpkeHd3Z4WCiLUDB4",
+      "backdrop_url": "/api/v2/artwork/tvdb/series/81189/backdrop/w300.93efc3a7f57e6b9a9959afd4311e6a6dfef5fd6530c64059bac75b271787f5b6.webp?exp=1797652800&sig=SIGNATURE",
+      "backdrop_thumbhash": "3QgKJIIaFphwl4mFaYgEkkcgeQ==",
+      "logo_url": "/api/v2/artwork/tvdb/series/81189/logo/w500.100f15b3993edc2c1cd5427c8917564c2c0503c1f4307bc061d25a8c54045ad5.webp?exp=1797652800&sig=SIGNATURE",
+      "overlay_summary": {
+        "resolution": "720p",
+        "audio": "AAC",
+        "audio_channels": "Mono",
+        "video_codec": "H.264",
+        "container": "MKV",
+        "aspect_ratio": "16:9"
+      },
+      "user_state": {
+        "played": false,
+        "is_favorite": false,
+        "in_watchlist": false,
+        "not_interested": false,
+        "watched_count": 1,
+        "unplayed_count": 2
+      }
+    },
+    {
+      "content_id": "movie-tmdb-603",
+      "play_content_id": "movie-tmdb-603",
+      "type": "movie",
+      "title": "The Matrix",
+      "year": 1999,
+      "runtime": 136,
+      "genres": ["Action", "Science Fiction"],
+      "studios": [
+        "Village Roadshow Pictures",
+        "Groucho II Film Partnership",
+        "Silver Pictures",
+        "Warner Bros. Pictures"
+      ],
+      "content_rating": "R",
+      "status": "matched",
+      "rating_tmdb": 8.268,
+      "imdb_id": "tt0133093",
+      "tmdb_id": "603",
+      "original_language": "en",
+      "overview": "The Matrix tells the story of a computer hacker who joins a group of underground insurgents fighting the vast and powerful computers who now rule the earth.",
+      "release_date": "1999-03-31",
+      "added_at": "2026-12-18T21:20:08.909Z",
+      "poster_url": "/api/v2/artwork/tmdb/movies/603/poster/w500.b00d9be42081a968018c38656a9a11a626a947ce0cbdac868b602b903fc97405.webp?exp=1797652800&sig=SIGNATURE",
+      "poster_thumbhash": "TrgNDQiXaH+Hp2h4eIdnZ6d/egV4",
+      "backdrop_url": "/api/v2/artwork/tmdb/movies/603/backdrop/w300.4cf070f7ae06d0fe1d1603f09b106e0c42e5bc42dfe3e81d32a94cb660cfe4a8.webp?exp=1797652800&sig=SIGNATURE",
+      "backdrop_thumbhash": "7vcVDIL6dIhslYiIhnf6a6mPpw==",
+      "logo_url": "/api/v2/artwork/tmdb/movies/603/logo/w500.7616bc5174e82ce0ad804142cf6972e1ea5d86a6b70f7f039d6fdfc4ad4b070e.webp?exp=1797652800&sig=SIGNATURE",
+      "overlay_summary": {
+        "resolution": "720p",
+        "audio": "AAC",
+        "audio_channels": "Mono",
+        "video_codec": "H.264",
+        "container": "MKV",
+        "aspect_ratio": "16:9"
+      },
+      "user_state": {
+        "played": false,
+        "is_favorite": false,
+        "in_watchlist": false,
+        "not_interested": false
+      }
+    },
+    {
+      "content_id": "movie-tmdb-27205",
+      "play_content_id": "movie-tmdb-27205",
+      "type": "movie",
+      "title": "Inception",
+      "year": 2010,
+      "runtime": 148,
+      "genres": ["Action", "Science Fiction", "Crime"],
+      "studios": ["Warner Bros. Pictures", "Legendary Pictures", "Syncopy"],
+      "content_rating": "PG-13",
+      "status": "matched",
+      "rating_tmdb": 8.373,
+      "imdb_id": "tt1375666",
+      "tmdb_id": "27205",
+      "original_language": "en",
+      "overview": "Cobb, a skilled thief who commits corporate espionage by infiltrating the subconscious of his targets is offered a chance to regain his old life as payment for a task considered to be impossible: \"inception\", the implantation of another person's idea into a target's subconscious.",
+      "release_date": "2010-07-15",
+      "added_at": "2026-12-18T21:20:08.909Z",
+      "position_seconds": 12,
+      "duration_seconds": 30,
+      "poster_url": "/api/v2/artwork/tmdb/movies/27205/poster/w500.fb60bf025891348d4520eb89ff7b688df1809e7de39ff2238b9a331124329240.webp?exp=1797652800&sig=SIGNATURE",
+      "poster_thumbhash": "TtcJDQQ4Z4t4B7hoiHd3h7NgXgr3",
+      "backdrop_url": "/api/v2/artwork/tmdb/movies/27205/backdrop/w300.de1331632c2bcba44bd0b8d1f7d8904761ebda04727f28eec5ef3ddde6bfa87e.webp?exp=1797652800&sig=SIGNATURE",
+      "backdrop_thumbhash": "l+cJFICmZmkKXIhEeImUf0dr+g==",
+      "logo_url": "/api/v2/artwork/tmdb/movies/27205/logo/w500.4635492667d70ec36820a01c87f4471c5a69b7d07c879eb361b4efe9ae0d14b5.webp?exp=1797652800&sig=SIGNATURE",
+      "overlay_summary": {
+        "resolution": "720p",
+        "audio": "AAC",
+        "audio_channels": "Mono",
+        "video_codec": "H.264",
+        "container": "MKV",
+        "aspect_ratio": "16:9"
+      },
+      "user_state": {
+        "played": false,
+        "is_favorite": false,
+        "in_watchlist": false,
+        "not_interested": false
+      }
+    }
+  ],
+  "page": {
+    "has_more": false
+  },
+  "total": 3,
+  "total_exact": true
+}

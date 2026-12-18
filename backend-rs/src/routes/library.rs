@@ -1,5 +1,7 @@
-//! `GET /library/*` (`server/routes/library.ts`): the Library tab, read
-//! from the signed-in user's linked Jellyfin account. Mounted behind
+//! `GET /library/*` (`server/routes/library.ts`): the Library tab.
+//!
+//! It is read from the signed-in user's linked Jellyfin account, or on
+//! Silo from their Silo profile (`crate::silolibrary`). Mounted behind
 //! `isAuthenticated()`, so any signed-in user.
 
 use std::future::Future;
@@ -15,6 +17,7 @@ use crate::auth::CurrentUser;
 use crate::jellyfin::{js_trim, MAX_SAFE_INTEGER};
 use crate::library::{ImageOutcome, Lib, Page, WatchNowFail};
 use crate::librarymap::{is_jellyfin_item_id, BrowseQuery};
+use crate::silolibrary::{is_content_id, MarkFail, SiloLib};
 use crate::tmdb::js_numbers;
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -38,10 +41,38 @@ pub(super) const ROUTES: &Table = &[
         Method::GET,
         episodes,
     ),
+    (
+        "/api/v1/library/items/{id}/watched",
+        Method::POST,
+        mark_watched,
+    ),
+    (
+        "/api/v1/library/items/{id}/watched",
+        Method::DELETE,
+        mark_unwatched,
+    ),
 ];
 
 /// Most `genre` values taken here; more go to Node.
 const MAX_GENRES: usize = 20;
+
+/// The Silo Library, when Silo is the media server.
+fn silo<'a>(ctx: &'a Ready<'a>, user: &CurrentUser) -> Option<SiloLib<'a>> {
+    crate::silo::is_media_server(&ctx.settings).then_some(SiloLib {
+        state: ctx.state,
+        settings: &ctx.settings,
+        user_id: user.id,
+    })
+}
+
+/// Whether `id` is an item id of the media server's kind.
+fn item_id(ctx: &Ready<'_>, id: &str) -> bool {
+    if crate::silo::is_media_server(&ctx.settings) {
+        is_content_id(id)
+    } else {
+        is_jellyfin_item_id(id)
+    }
+}
 
 fn lib<'a>(ctx: &'a Ready<'a>, user: &CurrentUser) -> Lib<'a> {
     Lib {
@@ -371,6 +402,9 @@ fn watch_now<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(user) => user,
             Err(why) => return Outcome::forward(why),
         };
+        if let Some(silo) = silo(ctx, user) {
+            return answer(ctx, silo.watch_now().await);
+        }
         match lib(ctx, user).watch_now().await {
             Ok(value) => ctx.json(&js_numbers(value)),
             Err(WatchNowFail::Forward(why)) => Outcome::forward(why),
@@ -410,14 +444,18 @@ async fn list_available(ctx: &Ready<'_>, require_query: bool) -> Outcome {
         };
         return ctx.json(&js_numbers(page_json(empty, query.take, query.skip)));
     }
-    let result = lib(ctx, user)
-        .available(
-            query.take,
-            query.skip,
-            query.media_type,
-            (!q.is_empty()).then_some(q),
-        )
-        .await;
+    let q = (!q.is_empty()).then_some(q);
+    let result = match silo(ctx, user) {
+        Some(silo) => {
+            silo.available(query.take, query.skip, query.media_type, q)
+                .await
+        }
+        None => {
+            lib(ctx, user)
+                .available(query.take, query.skip, query.media_type, q)
+                .await
+        }
+    };
     answer(
         ctx,
         result.map(|page| page_json(page, query.take, query.skip)),
@@ -449,6 +487,13 @@ fn browse<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             },
             |q| validated_browse(&q),
         );
+        if let Some(silo) = silo(ctx, user) {
+            let result = match parsed {
+                Ok(query) => silo.browse(&query).await,
+                Err(why) => Err(why),
+            };
+            return answer(ctx, result.map(|page| page_json(page, take, skip)));
+        }
         let lib = lib(ctx, user);
         let result = match parsed {
             Ok(query) => lib.browse(&query).await,
@@ -475,6 +520,9 @@ fn facets<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(media_type) => media_type,
             Err(why) => return Outcome::forward(why),
         };
+        if let Some(silo) = silo(ctx, user) {
+            return answer(ctx, silo.facets(media_type).await);
+        }
         answer(ctx, lib(ctx, user).facets(media_type).await)
     })
 }
@@ -490,8 +538,11 @@ fn item<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(found) => found,
             Err(why) => return Outcome::forward(why),
         };
-        if !is_jellyfin_item_id(&id) {
+        if !item_id(ctx, &id) {
             return ctx.error(404, "Not found");
+        }
+        if let Some(silo) = silo(ctx, user) {
+            return answer(ctx, silo.inspector(&id).await);
         }
         answer(ctx, lib(ctx, user).inspector(&id).await)
     })
@@ -518,10 +569,14 @@ fn image<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 ))
             }
         };
-        if !is_jellyfin_item_id(&id) {
+        if !item_id(ctx, &id) {
             return ctx.error(404, "Not found");
         }
-        match lib(ctx, user).image(&id, primary).await {
+        let image = match silo(ctx, user) {
+            Some(silo) => silo.image(&id, primary).await,
+            None => lib(ctx, user).image(&id, primary).await,
+        };
+        match image {
             Ok(ImageOutcome::Image(bytes, content_type)) => {
                 let Ok(content_type) = HeaderValue::from_str(&content_type) else {
                     return Outcome::forward(String::from("an unsupported image content type"));
@@ -551,8 +606,11 @@ fn series<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(found) => found,
             Err(why) => return Outcome::forward(why),
         };
-        if !is_jellyfin_item_id(&id) {
+        if !item_id(ctx, &id) {
             return ctx.error(404, "Not found");
+        }
+        if let Some(silo) = silo(ctx, user) {
+            return answer(ctx, silo.series_detail(&id).await);
         }
         let result = lib(ctx, user).series_detail(&id).await;
         answer(ctx, result.map(|detail| detail.to_value()))
@@ -570,14 +628,63 @@ fn episodes<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(found) => found,
             Err(why) => return Outcome::forward(why),
         };
-        if !is_jellyfin_item_id(&series_id) || !is_jellyfin_item_id(&season_id) {
+        if !item_id(ctx, &series_id) || !item_id(ctx, &season_id) {
             return ctx.error(404, "Not found");
+        }
+        if let Some(silo) = silo(ctx, user) {
+            return answer(ctx, silo.season_episodes(&series_id, &season_id).await);
         }
         answer(
             ctx,
             lib(ctx, user).season_episodes(&series_id, &season_id).await,
         )
     })
+}
+
+/// `POST /library/items/{id}/watched`.
+fn mark_watched<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+    Box::pin(set_watched(ctx, true))
+}
+
+/// `DELETE /library/items/{id}/watched`.
+fn mark_unwatched<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+    Box::pin(set_watched(ctx, false))
+}
+
+/// Marks a title watched or not on Silo, as the user's profile. Jellyfin
+/// marks through `/media-actions`.
+async fn set_watched(ctx: &Ready<'_>, watched: bool) -> Outcome {
+    let found = ctx
+        .no_query()
+        .and_then(|()| ctx.authenticated(0))
+        .and_then(|user| Ok((user, segment(ctx, 1)?)));
+    let (user, id) = match found {
+        Ok(found) => found,
+        Err(why) => return Outcome::forward(why),
+    };
+    let code = |status: u16, code: &str| {
+        let mut body = Map::new();
+        body.insert(String::from("code"), Value::from(code));
+        ctx.json_with(status, &Value::Object(body))
+    };
+    let Some(silo) = silo(ctx, user) else {
+        return code(409, "unsupported_media_server");
+    };
+    if !is_content_id(&id) {
+        return ctx.error(404, "Not found");
+    }
+    match silo.set_watched(&id, watched).await {
+        Ok(()) => {
+            let mut body = Map::new();
+            body.insert(String::from("watched"), Value::Bool(watched));
+            ctx.json(&Value::Object(body))
+        }
+        Err(MarkFail::Code(status, why)) => code(status, why),
+        Err(MarkFail::Internal(why)) => {
+            tracing::error!("Marking a Silo title failed: {why}");
+            ctx.error(500, "Failed to update watch status")
+        }
+    }
 }
 
 #[cfg(test)]

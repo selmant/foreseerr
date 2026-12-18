@@ -59,6 +59,7 @@ pub mod searxng;
 pub mod servarr;
 pub mod settings;
 pub mod silo;
+pub mod silolibrary;
 pub mod silosession;
 pub mod simkl;
 pub mod simklapi;

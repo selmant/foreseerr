@@ -3,9 +3,11 @@
 //! A user's Silo sign-in (`POST /auth/silo`) opens a login session of their
 //! account. Foreseerr keeps it, because some things only the account's own
 //! login session may do: an API key, or an administrator acting as the
-//! account, is refused. Foreseerr uses it to approve the Foreseerr Player's
-//! device sign-in (`approveDeviceLogin`), so the player gets a login session
-//! of its own for the same account.
+//! account, is refused. Foreseerr uses it to
+//!
+//! - approve the Foreseerr Player's device sign-in (`approveDeviceLogin`),
+//!   so the player gets a login session of its own for the same account;
+//! - mark titles watched or unwatched as the user's profile.
 //!
 //! Only the refresh token is stored, sealed with the vault
 //! ([`crate::vault`]) and bound to the user's row, in `silo_session`. It is
@@ -169,6 +171,27 @@ async fn stored(state: &AppState, user_id: i64) -> Result<Option<(String, Secret
             Ok(None)
         }
     }
+}
+
+/// Whether a session is kept for `user_id` (it may still turn out to be
+/// gone at Silo).
+///
+/// # Errors
+///
+/// When the database fails.
+pub async fn is_kept(state: &AppState, user_id: i64) -> Result<bool, SessionError> {
+    if cached(user_id).is_some() {
+        return Ok(true);
+    }
+    let rows = state
+        .db
+        .rows(
+            r#"SELECT "userId" FROM "silo_session" WHERE "userId" = ?1"#,
+            &[Bind::Int(user_id)],
+        )
+        .await
+        .map_err(|e| SessionError::Internal(format!("{e:#}")))?;
+    Ok(!rows.is_empty())
 }
 
 /// Forgets the kept session (not signing it out at Silo).

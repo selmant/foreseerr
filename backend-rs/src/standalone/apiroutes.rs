@@ -4,7 +4,7 @@
 use super::fallback::ApiRoute;
 
 /// Every documented route.
-pub(super) static ROUTES: [ApiRoute; 291] = [
+pub(super) static ROUTES: [ApiRoute; 292] = [
     ApiRoute {
         template: "/api/v1/ai/feedback",
         segments: &[Some("api"), Some("v1"), Some("ai"), Some("feedback")],
@@ -464,6 +464,11 @@ pub(super) static ROUTES: [ApiRoute; 291] = [
         template: "/api/v1/library/items/{jellyfinItemId}/images/{imageType}",
         segments: &[Some("api"), Some("v1"), Some("library"), Some("items"), None, Some("images"), None],
         methods: &[("GET", true)],
+    },
+    ApiRoute {
+        template: "/api/v1/library/items/{jellyfinItemId}/watched",
+        segments: &[Some("api"), Some("v1"), Some("library"), Some("items"), None, Some("watched")],
+        methods: &[("POST", true), ("DELETE", true)],
     },
     ApiRoute {
         template: "/api/v1/library/items/{jellyfinItemId}",

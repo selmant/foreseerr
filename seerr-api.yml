@@ -3284,6 +3284,12 @@ components:
           type: number
         watched:
           type: boolean
+    LibraryWatchedResponse:
+      type: object
+      required: [watched]
+      properties:
+        watched:
+          type: boolean
     LibrarySeasonEpisodesResponse:
       type: object
       required: [jellyfinSeriesId, jellyfinSeasonId, episodes]
@@ -3296,6 +3302,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LibraryEpisode'
+        canMarkWatched:
+          type: boolean
+          description: >-
+            Silo only: whether Foreseerr keeps a Silo session for the user,
+            so episodes can be marked with
+            `/library/items/{jellyfinItemId}/watched`. Jellyfin marks through
+            `/media-actions`.
         code:
           type: string
           enum:
@@ -13502,7 +13515,9 @@ paths:
       description: >
         Unified movie or series inspector. Episode ids resolve to the parent
         series. Series play targets use next-up/resume, then first episode for
-        rewatch.
+        rewatch. On Silo every `jellyfin…Id` of the Library is a Silo content
+        id (`movie-tmdb-603`), and the play target is Silo's own pick for the
+        user's profile.
       tags:
         - library
       parameters:
@@ -13561,6 +13576,73 @@ paths:
           description: Unauthorized
         '404':
           description: Image or item not found
+  /library/items/{jellyfinItemId}/watched:
+    post:
+      x-foreseerr: true
+      summary: Mark a Silo library title watched
+      description: >
+        Silo only. Marks a movie or episode (a series or season: every
+        episode) watched for the user's Silo profile, with the Silo session
+        Foreseerr keeps from the user's sign-in. Jellyfin marks through
+        `/media-actions`. Error answers carry `{ code }`.
+      tags:
+        - library
+      parameters:
+        - in: path
+          name: jellyfinItemId
+          required: true
+          description: The Silo content id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Marked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryWatchedResponse'
+        '401':
+          description: Unauthorized
+        '404':
+          description: '`not_found`'
+        '409':
+          description: >-
+            `silo_sign_in_required` (no usable Silo session: sign in with
+            Silo again), `profile_pin_required` (the profile is PIN-locked),
+            `not_linked` or `unsupported_media_server`
+        '503':
+          description: '`server_unreachable`'
+    delete:
+      x-foreseerr: true
+      summary: Mark a Silo library title unwatched
+      description: >
+        Silo only. The opposite of the `POST`, with the same answers.
+      tags:
+        - library
+      parameters:
+        - in: path
+          name: jellyfinItemId
+          required: true
+          description: The Silo content id.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Marked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryWatchedResponse'
+        '401':
+          description: Unauthorized
+        '404':
+          description: '`not_found`'
+        '409':
+          description: >-
+            `silo_sign_in_required`, `profile_pin_required`, `not_linked` or
+            `unsupported_media_server`
+        '503':
+          description: '`server_unreachable`'
   /library/series/{jellyfinSeriesId}:
     get:
       x-foreseerr: true
@@ -13601,6 +13683,9 @@ paths:
         - in: path
           name: seasonId
           required: true
+          description: >-
+            A Jellyfin season id; on Silo the season number (as the series
+            panel lists it in `jellyfinSeasonId`).
           schema:
             type: string
       responses:

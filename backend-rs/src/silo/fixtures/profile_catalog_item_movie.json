@@ -1,0 +1,181 @@
+{
+  "content_id": "movie-tmdb-27205",
+  "play_content_id": "movie-tmdb-27205",
+  "type": "movie",
+  "title": "Inception",
+  "year": 2010,
+  "runtime": 148,
+  "genres": ["Action", "Science Fiction", "Crime"],
+  "studios": ["Warner Bros. Pictures", "Legendary Pictures", "Syncopy"],
+  "content_rating": "PG-13",
+  "status": "",
+  "rating_tmdb": 8.373,
+  "imdb_id": "tt1375666",
+  "tmdb_id": "27205",
+  "overview": "Cobb, a skilled thief who commits corporate espionage by infiltrating the subconscious of his targets is offered a chance to regain his old life as payment for a task considered to be impossible: \"inception\", the implantation of another person's idea into a target's subconscious.",
+  "release_date": "2010-07-15",
+  "poster_url": "/api/v2/artwork/tmdb/movies/27205/poster/w500.fb60bf025891348d4520eb89ff7b688df1809e7de39ff2238b9a331124329240.webp?exp=1797652800&sig=SIGNATURE",
+  "poster_thumbhash": "TtcJDQQ4Z4t4B7hoiHd3h7NgXgr3",
+  "backdrop_url": "/api/v2/artwork/tmdb/movies/27205/backdrop/w1920.de1331632c2bcba44bd0b8d1f7d8904761ebda04727f28eec5ef3ddde6bfa87e.webp?exp=1797652800&sig=SIGNATURE",
+  "backdrop_thumbhash": "l+cJFICmZmkKXIhEeImUf0dr+g==",
+  "logo_url": "/api/v2/artwork/tmdb/movies/27205/logo/w500.4635492667d70ec36820a01c87f4471c5a69b7d07c879eb361b4efe9ae0d14b5.webp?exp=1797652800&sig=SIGNATURE",
+  "overlay_summary": {
+    "resolution": "720p",
+    "audio": "AAC",
+    "audio_channels": "Mono",
+    "video_codec": "H.264",
+    "container": "MKV",
+    "aspect_ratio": "16:9"
+  },
+  "user_state": {
+    "played": false,
+    "is_favorite": false,
+    "in_watchlist": false,
+    "not_interested": false
+  },
+  "original_title": "Inception",
+  "tagline": "Your mind is the scene of the crime.",
+  "backdrop_urls": [
+    "/api/v2/artwork/tmdb/movies/27205/backdrop/w1920.de1331632c2bcba44bd0b8d1f7d8904761ebda04727f28eec5ef3ddde6bfa87e.webp?exp=1797652800&sig=SIGNATURE"
+  ],
+  "countries": ["US", "GB"],
+  "user_data": {
+    "position_seconds": 12,
+    "duration_seconds": 30,
+    "is_in_progress": true,
+    "watched_count": 0,
+    "unplayed_count": 0,
+    "in_progress_count": 0,
+    "played": false,
+    "last_file_id": "1",
+    "last_resolution": "720p",
+    "last_hdr": false,
+    "last_codec_video": "h264"
+  },
+  "versions": [
+    {
+      "file_id": "1",
+      "resolution": "720p",
+      "codec_video": "h264",
+      "codec_audio": "aac",
+      "hdr": false,
+      "container": "mkv",
+      "file_size": 1053028,
+      "duration": 30,
+      "bitrate": 280,
+      "added_at": "2026-12-18T21:20:08.520Z",
+      "effective_audio_track_index": 0,
+      "effective_audio_language": "en",
+      "video_tracks": [
+        {
+          "title": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+          "codec": "h264",
+          "dv_config_present": false,
+          "dv_bl_compat_id_present": false,
+          "dv_enhancement_layer": "none",
+          "profile": "High 4:4:4 Predictive",
+          "level": 31,
+          "width": 1280,
+          "height": 720,
+          "aspect_ratio": "16:9",
+          "interlaced": false,
+          "frame_rate": "24.000",
+          "video_range_type": "SDR",
+          "color_range": "tv",
+          "bit_depth": 8,
+          "pixel_format": "yuv444p",
+          "hdr10_plus": false
+        }
+      ],
+      "audio_tracks": [
+        {
+          "title": "AAC (Advanced Audio Coding)",
+          "codec": "aac",
+          "profile": "LC",
+          "layout": "mono",
+          "channels": 1,
+          "sample_rate": 44100,
+          "default": false
+        }
+      ]
+    }
+  ],
+  "playback_variants": [
+    {
+      "variant_id": "default",
+      "part_count": 1,
+      "total_duration": 30,
+      "default_file_id": "1",
+      "parts": [
+        {
+          "part_index": 1,
+          "default_file_id": "1",
+          "total_duration": 30,
+          "versions": [
+            {
+              "file_id": "1",
+              "resolution": "720p",
+              "codec_video": "h264",
+              "codec_audio": "aac",
+              "hdr": false,
+              "container": "mkv",
+              "file_size": 1053028,
+              "duration": 30,
+              "bitrate": 280,
+              "added_at": "2026-12-18T21:20:08.520Z",
+              "effective_audio_track_index": 0,
+              "effective_audio_language": "en",
+              "video_tracks": [
+                {
+                  "title": "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10",
+                  "codec": "h264",
+                  "dv_config_present": false,
+                  "dv_bl_compat_id_present": false,
+                  "dv_enhancement_layer": "none",
+                  "profile": "High 4:4:4 Predictive",
+                  "level": 31,
+                  "width": 1280,
+                  "height": 720,
+                  "aspect_ratio": "16:9",
+                  "interlaced": false,
+                  "frame_rate": "24.000",
+                  "video_range_type": "SDR",
+                  "color_range": "tv",
+                  "bit_depth": 8,
+                  "pixel_format": "yuv444p",
+                  "hdr10_plus": false
+                }
+              ],
+              "audio_tracks": [
+                {
+                  "title": "AAC (Advanced Audio Coding)",
+                  "codec": "aac",
+                  "profile": "LC",
+                  "layout": "mono",
+                  "channels": 1,
+                  "sample_rate": 44100,
+                  "default": false
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "rating_sources": [
+    {
+      "source": "tmdb",
+      "score": 83.73,
+      "votes": 41053
+    }
+  ],
+  "ratings": [
+    {
+      "source": "tmdb",
+      "name": "TMDB",
+      "score": 83.72999999999999,
+      "display": "8.4"
+    }
+  ]
+}

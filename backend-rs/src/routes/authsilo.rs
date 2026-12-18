@@ -5,7 +5,8 @@
 //! to `POST /api/v2/auth/login`. Foreseerr reads the account's profiles
 //! with the login session it opens (and at setup mints the server API key
 //! with it), then keeps it for the user (`crate::silosession`): approving
-//! the Foreseerr Player's sign-in needs the account's own session. A sign-in that ends without a Foreseerr user
+//! the Foreseerr Player's sign-in and marking titles watched need the
+//! account's own session. A sign-in that ends without a Foreseerr user
 //! signs the session out again.
 //!
 //! A Foreseerr user is linked to a Silo account by `siloUserId`, and acts

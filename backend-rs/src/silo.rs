@@ -9,10 +9,11 @@
 //!
 //! Foreseerr keeps one long-lived credential for server-wide reads: an
 //! unscoped API key of an administrator account, minted at setup through
-//! the administrator's sign-in (`POST /admin/api-keys`). Per-user sign-ins
-//! open a login session that Foreseerr keeps (sealed, see
+//! the administrator's sign-in (`POST /admin/api-keys`). It also reads a
+//! user's library as their profile (`/admin/users/{id}/profiles/{pid}/…`).
+//! Per-user sign-ins open a login session that Foreseerr keeps (sealed, see
 //! `crate::silosession`) for what only the account itself may do: approve
-//! the Foreseerr Player's device sign-in.
+//! the Foreseerr Player's device sign-in and mark titles watched.
 
 use std::fmt;
 use std::time::Duration;
@@ -552,6 +553,160 @@ fn wait_for(problem: &Problem) -> Option<Duration> {
     (wait <= MAX_WAIT).then_some(wait)
 }
 
+/// One title of a catalog page as a profile sees it (`CatalogBrowseItem`),
+/// the parts Foreseerr reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct BrowseItem {
+    /// The item id.
+    pub content_id: String,
+    /// What Play starts: the item itself, or a series' next episode for the
+    /// profile (resume, else the next unwatched, else the first).
+    #[serde(default)]
+    pub play_content_id: Option<String>,
+    /// `movie`, `series` or `episode`.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// The title; an episode's own title.
+    #[serde(default)]
+    pub title: String,
+    /// Release year.
+    #[serde(default)]
+    pub year: Option<i64>,
+    /// Genres.
+    #[serde(default)]
+    pub genres: Vec<String>,
+    /// Overview.
+    #[serde(default)]
+    pub overview: Option<String>,
+    /// Runtime in minutes.
+    #[serde(default)]
+    pub runtime: Option<i64>,
+    /// When Silo first saw the item (RFC 3339).
+    #[serde(default)]
+    pub added_at: Option<String>,
+    /// The poster (an episode's still), a signed server-relative URL.
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    /// The backdrop, a signed server-relative URL.
+    #[serde(default)]
+    pub backdrop_url: Option<String>,
+    /// TMDB id: the movie's, the series', or for an episode the episode's.
+    #[serde(default)]
+    pub tmdb_id: Option<String>,
+    /// An episode's series.
+    #[serde(default)]
+    pub series_id: Option<String>,
+    /// An episode's series title.
+    #[serde(default)]
+    pub series_title: Option<String>,
+    /// An episode's season.
+    #[serde(default)]
+    pub season_number: Option<i64>,
+    /// An episode's number in its season.
+    #[serde(default)]
+    pub episode_number: Option<i64>,
+    /// The profile's state of the title.
+    #[serde(default)]
+    pub user_state: UserState,
+}
+
+impl BrowseItem {
+    /// The TMDB id as a number (not an episode's: that one is the
+    /// episode's own).
+    #[must_use]
+    pub fn tmdb(&self) -> Option<i64> {
+        if self.kind == "episode" {
+            return None;
+        }
+        CatalogItem::number(self.tmdb_id.as_ref())
+    }
+}
+
+/// `CatalogUserState`, the parts Foreseerr reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct UserState {
+    /// Watched (a series: every episode).
+    #[serde(default)]
+    pub played: bool,
+    /// A series' watched episodes.
+    #[serde(default)]
+    pub watched_count: Option<i64>,
+    /// A series' episodes left to watch.
+    #[serde(default)]
+    pub unplayed_count: Option<i64>,
+}
+
+/// The profile's progress on one item (`CatalogItemUserData`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct UserData {
+    /// Where playback stopped, in seconds.
+    #[serde(default)]
+    pub position_seconds: Option<f64>,
+    /// The played file's length, in seconds.
+    #[serde(default)]
+    pub duration_seconds: Option<f64>,
+    /// Started and not finished.
+    #[serde(default)]
+    pub is_in_progress: bool,
+    /// Watched.
+    #[serde(default)]
+    pub played: bool,
+}
+
+impl UserData {
+    /// How far playback got, in whole percent, while in progress.
+    #[must_use]
+    pub fn progress_percent(&self) -> Option<f64> {
+        let (Some(position), Some(duration)) = (self.position_seconds, self.duration_seconds)
+        else {
+            return None;
+        };
+        (self.is_in_progress && duration > 0.0 && position > 0.0)
+            .then(|| (position / duration * 100.0).round().clamp(0.0, 100.0))
+    }
+}
+
+/// One item as a profile sees it (`CatalogItemDetail`), the parts Foreseerr
+/// reads.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ItemDetail {
+    /// What the browse listing carries too.
+    #[serde(flatten)]
+    pub item: BrowseItem,
+    /// The profile's progress.
+    #[serde(default)]
+    pub user_data: Option<UserData>,
+}
+
+/// A page of a profile's catalog (`CatalogBrowseCollection`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct BrowsePage {
+    /// The titles.
+    pub items: Vec<BrowseItem>,
+    /// How many titles match.
+    #[serde(default)]
+    pub total: Option<i64>,
+    /// Paging.
+    #[serde(default)]
+    page: Option<BrowsePageInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct BrowsePageInfo {
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+/// `CatalogFilters`, the parts Foreseerr reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Filters {
+    /// The genres the profile's titles have.
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
 /// A device sign-in request as an approver looks it up (`DeviceLogin`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DeviceLogin {
@@ -577,6 +732,8 @@ pub struct Silo {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
+    /// `X-Profile-Id`: the household profile requests act for.
+    profile: Option<String>,
 }
 
 impl Silo {
@@ -588,6 +745,7 @@ impl Silo {
             http,
             base: base.trim_end_matches('/').to_owned(),
             token: token.filter(|t| !t.is_empty()).map(str::to_owned),
+            profile: None,
         }
     }
 
@@ -605,6 +763,15 @@ impl Silo {
     #[must_use]
     pub fn with_token(&self, token: &str) -> Self {
         Self::new(self.http.clone(), &self.base, Some(token))
+    }
+
+    /// The same server and credential, acting for a household profile
+    /// (`X-Profile-Id`).
+    #[must_use]
+    pub fn with_profile(&self, profile: &str) -> Self {
+        let mut out = self.clone();
+        out.profile = Some(profile.to_owned()).filter(|p| !p.is_empty());
+        out
     }
 
     /// The address requests go to.
@@ -648,6 +815,9 @@ impl Silo {
                 .header("X-Silo-Device-Platform", DEVICE_PLATFORM);
             if let Some(token) = &self.token {
                 req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some(profile) = &self.profile {
+                req = req.header("X-Profile-Id", profile);
             }
             if let Some(body) = body {
                 req = req
@@ -877,6 +1047,116 @@ impl Silo {
         self.all("/admin/catalog/items", &filter.query()).await
     }
 
+    /// The path of a profile's catalog as an administrator reads it.
+    fn profile_path(user_id: &str, profile_id: &str, rest: &str) -> String {
+        format!(
+            "/admin/users/{}/profiles/{}/catalog{rest}",
+            encode(user_id),
+            encode(profile_id)
+        )
+    }
+
+    /// `queryAdminUserProfileCatalogItems`: one page of a profile's catalog,
+    /// with its own access and watch state. `query` is a `CatalogQuery`.
+    ///
+    /// # Errors
+    ///
+    /// `403` unless the credential is an administrator's, `404` for an
+    /// unknown account or profile, `422` for a query Silo can't run.
+    pub async fn profile_query(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        query: &Value,
+    ) -> Result<BrowsePage, SiloError> {
+        let path = Self::profile_path(user_id, profile_id, "/query");
+        let mut page: BrowsePage = self
+            .json(
+                Method::POST,
+                &path,
+                &[("poster_width", String::from("400"))],
+                Some(query),
+            )
+            .await?;
+        page.items.retain(|i| !i.content_id.is_empty());
+        Ok(page)
+    }
+
+    /// Every page of a profile's catalog query, up to `max` titles.
+    ///
+    /// # Errors
+    ///
+    /// As [`Silo::profile_query`].
+    pub async fn profile_query_all(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        query: &Value,
+        max: usize,
+    ) -> Result<Vec<BrowseItem>, SiloError> {
+        let mut out: Vec<BrowseItem> = Vec::new();
+        let mut body = query.clone();
+        for _ in 0..MAX_PAGES {
+            let page = self.profile_query(user_id, profile_id, &body).await?;
+            out.extend(page.items);
+            let info = page.page.unwrap_or_default();
+            let next = info.next_cursor.filter(|c| !c.is_empty() && info.has_more);
+            match (next, body.as_object_mut()) {
+                (Some(cursor), Some(fields)) if out.len() < max => {
+                    fields.insert(String::from("cursor"), Value::from(cursor));
+                }
+                _ => {
+                    out.truncate(max);
+                    return Ok(out);
+                }
+            }
+        }
+        Err(SiloError::Unexpected(String::from(
+            "catalog query: too many pages",
+        )))
+    }
+
+    /// `getAdminUserProfileCatalogItem`: one item as a profile sees it.
+    ///
+    /// # Errors
+    ///
+    /// `404` when the item doesn't exist or the profile may not see it.
+    pub async fn profile_item(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        item_id: &str,
+    ) -> Result<ItemDetail, SiloError> {
+        let path = Self::profile_path(user_id, profile_id, &format!("/items/{}", encode(item_id)));
+        self.json(
+            Method::GET,
+            &path,
+            &[("poster_width", String::from("400"))],
+            None,
+        )
+        .await
+    }
+
+    /// `getAdminUserProfileCatalogFilters`: the facets of a profile's
+    /// catalog, for `type`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Silo::profile_query`].
+    pub async fn profile_filters(
+        &self,
+        user_id: &str,
+        profile_id: &str,
+        kind: &str,
+    ) -> Result<Filters, SiloError> {
+        let path = Self::profile_path(user_id, profile_id, "/filters");
+        let query = [
+            ("type", kind.to_owned()),
+            ("skip_technical", String::from("true")),
+        ];
+        self.json(Method::GET, &path, &query, None).await
+    }
+
     /// `getDeviceLogin`: a waiting device sign-in, by the code its device
     /// shows. Any credential may look one up.
     ///
@@ -911,6 +1191,80 @@ impl Silo {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned())
+    }
+
+    /// `markWatched` or `unmarkWatched` for the acting profile; a series or
+    /// season marks every episode.
+    ///
+    /// # Errors
+    ///
+    /// When Silo refuses: `403` for an API key or a profile the session may
+    /// not act for.
+    pub async fn set_watched(&self, item_id: &str, watched: bool) -> Result<(), SiloError> {
+        let method = if watched {
+            Method::POST
+        } else {
+            Method::DELETE
+        };
+        let path = format!("/watched/{}", encode(item_id));
+        self.send(method, &path, &[], None).await.map(drop)
+    }
+
+    /// An artwork URL from a catalog answer, on this server: a path under
+    /// `/api/v2/artwork/`, or a URL of the same origin. Anything else is
+    /// left alone.
+    #[must_use]
+    pub fn artwork_url(&self, url: &str) -> Option<String> {
+        let origin = reqwest::Url::parse(&self.base).ok()?;
+        if url.starts_with("/api/v2/artwork/") && !url.contains("..") {
+            let joined = reqwest::Url::parse(&format!("{}{url}", self.base)).ok()?;
+            return (joined.origin() == origin.origin()).then(|| joined.to_string());
+        }
+        let target = reqwest::Url::parse(url).ok()?;
+        (target.origin() == origin.origin()).then(|| target.to_string())
+    }
+
+    /// Fetch artwork (see [`Silo::artwork_url`]): the bytes and their
+    /// content type.
+    ///
+    /// # Errors
+    ///
+    /// When the URL isn't Silo artwork, or Silo answers otherwise.
+    pub async fn artwork(&self, url: &str) -> Result<(bytes::Bytes, String), SiloError> {
+        let Some(target) = self.artwork_url(url) else {
+            return Err(SiloError::Unexpected(String::from(
+                "artwork outside the Silo server",
+            )));
+        };
+        let res = self
+            .http
+            .get(&target)
+            .timeout(TIMEOUT)
+            .header(ACCEPT, "image/*")
+            .send()
+            .await
+            .map_err(|e| SiloError::Unreachable(crate::outbound::describe(&e)))?;
+        let status = res.status();
+        let content_type = res
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .to_owned();
+        let headers = res.headers().clone();
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| SiloError::Unreachable(crate::outbound::describe(&e)))?;
+        if !status.is_success() {
+            return Err(SiloError::Problem(problem(status, &headers, &bytes)));
+        }
+        if !content_type.starts_with("image/") {
+            return Err(SiloError::Unexpected(String::from(
+                "artwork isn't an image",
+            )));
+        }
+        Ok((bytes, content_type))
     }
 }
 

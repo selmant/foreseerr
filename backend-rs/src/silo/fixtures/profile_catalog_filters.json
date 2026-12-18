@@ -1,0 +1,28 @@
+{
+  "genres": [
+    "Action",
+    "Crime",
+    "Drama",
+    "Science Fiction",
+    "Thriller",
+    "Western"
+  ],
+  "studios": [
+    "Gran Via Productions",
+    "Groucho II Film Partnership",
+    "High Bridge Productions",
+    "Legendary Pictures",
+    "Silver Pictures",
+    "Sony Pictures Television",
+    "Syncopy",
+    "Village Roadshow Pictures",
+    "Warner Bros. Pictures"
+  ],
+  "networks": ["AMC"],
+  "countries": ["GB", "US"],
+  "original_languages": ["en"],
+  "content_ratings": ["PG-13", "R", "TV-MA"],
+  "authors": [],
+  "narrators": [],
+  "series": []
+}
