@@ -20,6 +20,7 @@ import type { User } from '@app/hooks/useUser';
 import { Permission, UserType, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import {
   BarsArrowDownIcon,
   BarsArrowUpIcon,
@@ -667,19 +668,11 @@ const UserList = () => {
             >
               <InboxArrowDownIcon />
               <span>
-                {settings.currentSettings.mediaServerType ===
-                MediaServerType.EMBY
-                  ? intl.formatMessage(messages.importfrommediaserver, {
-                      mediaServerName: 'Emby',
-                    })
-                  : settings.currentSettings.mediaServerType ===
-                      MediaServerType.PLEX
-                    ? intl.formatMessage(messages.importfrommediaserver, {
-                        mediaServerName: 'Plex',
-                      })
-                    : intl.formatMessage(messages.importfrommediaserver, {
-                        mediaServerName: 'Jellyfin',
-                      })}
+                {intl.formatMessage(messages.importfrommediaserver, {
+                  mediaServerName: mediaServerName(
+                    settings.currentSettings.mediaServerType
+                  ),
+                })}
               </span>
             </Button>
           </div>
@@ -911,6 +904,12 @@ const UserList = () => {
                   <Badge badgeType="success">
                     {intl.formatMessage(messages.mediaServerUser, {
                       mediaServerName: 'Emby',
+                    })}
+                  </Badge>
+                ) : user.userType === UserType.SILO ? (
+                  <Badge badgeType="primary">
+                    {intl.formatMessage(messages.mediaServerUser, {
+                      mediaServerName: 'Silo',
                     })}
                   </Badge>
                 ) : user.userType === UserType.JELLYFIN ? (

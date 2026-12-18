@@ -34,6 +34,10 @@ const messages = defineMessages('components.Login', {
   forgotpassword: 'Forgot Password?',
   quickconnect: 'Quick Connect',
   quickconnecterror: 'Quick Connect failed. Please try again.',
+  ratelimitederror:
+    '{mediaServerName} is limiting sign-in attempts. Try again in a minute.',
+  passwordchangeerror:
+    '{mediaServerName} asks you to change your password. Sign in to {mediaServerName} first, then try again.',
 });
 
 interface JellyfinLoginProps {
@@ -53,8 +57,11 @@ const JellyfinLogin = ({ revalidate, serverType }: JellyfinLoginProps) => {
         ? ServerType.JELLYFIN
         : serverType === MediaServerType.EMBY
           ? ServerType.EMBY
-          : 'Media Server',
+          : serverType === MediaServerType.SILO
+            ? ServerType.SILO
+            : 'Media Server',
   };
+  const silo = serverType === MediaServerType.SILO;
 
   const handleQuickConnectError = useCallback(
     (error: string) => {
@@ -72,9 +79,12 @@ const JellyfinLogin = ({ revalidate, serverType }: JellyfinLoginProps) => {
     ),
     password: Yup.string(),
   });
-  const baseUrl = settings.currentSettings.jellyfinExternalHost
-    ? settings.currentSettings.jellyfinExternalHost
-    : settings.currentSettings.jellyfinHost;
+  // Silo has no password reset page to send people to.
+  const baseUrl = silo
+    ? undefined
+    : settings.currentSettings.jellyfinExternalHost
+      ? settings.currentSettings.jellyfinExternalHost
+      : settings.currentSettings.jellyfinHost;
   const jellyfinForgotPasswordUrl =
     settings.currentSettings.jellyfinForgotPasswordUrl;
 
@@ -89,11 +99,19 @@ const JellyfinLogin = ({ revalidate, serverType }: JellyfinLoginProps) => {
         validateOnBlur={false}
         onSubmit={async (values) => {
           try {
-            await axios.post('/api/v1/auth/jellyfin', {
-              username: values.username,
-              password: values.password,
-              email: values.username,
-            });
+            if (silo) {
+              // The Silo account's own email is used.
+              await axios.post('/api/v1/auth/silo', {
+                username: values.username,
+                password: values.password,
+              });
+            } else {
+              await axios.post('/api/v1/auth/jellyfin', {
+                username: values.username,
+                password: values.password,
+                email: values.username,
+              });
+            }
             await revalidate();
           } catch (e) {
             let errorMessage = messages.loginerror;
@@ -110,6 +128,12 @@ const JellyfinLogin = ({ revalidate, serverType }: JellyfinLoginProps) => {
                 break;
               case ApiErrorCode.NoAdminUser:
                 errorMessage = messages.noadminerror;
+                break;
+              case ApiErrorCode.RateLimited:
+                errorMessage = messages.ratelimitederror;
+                break;
+              case ApiErrorCode.PasswordChangeRequired:
+                errorMessage = messages.passwordchangeerror;
                 break;
             }
             toasts.addToast(

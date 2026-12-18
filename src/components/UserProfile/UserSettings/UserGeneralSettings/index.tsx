@@ -115,9 +115,12 @@ const UserGeneralSettings = () => {
 
   const UserGeneralSettingsSchema = Yup.object().shape({
     email:
-      // email is required for everybody except non-admin jellyfin users
+      // email is required for everybody except non-admin Jellyfin, Emby and
+      // Silo users
       user?.id === 1 ||
-      (user?.userType !== UserType.JELLYFIN && user?.userType !== UserType.EMBY)
+      (user?.userType !== UserType.JELLYFIN &&
+        user?.userType !== UserType.EMBY &&
+        user?.userType !== UserType.SILO)
         ? Yup.string()
             .test(
               'email',
@@ -317,6 +320,12 @@ const UserGeneralSettings = () => {
                       <Badge badgeType="success">
                         {intl.formatMessage(messages.mediaServerUser, {
                           mediaServerName: 'Emby',
+                        })}
+                      </Badge>
+                    ) : user?.userType === UserType.SILO ? (
+                      <Badge badgeType="primary">
+                        {intl.formatMessage(messages.mediaServerUser, {
+                          mediaServerName: 'Silo',
                         })}
                       </Badge>
                     ) : user?.userType === UserType.JELLYFIN ? (

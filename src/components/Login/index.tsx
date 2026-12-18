@@ -1,6 +1,7 @@
 import EmbyLogo from '@app/assets/services/emby-icon-only.svg';
 import JellyfinLogo from '@app/assets/services/jellyfin-icon.svg';
 import PlexLogo from '@app/assets/services/plex.svg';
+import SiloLogo from '@app/assets/services/silo-icon.svg';
 import AppImage from '@app/components/Common/AppImage';
 import Button from '@app/components/Common/Button';
 import ImageFader from '@app/components/Common/ImageFader';
@@ -100,7 +101,9 @@ const Login = () => {
         ? 'Jellyfin'
         : settings.currentSettings.mediaServerType === MediaServerType.EMBY
           ? 'Emby'
-          : undefined;
+          : settings.currentSettings.mediaServerType === MediaServerType.SILO
+            ? 'Silo'
+            : undefined;
 
   const MediaServerLogo =
     settings.currentSettings.mediaServerType === MediaServerType.PLEX
@@ -109,11 +112,15 @@ const Login = () => {
         ? JellyfinLogo
         : settings.currentSettings.mediaServerType === MediaServerType.EMBY
           ? EmbyLogo
-          : PlexLogo;
+          : settings.currentSettings.mediaServerType === MediaServerType.SILO
+            ? SiloLogo
+            : PlexLogo;
 
+  // Jellyfin, Emby and Silo sign in with a username and password form.
   const isJellyfin =
     settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN ||
-    settings.currentSettings.mediaServerType === MediaServerType.EMBY;
+    settings.currentSettings.mediaServerType === MediaServerType.EMBY ||
+    settings.currentSettings.mediaServerType === MediaServerType.SILO;
   const mediaServerLoginRef = useRef<HTMLDivElement>(null);
   const localLoginRef = useRef<HTMLDivElement>(null);
   const loginRef = mediaServerLogin ? mediaServerLoginRef : localLoginRef;

@@ -1,4 +1,5 @@
 import EmbyLogo from '@app/assets/services/emby.svg';
+import SiloLogo from '@app/assets/services/silo-icon.svg';
 import ImdbLogo from '@app/assets/services/imdb.svg';
 import JellyfinLogo from '@app/assets/services/jellyfin.svg';
 import LetterboxdLogo from '@app/assets/services/letterboxd.svg';
@@ -49,6 +50,9 @@ const ExternalLinkBlock = ({
           ) : settings.currentSettings.mediaServerType ===
             MediaServerType.EMBY ? (
             <EmbyLogo />
+          ) : settings.currentSettings.mediaServerType ===
+            MediaServerType.SILO ? (
+            <SiloLogo />
           ) : (
             <JellyfinLogo />
           )}

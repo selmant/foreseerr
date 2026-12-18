@@ -1,6 +1,7 @@
 import EmbyLogo from '@app/assets/services/emby.svg';
 import JellyfinLogo from '@app/assets/services/jellyfin.svg';
 import PlexLogo from '@app/assets/services/plex.svg';
+import SiloLogo from '@app/assets/services/silo.svg';
 import AppDataWarning from '@app/components/AppDataWarning';
 import Alert from '@app/components/Common/Alert';
 import AppImage from '@app/components/Common/AppImage';
@@ -10,6 +11,7 @@ import PageTitle from '@app/components/Common/PageTitle';
 import LanguagePicker from '@app/components/Layout/LanguagePicker';
 import SettingsJellyfin from '@app/components/Settings/SettingsJellyfin';
 import SettingsPlex from '@app/components/Settings/SettingsPlex';
+import SettingsSilo from '@app/components/Settings/SettingsSilo';
 import SetupIntegrations from '@app/components/Setup/SetupIntegrations';
 import SetupSteps from '@app/components/Setup/SetupSteps';
 import useLocale from '@app/hooks/useLocale';
@@ -30,6 +32,7 @@ const messages = defineMessages('components.Setup', {
   configjellyfin: 'Configure Jellyfin',
   configplex: 'Configure Plex',
   configemby: 'Configure Emby',
+  configsilo: 'Configure Silo',
   setup: 'Setup',
   finish: 'Finish Setup',
   finishing: 'Finishing…',
@@ -72,6 +75,7 @@ const Setup = () => {
     [MediaServerType.JELLYFIN]: '/api/v1/settings/jellyfin',
     [MediaServerType.EMBY]: '/api/v1/settings/jellyfin',
     [MediaServerType.PLEX]: '/api/v1/settings/plex',
+    [MediaServerType.SILO]: '/api/v1/settings/silo',
     [MediaServerType.NOT_CONFIGURED]: null,
   };
 
@@ -173,8 +177,8 @@ const Setup = () => {
               <div className="mb-2 flex justify-center pb-6 text-sm">
                 {intl.formatMessage(messages.subtitle)}
               </div>
-              <div className="grid grid-cols-3">
-                <div className="flex flex-col divide-y divide-gray-600 rounded-l border border-gray-600 py-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4">
+                <div className="flex flex-col divide-y divide-gray-600 border border-gray-600 py-2 sm:rounded-l">
                   <div className="mb-2 flex flex-1 items-center justify-center px-2 py-2">
                     <JellyfinLogo className="h-10" />
                   </div>
@@ -190,7 +194,7 @@ const Setup = () => {
                     </button>
                   </div>
                 </div>
-                <div className="flex flex-col divide-y divide-gray-600 border-y border-gray-600 py-2">
+                <div className="flex flex-col divide-y divide-gray-600 border border-gray-600 py-2 sm:border-x-0">
                   <div className="mb-2 flex flex-1 items-center justify-center px-2 py-2">
                     <PlexLogo className="h-8" />
                   </div>
@@ -206,7 +210,7 @@ const Setup = () => {
                     </button>
                   </div>
                 </div>
-                <div className="flex flex-col divide-y divide-gray-600 rounded-r border border-gray-600 py-2">
+                <div className="flex flex-col divide-y divide-gray-600 border border-gray-600 py-2">
                   <div className="mb-2 flex flex-1 items-center justify-center px-2 py-2">
                     <EmbyLogo className="h-9" />
                   </div>
@@ -219,6 +223,22 @@ const Setup = () => {
                       className="button-md relative z-10 inline-flex h-full w-full items-center justify-center rounded-md border border-gray-600 bg-transparent px-4 py-2 text-sm font-medium leading-5 text-white transition duration-150 ease-in-out hover:z-20 hover:border-gray-200 focus:z-20 focus:border-gray-100 focus:outline-none active:border-gray-100"
                     >
                       {intl.formatMessage(messages.configemby)}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-col divide-y divide-gray-600 border border-gray-600 py-2 sm:rounded-r sm:border-l-0">
+                  <div className="mb-2 flex flex-1 items-center justify-center px-2 py-2">
+                    <SiloLogo className="h-9" />
+                  </div>
+                  <div className="px-2 pt-2">
+                    <button
+                      onClick={() => {
+                        setMediaServerType(MediaServerType.SILO);
+                        setCurrentStep(2);
+                      }}
+                      className="button-md relative z-10 inline-flex h-full w-full items-center justify-center rounded-md border border-gray-600 bg-transparent px-4 py-2 text-sm font-medium leading-5 text-white transition duration-150 ease-in-out hover:z-20 hover:border-gray-200 focus:z-20 focus:border-gray-100 focus:outline-none active:border-gray-100"
+                    >
+                      {intl.formatMessage(messages.configsilo)}
                     </button>
                   </div>
                 </div>
@@ -245,6 +265,8 @@ const Setup = () => {
               )}
               {mediaServerType === MediaServerType.PLEX ? (
                 <SettingsPlex isSetupSettings />
+              ) : mediaServerType === MediaServerType.SILO ? (
+                <SettingsSilo isSetupSettings />
               ) : (
                 <SettingsJellyfin isSetupSettings />
               )}

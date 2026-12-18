@@ -4,6 +4,7 @@ import SettingsTabs from '@app/components/Common/SettingsTabs';
 import useSettings from '@app/hooks/useSettings';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import { MediaServerType } from '@shared/constants/server';
 import { useIntl } from 'react-intl';
 
@@ -47,11 +48,17 @@ const SettingsLayout = ({ children }: SettingsLayoutProps) => {
           route: '/settings/plex',
           regex: /^\/settings\/plex/,
         }
-      : {
-          text: getAvailableMediaServerName(),
-          route: '/settings/jellyfin',
-          regex: /^\/settings\/jellyfin/,
-        },
+      : settings.currentSettings.mediaServerType === MediaServerType.SILO
+        ? {
+            text: getAvailableMediaServerName(),
+            route: '/settings/silo',
+            regex: /^\/settings\/silo/,
+          }
+        : {
+            text: getAvailableMediaServerName(),
+            route: '/settings/jellyfin',
+            regex: /^\/settings\/jellyfin/,
+          },
     {
       text: intl.formatMessage(messages.menuServices),
       route: '/settings/integrations',
@@ -110,12 +117,9 @@ const SettingsLayout = ({ children }: SettingsLayoutProps) => {
   );
   function getAvailableMediaServerName() {
     return intl.formatMessage(messages.menuJellyfinSettings, {
-      mediaServerName:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN
-          ? 'Jellyfin'
-          : settings.currentSettings.mediaServerType === MediaServerType.EMBY
-            ? 'Emby'
-            : undefined,
+      mediaServerName: mediaServerName(
+        settings.currentSettings.mediaServerType
+      ),
     });
   }
 };

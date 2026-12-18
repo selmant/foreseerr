@@ -46,6 +46,19 @@ export interface JellyfinSettings {
   apiKey: string;
 }
 
+export interface SiloSettings {
+  name: string;
+  ip: string;
+  port: number;
+  useSsl?: boolean;
+  urlBase?: string;
+  externalHostname?: string;
+  libraries: Library[];
+  serverId: string;
+  /** Masked (`********`) in reads once saved. */
+  apiKey: string;
+}
+
 export interface TautulliSettings {
   hostname?: string;
   port?: number;
@@ -380,6 +393,8 @@ export type JobId =
   | 'download-sync-reset'
   | 'jellyfin-recently-added-scan'
   | 'jellyfin-full-scan'
+  | 'silo-recently-added-scan'
+  | 'silo-full-scan'
   | 'image-cache-cleanup'
   | 'availability-sync'
   | 'process-blocklisted-tags'
@@ -396,6 +411,7 @@ export interface AllSettings {
   main: MainSettings;
   plex: PlexSettings;
   jellyfin: JellyfinSettings;
+  silo: SiloSettings;
   tautulli: TautulliSettings;
   trakt: TraktSettings;
   anilist: AniListSettings;

@@ -9,6 +9,7 @@ import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { jellyfinWebPath } from '@app/utils/publicBasePath';
 import { isValidURL } from '@app/utils/urlValidationHelper';
+import { mediaServerName } from '@app/utils/mediaServer';
 import {
   ArrowDownOnSquareIcon,
   ArrowTopRightOnSquareIcon,
@@ -188,10 +189,9 @@ const SettingsJellyfin: React.FC<SettingsJellyfinProps> = ({
       } else if (e?.response?.data?.message === 'CONNECTION_ERROR') {
         addToast(
           intl.formatMessage(messages.jellyfinSyncFailedConnectionError, {
-            mediaServerName:
-              settings.currentSettings.mediaServerType === MediaServerType.EMBY
-                ? 'Emby'
-                : 'Jellyfin',
+            mediaServerName: mediaServerName(
+              settings.currentSettings.mediaServerType
+            ),
           }),
           {
             autoDismiss: true,

@@ -3,9 +3,11 @@ export enum MediaServerType {
   JELLYFIN,
   EMBY,
   NOT_CONFIGURED,
+  SILO = 5,
 }
 
 export enum ServerType {
   JELLYFIN = 'Jellyfin',
   EMBY = 'Emby',
+  SILO = 'Silo',
 }

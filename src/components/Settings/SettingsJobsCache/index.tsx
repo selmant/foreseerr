@@ -87,6 +87,8 @@ const messages: { [messageName: string]: MessageDescriptor } = defineMessages(
     'plex-refresh-token': 'Plex Refresh Token',
     'jellyfin-full-scan': 'Jellyfin Full Library Scan',
     'jellyfin-recently-added-scan': 'Jellyfin Recently Added Scan',
+    'silo-full-scan': 'Silo Full Library Scan',
+    'silo-recently-added-scan': 'Silo Recently Added Scan',
     'availability-sync': 'Media Availability Sync',
     'radarr-scan': 'Radarr Scan',
     'sonarr-scan': 'Sonarr Scan',

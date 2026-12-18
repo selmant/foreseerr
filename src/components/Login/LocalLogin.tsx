@@ -2,6 +2,7 @@ import Button from '@app/components/Common/Button';
 import SensitiveInput from '@app/components/Common/SensitiveInput';
 import useSettings from '@app/hooks/useSettings';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import { ArrowLeftOnRectangleIcon } from '@heroicons/react/24/outline';
 import { ExclamationTriangleIcon } from '@heroicons/react/24/solid';
 import { MediaServerType } from '@shared/constants/server';
@@ -118,14 +119,14 @@ const LocalLogin = ({ revalidate }: LocalLoginProps) => {
                   {(settings.currentSettings.mediaServerType ===
                     MediaServerType.JELLYFIN ||
                     settings.currentSettings.mediaServerType ===
-                      MediaServerType.EMBY) && (
+                      MediaServerType.EMBY ||
+                    settings.currentSettings.mediaServerType ===
+                      MediaServerType.SILO) && (
                     <div className="mt-1 text-xs text-gray-400">
                       {intl.formatMessage(messages.jellyfinLocalLoginHint, {
-                        mediaServerName:
-                          settings.currentSettings.mediaServerType ===
-                          MediaServerType.JELLYFIN
-                            ? 'Jellyfin'
-                            : 'Emby',
+                        mediaServerName: mediaServerName(
+                          settings.currentSettings.mediaServerType
+                        ),
                       })}
                     </div>
                   )}

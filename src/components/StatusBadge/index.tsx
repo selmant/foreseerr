@@ -9,8 +9,8 @@ import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { downloadLabel, groupDownloads } from '@app/utils/downloadGroups';
+import { mediaServerName } from '@app/utils/mediaServer';
 import { MediaStatus } from '@shared/constants/media';
-import { MediaServerType } from '@shared/constants/server';
 import type { DownloadingItem } from '@shared/lib/downloadtracker';
 import { useIntl } from 'react-intl';
 
@@ -85,12 +85,9 @@ const StatusBadge = ({
   ) {
     mediaLink = plexUrl;
     mediaLinkDescription = intl.formatMessage(messages.playonplex, {
-      mediaServerName:
-        settings.currentSettings.mediaServerType === MediaServerType.EMBY
-          ? 'Emby'
-          : settings.currentSettings.mediaServerType === MediaServerType.PLEX
-            ? 'Plex'
-            : 'Jellyfin',
+      mediaServerName: mediaServerName(
+        settings.currentSettings.mediaServerType
+      ),
     });
   } else if (hasPermission(Permission.MANAGE_REQUESTS)) {
     if (mediaType && tmdbId) {

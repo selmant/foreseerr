@@ -15,6 +15,7 @@ const messages = defineMessages('components.Setup', {
   signinWithJellyfin: 'Enter your Jellyfin details',
   signinWithEmby: 'Enter your Emby details',
   signinWithPlex: 'Enter your Plex details',
+  signinWithSilo: 'Enter the details of a Silo administrator',
   back: 'Go back',
 });
 
@@ -75,6 +76,8 @@ const SetupLogin: React.FC<LoginWithMediaServerProps> = ({
           <FormattedMessage {...messages.signinWithJellyfin} />
         ) : serverType === MediaServerType.EMBY ? (
           <FormattedMessage {...messages.signinWithEmby} />
+        ) : serverType === MediaServerType.SILO ? (
+          <FormattedMessage {...messages.signinWithSilo} />
         ) : (
           <FormattedMessage {...messages.signinWithPlex} />
         )}
@@ -104,7 +107,8 @@ const SetupLogin: React.FC<LoginWithMediaServerProps> = ({
           onCancel={onCancel}
         />
       )}
-      {serverType === MediaServerType.EMBY && (
+      {(serverType === MediaServerType.EMBY ||
+        serverType === MediaServerType.SILO) && (
         <JellyfinSetup
           revalidate={revalidate}
           serverType={serverType}

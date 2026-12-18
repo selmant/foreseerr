@@ -46,6 +46,12 @@ const messages = defineMessages('components.Login', {
   back: 'Go back',
   urlBaseHelp:
     'If you set a Base URL in Jellyfin (Dashboard > Networking), enter it here (e.g. /jellyfin). Leave blank otherwise.',
+  urlBaseHelpSilo:
+    'If Silo is served under a path behind a reverse proxy, enter it here (e.g. /silo). Leave blank otherwise.',
+  ratelimitederror:
+    '{mediaServerName} is limiting sign-in attempts. Try again in a minute.',
+  passwordchangeerror:
+    '{mediaServerName} asks you to change your password. Sign in to {mediaServerName} first, then try again.',
 });
 
 interface JellyfinSetupProps {
@@ -62,13 +68,17 @@ function JellyfinSetup({
   const toasts = useToasts();
   const intl = useIntl();
 
+  const silo = serverType === MediaServerType.SILO;
+  const defaultPort = silo ? 8090 : 8096;
   const mediaServerFormatValues = {
     mediaServerName:
       serverType === MediaServerType.JELLYFIN
         ? ServerType.JELLYFIN
         : serverType === MediaServerType.EMBY
           ? ServerType.EMBY
-          : 'Media Server',
+          : silo
+            ? ServerType.SILO
+            : 'Media Server',
   };
 
   const LoginSchema = Yup.object().shape({
@@ -92,13 +102,21 @@ function JellyfinSetup({
         intl.formatMessage(messages.validationUrlBaseTrailingSlash),
         (value) => !value || !value.endsWith('/')
       ),
-    email: Yup.string()
-      .test(
-        'email',
-        intl.formatMessage(messages.validationemailformat),
-        (value) => !value || validator.isEmail(value, { require_tld: false })
-      )
-      .required(intl.formatMessage(messages.validationemailrequired)),
+    // Silo accounts carry their own email; the field only overrides it.
+    email: silo
+      ? Yup.string().test(
+          'email',
+          intl.formatMessage(messages.validationemailformat),
+          (value) => !value || validator.isEmail(value, { require_tld: false })
+        )
+      : Yup.string()
+          .test(
+            'email',
+            intl.formatMessage(messages.validationemailformat),
+            (value) =>
+              !value || validator.isEmail(value, { require_tld: false })
+          )
+          .required(intl.formatMessage(messages.validationemailrequired)),
     username: Yup.string().required(
       intl.formatMessage(messages.validationusernamerequired)
     ),
@@ -111,7 +129,7 @@ function JellyfinSetup({
         username: '',
         password: '',
         hostname: '',
-        port: 8096,
+        port: defaultPort,
         useSsl: false,
         urlBase: '',
         email: '',
@@ -119,16 +137,28 @@ function JellyfinSetup({
       validationSchema={LoginSchema}
       onSubmit={async (values) => {
         try {
-          await axios.post('/api/v1/auth/jellyfin', {
-            username: values.username,
-            password: values.password,
-            hostname: values.hostname,
-            port: values.port,
-            useSsl: values.useSsl,
-            urlBase: values.urlBase,
-            email: values.email,
-            serverType: serverType,
-          });
+          if (silo) {
+            await axios.post('/api/v1/auth/silo', {
+              username: values.username,
+              password: values.password,
+              hostname: values.hostname,
+              port: Number(values.port),
+              useSsl: values.useSsl,
+              urlBase: values.urlBase,
+              ...(values.email ? { email: values.email } : {}),
+            });
+          } else {
+            await axios.post('/api/v1/auth/jellyfin', {
+              username: values.username,
+              password: values.password,
+              hostname: values.hostname,
+              port: values.port,
+              useSsl: values.useSsl,
+              urlBase: values.urlBase,
+              email: values.email,
+              serverType: serverType,
+            });
+          }
         } catch (e) {
           let errorMessage = messages.loginerror;
           switch (e?.response?.data?.message) {
@@ -144,6 +174,12 @@ function JellyfinSetup({
               break;
             case ApiErrorCode.NoAdminUser:
               errorMessage = messages.noadminerror;
+              break;
+            case ApiErrorCode.RateLimited:
+              errorMessage = messages.ratelimitederror;
+              break;
+            case ApiErrorCode.PasswordChangeRequired:
+              errorMessage = messages.passwordchangeerror;
               break;
           }
 
@@ -226,7 +262,7 @@ function JellyfinSetup({
                   type="checkbox"
                   onChange={() => {
                     setFieldValue('useSsl', !values.useSsl);
-                    setFieldValue('port', values.useSsl ? 8096 : 443);
+                    setFieldValue('port', values.useSsl ? defaultPort : 443);
                   }}
                 />
               </div>
@@ -237,7 +273,11 @@ function JellyfinSetup({
             >
               {intl.formatMessage(messages.urlBase)}
               <span className="label-tip">
-                <Tooltip content={intl.formatMessage(messages.urlBaseHelp)}>
+                <Tooltip
+                  content={intl.formatMessage(
+                    silo ? messages.urlBaseHelpSilo : messages.urlBaseHelp
+                  )}
+                >
                   <span className="tooltip-trigger">
                     <InformationCircleIcon className="h-4 w-4" />
                   </span>

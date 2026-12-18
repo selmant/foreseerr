@@ -9,5 +9,7 @@ export enum ApiErrorCode {
   SyncErrorGroupedFolders = 'SYNC_ERROR_GROUPED_FOLDERS',
   SyncErrorNoLibraries = 'SYNC_ERROR_NO_LIBRARIES',
   Unauthorized = 'UNAUTHORIZED',
+  RateLimited = 'RATE_LIMITED',
+  PasswordChangeRequired = 'PASSWORD_CHANGE_REQUIRED',
   Unknown = 'UNKNOWN',
 }

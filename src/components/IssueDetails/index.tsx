@@ -16,6 +16,7 @@ import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import {
   ChatBubbleOvalLeftEllipsisIcon,
   CheckCircleIcon,
@@ -25,7 +26,6 @@ import {
 import { ArrowPathIcon } from '@heroicons/react/24/solid';
 import { IssueStatus } from '@shared/constants/issue';
 import { MediaType } from '@shared/constants/media';
-import { MediaServerType } from '@shared/constants/server';
 import type Issue from '@shared/entity/Issue';
 import type { MovieDetails } from '@shared/models/Movie';
 import type { TvDetails } from '@shared/models/Tv';
@@ -383,19 +383,11 @@ const IssueDetails = () => {
                 >
                   <PlayIcon />
                   <span>
-                    {settings.currentSettings.mediaServerType ===
-                    MediaServerType.EMBY
-                      ? intl.formatMessage(messages.playonplex, {
-                          mediaServerName: 'Emby',
-                        })
-                      : settings.currentSettings.mediaServerType ===
-                          MediaServerType.PLEX
-                        ? intl.formatMessage(messages.playonplex, {
-                            mediaServerName: 'Plex',
-                          })
-                        : intl.formatMessage(messages.playonplex, {
-                            mediaServerName: 'Jellyfin',
-                          })}
+                    {intl.formatMessage(messages.playonplex, {
+                      mediaServerName: mediaServerName(
+                        settings.currentSettings.mediaServerType
+                      ),
+                    })}
                   </span>
                 </Button>
               )}
@@ -431,19 +423,11 @@ const IssueDetails = () => {
                 >
                   <PlayIcon />
                   <span>
-                    {settings.currentSettings.mediaServerType ===
-                    MediaServerType.EMBY
-                      ? intl.formatMessage(messages.play4konplex, {
-                          mediaServerName: 'Emby',
-                        })
-                      : settings.currentSettings.mediaServerType ===
-                          MediaServerType.PLEX
-                        ? intl.formatMessage(messages.play4konplex, {
-                            mediaServerName: 'Plex',
-                          })
-                        : intl.formatMessage(messages.play4konplex, {
-                            mediaServerName: 'Jellyfin',
-                          })}
+                    {intl.formatMessage(messages.play4konplex, {
+                      mediaServerName: mediaServerName(
+                        settings.currentSettings.mediaServerType
+                      ),
+                    })}
                   </span>
                 </Button>
               )}
@@ -649,19 +633,11 @@ const IssueDetails = () => {
               >
                 <PlayIcon />
                 <span>
-                  {settings.currentSettings.mediaServerType ===
-                  MediaServerType.EMBY
-                    ? intl.formatMessage(messages.playonplex, {
-                        mediaServerName: 'Emby',
-                      })
-                    : settings.currentSettings.mediaServerType ===
-                        MediaServerType.PLEX
-                      ? intl.formatMessage(messages.playonplex, {
-                          mediaServerName: 'Plex',
-                        })
-                      : intl.formatMessage(messages.playonplex, {
-                          mediaServerName: 'Jellyfin',
-                        })}
+                  {intl.formatMessage(messages.playonplex, {
+                    mediaServerName: mediaServerName(
+                      settings.currentSettings.mediaServerType
+                    ),
+                  })}
                 </span>
               </Button>
             )}
@@ -696,19 +672,11 @@ const IssueDetails = () => {
               >
                 <PlayIcon />
                 <span>
-                  {settings.currentSettings.mediaServerType ===
-                  MediaServerType.EMBY
-                    ? intl.formatMessage(messages.play4konplex, {
-                        mediaServerName: 'Emby',
-                      })
-                    : settings.currentSettings.mediaServerType ===
-                        MediaServerType.PLEX
-                      ? intl.formatMessage(messages.play4konplex, {
-                          mediaServerName: 'Plex',
-                        })
-                      : intl.formatMessage(messages.play4konplex, {
-                          mediaServerName: 'Jellyfin',
-                        })}
+                  {intl.formatMessage(messages.play4konplex, {
+                    mediaServerName: mediaServerName(
+                      settings.currentSettings.mediaServerType
+                    ),
+                  })}
                 </span>
               </Button>
             )}

@@ -16,11 +16,13 @@ export interface User {
   email: string;
   plexUsername?: string | null;
   jellyfinUsername?: string | null;
+  siloUsername?: string | null;
   username?: string;
   recoveryLinkExpirationDate?: Date | null;
   userType: UserType;
   plexId?: number | null;
   jellyfinUserId?: string | null;
+  siloUserId?: string | null;
   permissions: number;
   avatar: string;
   avatarETag?: string | null;

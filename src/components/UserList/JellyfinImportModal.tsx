@@ -5,6 +5,7 @@ import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { mediaServerName } from '@app/utils/mediaServer';
 import { MediaServerType } from '@shared/constants/server';
 import type { UserResultsResponse } from '@shared/interfaces/api/userInterfaces';
 import axios from 'axios';
@@ -42,6 +43,8 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
   const { addToast } = useToasts();
   const [isImporting, setImporting] = useState(false);
   const [selectedUsers, setSelectedUsers] = useState<string[]>([]);
+  const silo =
+    settings.currentSettings.mediaServerType === MediaServerType.SILO;
   const { data, error } = useSWR<
     {
       id: string;
@@ -50,7 +53,7 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
       email: string;
       thumb: string;
     }[]
-  >(`/api/v1/settings/jellyfin/users`, {
+  >(silo ? '/api/v1/settings/silo/users' : '/api/v1/settings/jellyfin/users', {
     revalidateOnMount: true,
   });
 
@@ -62,23 +65,25 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
     setImporting(true);
 
     try {
-      const { data: createdUsers } = await axios.post(
-        '/api/v1/user/import-from-jellyfin',
-        { jellyfinUserIds: selectedUsers }
-      );
+      const { data: createdUsers } = silo
+        ? await axios.post('/api/v1/user/import-from-silo', {
+            siloUserIds: selectedUsers,
+          })
+        : await axios.post('/api/v1/user/import-from-jellyfin', {
+            jellyfinUserIds: selectedUsers,
+          });
 
       if (!createdUsers.length) {
-        throw new Error('No users were imported from Jellyfin.');
+        throw new Error('No users were imported.');
       }
 
       addToast(
         intl.formatMessage(messages.importedfromJellyfin, {
           userCount: createdUsers.length,
           strong: (msg: React.ReactNode) => <strong>{msg}</strong>,
-          mediaServerName:
-            settings.currentSettings.mediaServerType === MediaServerType.EMBY
-              ? 'Emby'
-              : 'Jellyfin',
+          mediaServerName: mediaServerName(
+            settings.currentSettings.mediaServerType
+          ),
         }),
         {
           autoDismiss: true,
@@ -89,10 +94,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
       addToast(
         intl.formatMessage(messages.importedUsersNoPassword, {
           applicationTitle: settings.currentSettings.applicationTitle,
-          mediaServerName:
-            settings.currentSettings.mediaServerType === MediaServerType.EMBY
-              ? 'Emby'
-              : 'Jellyfin',
+          mediaServerName: mediaServerName(
+            settings.currentSettings.mediaServerType
+          ),
         }),
         {
           autoDismiss: false,
@@ -106,10 +110,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
     } catch {
       addToast(
         intl.formatMessage(messages.importfromJellyfinerror, {
-          mediaServerName:
-            settings.currentSettings.mediaServerType === MediaServerType.EMBY
-              ? 'Emby'
-              : 'Jellyfin',
+          mediaServerName: mediaServerName(
+            settings.currentSettings.mediaServerType
+          ),
         }),
         {
           autoDismiss: true,
@@ -146,10 +149,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
     <Modal
       loading={!data && !error}
       title={intl.formatMessage(messages.importfromJellyfin, {
-        mediaServerName:
-          settings.currentSettings.mediaServerType === MediaServerType.EMBY
-            ? 'Emby'
-            : 'Jellyfin',
+        mediaServerName: mediaServerName(
+          settings.currentSettings.mediaServerType
+        ),
       })}
       onOk={() => {
         importUsers();
@@ -165,11 +167,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
           {settings.currentSettings.newPlexLogin && (
             <Alert
               title={intl.formatMessage(messages.newJellyfinsigninenabled, {
-                mediaServerName:
-                  settings.currentSettings.mediaServerType ===
-                  MediaServerType.EMBY
-                    ? 'Emby'
-                    : 'Jellyfin',
+                mediaServerName: mediaServerName(
+                  settings.currentSettings.mediaServerType
+                ),
                 strong: (msg: React.ReactNode) => (
                   <strong className="font-semibold text-white">{msg}</strong>
                 ),
@@ -221,7 +221,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
                         ?.filter(
                           (user) =>
                             !existingUsers?.results.some(
-                              (u) => u.jellyfinUserId === user.id
+                              (u) =>
+                                (silo ? u.siloUserId : u.jellyfinUserId) ===
+                                user.id
                             )
                         )
                         .map((user) => (
@@ -293,10 +295,9 @@ const JellyfinImportModal: React.FC<JellyfinImportProps> = ({
       ) : (
         <Alert
           title={intl.formatMessage(messages.noJellyfinuserstoimport, {
-            mediaServerName:
-              settings.currentSettings.mediaServerType === MediaServerType.EMBY
-                ? 'Emby'
-                : 'Jellyfin',
+            mediaServerName: mediaServerName(
+              settings.currentSettings.mediaServerType
+            ),
           })}
           type="info"
         />

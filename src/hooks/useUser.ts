@@ -14,6 +14,7 @@ export interface User {
   warnings: string[];
   plexUsername?: string | null;
   jellyfinUsername?: string | null;
+  siloUsername?: string | null;
   username?: string;
   displayName: string;
   email: string;
