@@ -236,7 +236,7 @@ fn with_readiness(mut health: Map<String, Value>, readiness: Value) -> Map<Strin
 
 /// `checkJellyfinTrakt`.
 async fn jellyfin_trakt(state: &AppState, settings: &Settings) -> Map<String, Value> {
-    if crate::traktbridge::on_silo(settings) {
+    if crate::silo::is_media_server(settings) {
         return with_readiness(
             not_configured("Better Trakt runs inside Jellyfin and isn't supported on Silo yet."),
             empty_readiness(),

@@ -428,6 +428,15 @@ impl CatalogFilter {
     }
 }
 
+/// Whether Silo is the media server.
+#[must_use]
+pub fn is_media_server(settings: &Settings) -> bool {
+    settings
+        .get("/main/mediaServerType")
+        .and_then(Value::as_i64)
+        == Some(SERVER_TYPE)
+}
+
 /// `settings.silo`'s address: `${useSsl ? 'https' : 'http'}://${ip}:${port}${urlBase}`.
 #[must_use]
 pub fn hostname(settings: &Settings) -> String {
@@ -792,24 +801,26 @@ impl Silo {
         self.all("/admin/users", &[]).await
     }
 
-    /// `listAdminUserProfiles`, every page.
+    /// `listAdminUserProfiles` (one unpaged list).
     ///
     /// # Errors
     ///
     /// `403` unless the credential is an administrator's, `404` for an
     /// unknown account.
     pub async fn admin_user_profiles(&self, user_id: &str) -> Result<Vec<Profile>, SiloError> {
-        self.all(&format!("/admin/users/{}/profiles", encode(user_id)), &[])
-            .await
+        let path = format!("/admin/users/{}/profiles", encode(user_id));
+        let page: Page<Profile> = self.json(Method::GET, &path, &[], None).await?;
+        Ok(page.items)
     }
 
-    /// `listLibraries`, every page.
+    /// `listLibraries` (one unpaged list; Silo refuses `limit` here).
     ///
     /// # Errors
     ///
     /// When Silo refuses or can't be reached.
     pub async fn libraries(&self) -> Result<Vec<Library>, SiloError> {
-        self.all("/libraries", &[]).await
+        let page: Page<Library> = self.json(Method::GET, "/libraries", &[], None).await?;
+        Ok(page.items)
     }
 
     /// `getAdminCatalogCapabilities`: what the catalog listing offers this
@@ -853,6 +864,17 @@ pub mod tests {
 
     /// One canned answer: request-line needle, status, headers, body.
     pub type Route = (String, u16, Vec<(&'static str, String)>, String);
+
+    /// An HTTP client, with the TLS provider the binary installs at start.
+    fn client() -> reqwest::Client {
+        if rustls::crypto::ring::default_provider()
+            .install_default()
+            .is_err()
+        {
+            tracing::trace!("a provider was installed");
+        }
+        reqwest::Client::new()
+    }
 
     /// A recorded answer of a local Silo server.
     #[must_use]
@@ -1060,7 +1082,7 @@ pub mod tests {
             "http://h/item/movie-tmdb-603",
             "item link"
         );
-        let client = Silo::new(reqwest::Client::new(), "http://h:1/", None);
+        let client = Silo::new(client(), "http://h:1/", None);
         assert_eq!(
             client.url(
                 "/admin/catalog/items",
@@ -1076,8 +1098,9 @@ pub mod tests {
 
     #[tokio::test]
     async fn pages_and_waits_when_asked() -> anyhow::Result<()> {
-        let first = r#"{"items":[{"id":"1","name":"Movies","type":"movies","enabled":true}],"page":{"has_more":true,"next_cursor":"abc"}}"#;
-        let second = r#"{"items":[{"id":"2","name":"TV","type":"series","enabled":true}],"page":{"has_more":false}}"#;
+        let first = r#"{"items":[{"id":"1","username":"admin","role":"admin","enabled":true}],"page":{"has_more":true,"next_cursor":"abc"}}"#;
+        let second = r#"{"items":[{"id":"2","username":"alice","role":"user","enabled":true}],"page":{"has_more":false}}"#;
+        let libraries = r#"{"items":[{"id":"1","name":"Movies","type":"movies","enabled":true}]}"#;
         let limited = r#"{"type":"https://siloserver.org/docs/api/v2/problems/rate_limited","title":"Too many requests","status":429,"detail":"Slow down."}"#;
         let (port, seen) = serve(vec![
             (
@@ -1087,22 +1110,26 @@ pub mod tests {
                 limited.to_owned(),
             ),
             route("cursor=abc", 200, second.to_owned()),
-            route("/api/v2/libraries?limit=200", 200, first.to_owned()),
+            route("/api/v2/admin/users?limit=200", 200, first.to_owned()),
+            // Unpaged: Silo answers 422 to a `limit` here.
+            route("/api/v2/libraries ", 200, libraries.to_owned()),
         ])
         .await?;
         let silo = Silo::new(
-            reqwest::Client::new(),
+            client(),
             &format!("http://127.0.0.1:{port}"),
             Some("sa_key"),
         );
-        let libraries = silo.libraries().await?;
+        let users = silo.admin_users().await?;
         assert_eq!(
-            libraries.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
             vec!["1", "2"],
             "both pages, after the wait"
         );
+        let libraries = silo.libraries().await?;
+        assert_eq!(libraries.len(), 1, "the unpaged list, asked for bare");
         let requests = crate::sync::lock(&seen).clone();
-        assert_eq!(requests.len(), 3, "the limited page was asked for again");
+        assert_eq!(requests.len(), 4, "the limited page was asked for again");
         assert!(
             requests
                 .iter()
@@ -1123,11 +1150,7 @@ pub mod tests {
             limited.to_owned(),
         )])
         .await?;
-        let silo = Silo::new(
-            reqwest::Client::new(),
-            &format!("http://127.0.0.1:{port}"),
-            None,
-        );
+        let silo = Silo::new(client(), &format!("http://127.0.0.1:{port}"), None);
         let failed = silo.login("a", "b").await;
         assert_eq!(
             failed.as_ref().err().and_then(SiloError::code),

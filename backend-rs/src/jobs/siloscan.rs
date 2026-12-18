@@ -67,12 +67,7 @@ pub async fn run_recent(job: &JobCtx) -> Result<()> {
 }
 
 async fn run(job: &JobCtx, kind: &'static Kind, recent: bool) {
-    if job
-        .settings
-        .get("/main/mediaServerType")
-        .and_then(Value::as_i64)
-        != Some(crate::silo::SERVER_TYPE)
-    {
+    if !crate::silo::is_media_server(&job.settings) {
         return;
     }
     let scan = Scan::start(job, kind);

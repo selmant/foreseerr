@@ -30,16 +30,6 @@ const UNREACHABLE: &str =
 const NOT_ON_SILO: &str =
     "Better Trakt runs inside Jellyfin and isn't supported on Silo yet. Connect Trakt directly instead.";
 
-/// Whether the media server is Silo, where the Better Trakt bridge can't
-/// run.
-#[must_use]
-pub fn on_silo(settings: &Settings) -> bool {
-    settings
-        .get("/main/mediaServerType")
-        .and_then(Value::as_i64)
-        == Some(crate::silo::SERVER_TYPE)
-}
-
 /// `MediaServerType.EMBY`.
 const EMBY: i64 = 3;
 
@@ -83,7 +73,7 @@ impl Bridge {
         settings: &Settings,
         user_id: i64,
     ) -> Result<Self, TraktError> {
-        if on_silo(settings) {
+        if crate::silo::is_media_server(settings) {
             return Err(provider_error(NOT_ON_SILO));
         }
         let rows = state

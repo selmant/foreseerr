@@ -261,12 +261,7 @@ fn import<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
         if let Err(why) = ctx.authenticated(MANAGE_USERS) {
             return Outcome::forward(why);
         }
-        if ctx
-            .settings
-            .get("/main/mediaServerType")
-            .and_then(Value::as_i64)
-            != Some(crate::silo::SERVER_TYPE)
-        {
+        if !crate::silo::is_media_server(&ctx.settings) {
             return ctx.error(500, "Silo is not the media server.");
         }
         let Some(Value::Object(body)) = &ctx.body else {

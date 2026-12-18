@@ -979,6 +979,10 @@ fn import_from_jellyfin<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
         try_forward!(ctx.authenticated(MANAGE_USERS));
+        // Silo accounts come in through `/user/import-from-silo`.
+        if crate::silo::is_media_server(&ctx.settings) {
+            return ctx.error(500, "Jellyfin import isn't supported on Silo.");
+        }
         let body = try_forward!(body_object(ctx));
         let Some(Value::Array(raw_ids)) = body.get("jellyfinUserIds") else {
             return Outcome::forward(String::from("jellyfinUserIds isn't an array"));

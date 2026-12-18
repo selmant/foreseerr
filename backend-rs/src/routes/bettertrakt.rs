@@ -123,7 +123,7 @@ pub(super) async fn linked_payload(
 ) -> anyhow::Result<Value> {
     let user = link(ctx, user_id).await?;
     // On Silo the Jellyfin columns are from an earlier server.
-    let silo = crate::traktbridge::on_silo(&ctx.settings);
+    let silo = crate::silo::is_media_server(&ctx.settings);
     let connected = !silo && set(user.user_id.as_ref()) && set(user.token.as_ref());
     let mut out = Map::new();
     out.insert(String::from("provider"), Value::from("jellyfin"));
