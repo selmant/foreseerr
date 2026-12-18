@@ -1,0 +1,15 @@
+{
+  "status": "pending",
+  "user_code": "1957-7571",
+  "match_code": "tame coop",
+  "device_name": "Foreseerr Player",
+  "device_platform": "linux",
+  "ip_address_hint": "172.17.*.*",
+  "expires_at": "2026-12-18T21:50:16.492Z",
+  "requested_at": "2026-12-18T21:35:16.492Z",
+  "client_purpose": "device_login",
+  "temporary": false,
+  "server_id": "00000000-0000-4000-8000-000000000001",
+  "server_name": "Silo",
+  "binding": "mANMzoGDKX-lOkBlbMMeokfsNucsWKqwJ_5XgqR_E4g"
+}

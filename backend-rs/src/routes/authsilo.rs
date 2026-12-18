@@ -2,9 +2,11 @@
 //! it doubles as, the way `POST /auth/jellyfin` does for Jellyfin.
 //!
 //! Silo's native API is used throughout (`crate::silo`). The password goes
-//! to `POST /api/v2/auth/login`; the login session it opens lives only for
-//! this request: Foreseerr reads the account's profiles with it (and at
-//! setup mints the server API key with it), then signs it out again.
+//! to `POST /api/v2/auth/login`. Foreseerr reads the account's profiles
+//! with the login session it opens (and at setup mints the server API key
+//! with it), then keeps it for the user (`crate::silosession`): approving
+//! the Foreseerr Player's sign-in needs the account's own session. A sign-in that ends without a Foreseerr user
+//! signs the session out again.
 //!
 //! A Foreseerr user is linked to a Silo account by `siloUserId`, and acts
 //! for the account's primary household profile (`siloProfileId`), where
@@ -151,19 +153,33 @@ async fn login_route(ctx: &Ready<'_>) -> Step {
         Err(e) => return Ok(refused(ctx, &e)),
     };
     let session = server.with_token(&tokens.access_token);
-    let outcome = Flow {
+    let flow = Flow {
         ctx,
         body: &body,
         tokens: &tokens,
         server: &server,
         session: &session,
         server_type,
-    }
-    .run()
-    .await;
-    // The session only served this sign-in.
-    if let Err(e) = session.logout().await {
-        tracing::debug!("Signing the Silo session out failed: {e}");
+        signed_in: std::sync::OnceLock::new(),
+    };
+    let outcome = flow.run().await;
+    let kept = match flow.signed_in.get().copied() {
+        // Settings as they are now: setup has just saved the server.
+        Some(id) => match super::procstate::settings(ctx.state).await {
+            Ok(settings) => crate::silosession::keep(ctx.state, &settings, id, &tokens)
+                .await
+                .map_err(|e| format!("{e:?}")),
+            Err(e) => Err(format!("{e:#}")),
+        },
+        None => Err(String::from("no Foreseerr user signed in")),
+    };
+    if let Err(why) = kept {
+        if flow.signed_in.get().is_some() {
+            tracing::warn!("Keeping the Silo session failed: {why}");
+        }
+        if let Err(e) = session.logout().await {
+            tracing::debug!("Signing the Silo session out failed: {e}");
+        }
     }
     outcome
 }
@@ -193,6 +209,8 @@ struct Flow<'r, 'a> {
     /// The server, as the signed-in account.
     session: &'r Silo,
     server_type: i64,
+    /// The Foreseerr user the sign-in ended as.
+    signed_in: std::sync::OnceLock<i64>,
 }
 
 impl Flow<'_, '_> {
@@ -242,7 +260,11 @@ impl Flow<'_, '_> {
         let Some(entity) = Entity::find(db, id).await.map_err(db_err)?? else {
             return Ok(ctx.error(500, "Something went wrong."));
         };
-        Ok(signed_in(ctx, id, &entity.public_json()).await)
+        let outcome = signed_in(ctx, id, &entity.public_json()).await;
+        if self.signed_in.set(id).is_err() {
+            tracing::debug!("A Silo sign-in finished twice");
+        }
+        Ok(outcome)
     }
 
     /// The email a new user gets: the one typed in, else the account's,

@@ -1396,6 +1396,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "ALTER TABLE \"user\" ADD \"siloUsername\" varchar",
         ],
     },
+    Migration {
+        timestamp: 1_795_100_000_000,
+        name: "AddSiloSession1795100000000",
+        queries: &["CREATE TABLE \"silo_session\" (\"userId\" integer PRIMARY KEY NOT NULL, \"accountId\" varchar NOT NULL, \"refreshToken\" text NOT NULL, \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), CONSTRAINT \"FK_silo_session_user\" FOREIGN KEY (\"userId\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE)"],
+    },
 ];
 
 /// `SeerrMigration1759769291608` from `server/lib/overseerrMerge.ts`,

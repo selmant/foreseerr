@@ -219,4 +219,5 @@ pub(super) const STATEMENTS: &[&str] = &[
     "ALTER TABLE \"user\" ADD \"siloUserId\" varchar",
     "ALTER TABLE \"user\" ADD \"siloProfileId\" varchar",
     "ALTER TABLE \"user\" ADD \"siloUsername\" varchar",
+    "CREATE TABLE \"silo_session\" (\"userId\" integer PRIMARY KEY NOT NULL, \"accountId\" varchar NOT NULL, \"refreshToken\" text NOT NULL, \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), CONSTRAINT \"FK_silo_session_user\" FOREIGN KEY (\"userId\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE)",
 ];

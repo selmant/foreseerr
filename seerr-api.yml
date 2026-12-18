@@ -62,15 +62,75 @@ components:
           type: string
           writeOnly: true
           pattern: '^[A-Za-z0-9_-]{43}$'
+    PlayerPairRedeem:
+      type: object
+      required: [ticket]
+      description: >-
+        The ticket to spend. On Silo also the device sign-in the player
+        opened with `POST /api/v2/auth/device/start`: its `user_code`, and
+        the `binding` it started the request with, if any. Jellyfin ignores
+        both.
+      properties:
+        ticket:
+          type: string
+          writeOnly: true
+          pattern: '^[A-Za-z0-9_-]{43}$'
+        siloUserCode:
+          type: string
+          description: >-
+            Silo only: the device request's `user_code`, eight digits;
+            spaces and dashes are ignored.
+          pattern: '^[0-9 -]{8,12}$'
+        siloBinding:
+          type: string
+          description: >-
+            Silo only: the `binding` the request was started with
+            (base64url SHA-256 of the player's 32-byte secret). Required
+            when the request is bound, absent when it isn't.
+          pattern: '^[A-Za-z0-9_-]{43}$'
     PlayerPairing:
       type: object
       required: [serverUrls, serverId, userId]
+      description: >-
+        The server and user a ticket is for. Jellyfin answers only
+        serverUrls, serverId and userId (no serverType). Silo answers
+        serverType silo, the Silo account as userId, and the household
+        profile Foreseerr acts as.
       properties:
+        serverType:
+          type: string
+          enum: [silo]
+          description: Absent for Jellyfin.
         serverUrls:
           type: array
+          description: >-
+            Addresses of the media server, the external one first. For Silo
+            each is the base the native API is under (`<url>/api/v2`).
           items: { type: string, format: uri }
-        serverId: { type: string }
-        userId: { type: string }
+        serverId:
+          type: string
+          description: >-
+            Jellyfin's server id, or Silo's `server_id`
+            (`GET /api/v2/system/identity`).
+        userId:
+          type: string
+          description: The Jellyfin user id, or the Silo account id.
+        username:
+          type: string
+          description: Silo only. The account's login name.
+        profileId:
+          type: string
+          description: >-
+            Silo only. The household profile to act as (`X-Profile-Id`).
+        profileName:
+          type: string
+          description: Silo only.
+        profileHasPin:
+          type: boolean
+          description: >-
+            Silo only. The profile is PIN-locked: the player asks for the
+            PIN (`POST /api/v2/profiles/{id}/verify-pin`) before acting as
+            it.
     Blocklist:
       type: object
       properties:
@@ -4361,12 +4421,18 @@ paths:
                     description: Sensitive single-use value; never log or cache.
                   expiresIn: { type: integer }
         '401': { description: Authentication required }
-        '409': { description: Jellyfin account is not linked or unsupported }
-        '429': { description: Rate limited }
+        '409':
+          description: >-
+            `not_linked` (no linked Jellyfin or Silo account) or
+            `unsupported_media_server`
+        '429': { description: '`rate_limited`' }
   /player/pair-tickets/info:
     post:
       x-foreseerr: true
-      summary: Read the Jellyfin server and user a pairing ticket is for
+      summary: Read the media server and user a pairing ticket is for
+      description: >-
+        Doesn't spend the ticket. Jellyfin and Silo. Error answers carry
+        `{ code }`.
       tags: [auth]
       security: []
       requestBody:
@@ -4382,17 +4448,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PlayerPairing'
-        '401': { description: Ticket expired or linked token invalid }
-        '409': { description: Jellyfin account not linked }
-        '429': { description: Rate limited }
-        '503': { description: Jellyfin server unavailable }
+        '401':
+          description: >-
+            `ticket_expired`, or on Jellyfin `token_invalid` (the linked
+            token was refused)
+        '409':
+          description: >-
+            `not_linked` (no linked account, or on Silo the linked profile
+            is gone) or `unsupported_media_server`
+        '429': { description: '`rate_limited`' }
+        '503': { description: '`server_unreachable`' }
   /player/pair-tickets/redeem:
     post:
       x-foreseerr: true
-      summary: Spend a pairing ticket for the user's linked Jellyfin session
+      summary: Spend a pairing ticket to sign the player in
       description: >-
-        The player signs in with the returned token. Player and Foreseerr
-        then share that Jellyfin session.
+        Jellyfin: answers the user's linked Jellyfin session and the player
+        signs in with the token; player and Foreseerr then share that
+        session. Silo: the player first opens a device sign-in
+        (`POST /api/v2/auth/device/start`) and sends its `user_code`
+        (`siloUserCode`) and `binding` (`siloBinding`); Foreseerr checks the
+        request with its API key, spends the ticket and approves the request
+        as the user's account with the Silo session it keeps from the
+        user's sign-in. No token is answered: the player's next
+        `POST /api/v2/auth/device/poll` returns a login session of its own,
+        which outlives Foreseerr's. Error answers carry `{ code }`.
       tags: [auth]
       security: []
       requestBody:
@@ -4400,25 +4480,54 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/PlayerPairTicket'
+              $ref: '#/components/schemas/PlayerPairRedeem'
       responses:
         '200':
           description: The ticket is spent
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '#/components/schemas/PlayerPairing'
-                  - type: object
-                    required: [accessToken]
-                    properties:
-                      accessToken:
-                        type: string
-                        description: Sensitive Jellyfin token; never log or cache.
-        '401': { description: Ticket expired or linked token invalid }
-        '409': { description: Ticket used or Jellyfin account not linked }
-        '429': { description: Rate limited }
-        '503': { description: Jellyfin server unavailable }
+                oneOf:
+                  - allOf:
+                      - $ref: '#/components/schemas/PlayerPairing'
+                      - type: object
+                        required: [accessToken]
+                        description: Jellyfin
+                        properties:
+                          accessToken:
+                            type: string
+                            description: Sensitive Jellyfin token; never log or cache.
+                  - allOf:
+                      - $ref: '#/components/schemas/PlayerPairing'
+                      - type: object
+                        required: [serverType, profileId, status]
+                        description: >-
+                          Silo: the player's device sign-in is approved; its
+                          next poll collects the tokens.
+                        properties:
+                          status:
+                            type: string
+                            enum: [approved]
+        '400':
+          description: >-
+            Silo: `invalid_user_code` (siloUserCode missing or not eight
+            digits)
+        '401':
+          description: '`ticket_expired`, or on Jellyfin `token_invalid`'
+        '404':
+          description: >-
+            Silo: `device_request_not_found` (no request has that code)
+        '409':
+          description: >-
+            `ticket_used`, `not_linked`, `unsupported_media_server`; on Silo
+            also `device_request_not_pending` (decided, expired or used),
+            `device_request_invalid` (a temporary or remote-playback
+            request), `device_binding_mismatch` (siloBinding isn't the
+            request's) and `silo_sign_in_required` (Foreseerr keeps no
+            usable Silo session for the user: they sign in to Foreseerr with
+            their Silo password once, then play again)
+        '429': { description: '`rate_limited`' }
+        '503': { description: '`server_unreachable`' }
   /calendar:
     get:
       x-foreseerr: true

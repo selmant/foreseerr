@@ -9,6 +9,11 @@
 //! Foreseerr then share that Jellyfin session: removing it in Jellyfin signs
 //! out both, and the user signs in to Foreseerr again.
 //!
+//! On Silo the player gets a session of its own instead (see `silo_pairing`
+//! below): it opens Silo's device sign-in, and `redeem` approves that with
+//! the login session Foreseerr keeps for the user. No token passes through
+//! Foreseerr, and the player's session outlives Foreseerr's.
+//!
 //! Tickets live in process memory.
 
 use std::sync::Mutex;
@@ -20,7 +25,7 @@ use serde_json::{Map, Value};
 
 use super::authcommon::{
     authorization, client_ip, client_version, current_type, finish, media_server_type, prop,
-    random_bytes, settings_hostname, CallError, Jellyfin, Native, Step, JELLYFIN,
+    random_bytes, settings_hostname, CallError, Jellyfin, Native, Step, JELLYFIN, SILO,
 };
 use super::{Outcome, Ready, Table};
 use crate::auth::now_ms;
@@ -290,13 +295,15 @@ async fn issue_route(ctx: &Ready<'_>) -> Step {
     if !allow_request(&format!("player-issue:user:{}", user.id)) {
         return Ok(code(ctx, 429, "rate_limited"));
     }
-    if media_server_type(ctx)? != JELLYFIN {
-        return Ok(code(ctx, 409, "unsupported_media_server"));
-    }
-    let linked = link(ctx, user.id)
-        .await
-        .map_err(|e| format!("database: {e:#}"))?;
-    if linked.is_none() {
+    let linked = match media_server_type(ctx)? {
+        JELLYFIN => link(ctx, user.id)
+            .await
+            .map_err(|e| format!("database: {e:#}"))?
+            .is_some(),
+        SILO => silo_link(ctx, user.id).await?.is_some(),
+        _ => return Ok(code(ctx, 409, "unsupported_media_server")),
+    };
+    if !linked {
         return Ok(code(ctx, 409, "not_linked"));
     }
     let bytes = random_bytes(32)?;
@@ -339,6 +346,12 @@ async fn info_route(ctx: &Ready<'_>) -> Step {
         Ok(ticket) => ticket,
         Err(outcome) => return Ok(outcome),
     };
+    if peek(ticket).is_some() && media_server_type(ctx)? == SILO {
+        return Ok(match silo_pairing(ctx, ticket).await? {
+            Ok(pairing) => no_store(ctx.json(&Value::Object(pairing.describe()))),
+            Err(outcome) => outcome,
+        });
+    }
     let pairing = match pairing(ctx, ticket).await? {
         Ok(pairing) => pairing,
         Err(outcome) => return Ok(outcome),
@@ -357,6 +370,9 @@ async fn redeem_route(ctx: &Ready<'_>) -> Step {
         Ok(ticket) => ticket,
         Err(outcome) => return Ok(outcome),
     };
+    if peek(ticket).is_some() && media_server_type(ctx)? == SILO {
+        return silo_redeem(ctx, ticket).await;
+    }
     let pairing = match pairing(ctx, ticket).await? {
         Ok(pairing) => pairing,
         Err(outcome) => return Ok(outcome),
@@ -367,6 +383,256 @@ async fn redeem_route(ctx: &Ready<'_>) -> Step {
     let mut out = describe(&pairing);
     out.insert(String::from("accessToken"), Value::from(pairing.token));
     Ok(no_store(ctx.json(&Value::Object(out))))
+}
+
+/// A user's Silo link: account, profile and username, when the account
+/// and profile are set.
+async fn silo_link(ctx: &Ready<'_>, user_id: i64) -> Result<Option<SiloLink>, String> {
+    let row = ctx
+        .state
+        .db
+        .rows(
+            r#"SELECT "siloUserId", "siloProfileId", "siloUsername" FROM "user" WHERE "id" = ?1"#,
+            &[Bind::Int(user_id)],
+        )
+        .await
+        .map_err(|e| format!("database: {e:#}"))?
+        .into_iter()
+        .next();
+    let Some(row) = row else { return Ok(None) };
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok((|| {
+        Some(SiloLink {
+            account_id: text("siloUserId")?,
+            profile_id: text("siloProfileId")?,
+            username: text("siloUsername").unwrap_or_default(),
+        })
+    })())
+}
+
+/// The Silo account and profile a Foreseerr user acts as.
+struct SiloLink {
+    account_id: String,
+    profile_id: String,
+    username: String,
+}
+
+/// What a ticket stands for on Silo, checked against Silo.
+struct SiloPairing {
+    user_id: i64,
+    hosts: Vec<String>,
+    server_id: String,
+    link: SiloLink,
+    profile: crate::silo::Profile,
+}
+
+impl SiloPairing {
+    /// `PlayerPairing` for Silo.
+    fn describe(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert(String::from("serverType"), Value::from("silo"));
+        out.insert(String::from("serverUrls"), Value::from(self.hosts.clone()));
+        out.insert(
+            String::from("serverId"),
+            Value::from(self.server_id.clone()),
+        );
+        out.insert(
+            String::from("userId"),
+            Value::from(self.link.account_id.clone()),
+        );
+        out.insert(
+            String::from("username"),
+            Value::from(self.link.username.clone()),
+        );
+        out.insert(
+            String::from("profileId"),
+            Value::from(self.profile.id.clone()),
+        );
+        out.insert(
+            String::from("profileName"),
+            Value::from(self.profile.name.clone()),
+        );
+        out.insert(
+            String::from("profileHasPin"),
+            Value::Bool(self.profile.has_pin),
+        );
+        out
+    }
+}
+
+/// The Silo URLs to offer a player: the external one first, then the one
+/// Foreseerr uses.
+fn silo_hosts(ctx: &Ready<'_>) -> Vec<String> {
+    let external = match ctx.settings.get("/silo/externalHostname") {
+        Some(Value::String(s)) => normalize_url(s),
+        _ => None,
+    };
+    let internal = normalize_url(&crate::silo::hostname(&ctx.settings));
+    let mut hosts: Vec<String> = external.into_iter().chain(internal).collect();
+    hosts.dedup();
+    hosts
+}
+
+/// Looks the ticket's user up, and asks Silo (with Foreseerr's API key)
+/// whether the account still has the linked profile.
+async fn silo_pairing(
+    ctx: &Ready<'_>,
+    ticket: &str,
+) -> Result<Result<SiloPairing, Outcome>, String> {
+    let Some(user_id) = peek(ticket) else {
+        return Ok(Err(code(ctx, 401, "ticket_expired")));
+    };
+    let Some(link) = silo_link(ctx, user_id).await? else {
+        return Ok(Err(code(ctx, 409, "not_linked")));
+    };
+    let server = crate::silo::Silo::from_settings(ctx.state.outbound.clone(), &ctx.settings);
+    let profiles = match server.admin_user_profiles(&link.account_id).await {
+        Ok(profiles) => profiles,
+        Err(e) if e.status() == Some(404) => return Ok(Err(code(ctx, 409, "not_linked"))),
+        Err(e) => {
+            tracing::warn!("Reading the Silo account for the player failed: {e}");
+            return Ok(Err(code(ctx, 503, "server_unreachable")));
+        }
+    };
+    let Some(profile) = profiles.into_iter().find(|p| p.id == link.profile_id) else {
+        return Ok(Err(code(ctx, 409, "not_linked")));
+    };
+    let server_id = ctx
+        .settings
+        .get("/silo/serverId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(Ok(SiloPairing {
+        user_id,
+        hosts: silo_hosts(ctx),
+        server_id,
+        link,
+        profile,
+    }))
+}
+
+/// A Silo user code as Silo looks it up: digits only, 6 to 8 of them.
+fn user_code(value: &str) -> Option<String> {
+    let digits: String = value.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+    (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+/// An optional string field of the body.
+fn optional_field<'r>(ctx: &'r Ready<'_>, key: &str) -> Option<&'r str> {
+    match &ctx.body {
+        Some(Value::Object(body)) => body.get(key).and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// Whether a device request may be approved for the player.
+fn approvable(
+    request: &crate::silo::DeviceLogin,
+    binding: Option<&str>,
+) -> Result<(), (u16, &'static str)> {
+    if request.status != "pending" {
+        return Err((409, "device_request_not_pending"));
+    }
+    if request.client_purpose != "device_login" || request.temporary {
+        return Err((409, "device_request_invalid"));
+    }
+    if request.binding.as_deref().filter(|b| !b.is_empty()) != binding {
+        return Err((409, "device_binding_mismatch"));
+    }
+    Ok(())
+}
+
+/// `POST /player/pair-tickets/redeem` on Silo: approves the device sign-in
+/// the player opened (`siloUserCode`, and `siloBinding` when it bound the
+/// request), as the user's account, with the session Foreseerr keeps.
+async fn silo_redeem(ctx: &Ready<'_>, ticket: &str) -> Step {
+    let Some(code_digits) = optional_field(ctx, "siloUserCode").and_then(user_code) else {
+        return Ok(code(ctx, 400, "invalid_user_code"));
+    };
+    let binding = optional_field(ctx, "siloBinding").filter(|b| !b.is_empty());
+    let pairing = match silo_pairing(ctx, ticket).await? {
+        Ok(pairing) => pairing,
+        Err(outcome) => return Ok(outcome),
+    };
+    // The request, read with Foreseerr's key before anything is spent.
+    let server = crate::silo::Silo::from_settings(ctx.state.outbound.clone(), &ctx.settings);
+    match server.device_login(&code_digits).await {
+        Ok(request) => {
+            if let Err((status, why)) = approvable(&request, binding) {
+                return Ok(code(ctx, status, why));
+            }
+        }
+        Err(e) if e.status() == Some(404) => return Ok(code(ctx, 404, "device_request_not_found")),
+        Err(e) => {
+            tracing::warn!("Looking up the player's Silo sign-in failed: {e}");
+            return Ok(code(ctx, 503, "server_unreachable"));
+        }
+    }
+    let session = match session_for(ctx, &pairing).await {
+        Ok(session) => session,
+        Err(outcome) => return Ok(outcome),
+    };
+    if !spend(ticket) {
+        return Ok(code(ctx, 409, "ticket_used"));
+    }
+    let mut approved = session.approve_device(&code_digits).await;
+    if matches!(&approved, Err(e) if e.status() == Some(401)) {
+        // The cached access token was revoked: renew once.
+        crate::silosession::refused(pairing.user_id);
+        if let Ok(session) = session_for(ctx, &pairing).await {
+            approved = session.approve_device(&code_digits).await;
+        }
+    }
+    match approved {
+        Ok(status) if status == "approved" => {
+            let mut out = pairing.describe();
+            out.insert(String::from("status"), Value::from("approved"));
+            Ok(no_store(ctx.json(&Value::Object(out))))
+        }
+        Ok(_) => Ok(code(ctx, 409, "device_request_not_pending")),
+        Err(e) => {
+            tracing::warn!("Approving the player's Silo sign-in failed: {e}");
+            Ok(match e.status() {
+                Some(401 | 403) => {
+                    if let Err(e) = crate::silosession::forget(ctx.state, pairing.user_id).await {
+                        tracing::warn!("Forgetting the Silo session failed: {e:?}");
+                    }
+                    code(ctx, 409, "silo_sign_in_required")
+                }
+                Some(404) => code(ctx, 404, "device_request_not_found"),
+                Some(409 | 410) => code(ctx, 409, "device_request_not_pending"),
+                Some(429) => code(ctx, 429, "rate_limited"),
+                _ => code(ctx, 503, "server_unreachable"),
+            })
+        }
+    }
+}
+
+/// The user's kept Silo session, when it is the linked account's.
+async fn session_for(ctx: &Ready<'_>, pairing: &SiloPairing) -> Result<crate::silo::Silo, Outcome> {
+    use crate::silosession::SessionError;
+    match crate::silosession::client(ctx.state, &ctx.settings, pairing.user_id).await {
+        Ok((session, account)) if account == pairing.link.account_id => Ok(session),
+        Ok(_) => {
+            // Kept for an account the user is no longer linked to.
+            if let Err(e) = crate::silosession::forget(ctx.state, pairing.user_id).await {
+                tracing::warn!("Forgetting the Silo session failed: {e:?}");
+            }
+            Err(code(ctx, 409, "silo_sign_in_required"))
+        }
+        Err(SessionError::SignInRequired) => Err(code(ctx, 409, "silo_sign_in_required")),
+        Err(SessionError::Unavailable(why)) => {
+            tracing::warn!("Renewing the Silo session failed: {why}");
+            Err(code(ctx, 503, "server_unreachable"))
+        }
+        Err(SessionError::Internal(why)) => Err(ctx.error(500, &why)),
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +683,67 @@ mod tests {
         store(ticket(&id, 3, now_ms() - 1));
         assert_eq!(peek(&id), None);
         assert!(!spend(&id));
+    }
+
+    fn request(status: &str, binding: Option<&str>) -> crate::silo::DeviceLogin {
+        crate::silo::DeviceLogin {
+            status: status.to_owned(),
+            client_purpose: String::from("device_login"),
+            temporary: false,
+            device_name: String::from("Foreseerr Player"),
+            binding: binding.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn silo_device_request_as_looked_up() -> Result<(), serde_json::Error> {
+        let looked_up: crate::silo::DeviceLogin =
+            serde_json::from_str(&crate::silo::tests::fixture("device_login_pending"))?;
+        let binding = looked_up.binding.clone();
+        assert_eq!(approvable(&looked_up, binding.as_deref()), Ok(()));
+        assert_eq!(
+            approvable(
+                &looked_up,
+                Some("mANMzoGDKX-lOkBlbMMeokfsNucsWKqwJ_5XgqR_E4h")
+            ),
+            Err((409, "device_binding_mismatch")),
+            "another player's binding"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn silo_device_requests() {
+        assert_eq!(user_code("1957-7571").as_deref(), Some("19577571"));
+        assert_eq!(user_code("1957 7571").as_deref(), Some("19577571"));
+        assert_eq!(user_code("123456"), None, "a Jellyfin Quick Connect code");
+        assert_eq!(user_code("1957-757a"), None);
+        assert_eq!(approvable(&request("pending", None), None), Ok(()));
+        assert_eq!(
+            approvable(&request("pending", Some("b")), Some("b")),
+            Ok(()),
+            "bound to the player's secret"
+        );
+        assert_eq!(
+            approvable(&request("pending", Some("b")), None),
+            Err((409, "device_binding_mismatch")),
+            "a bound request needs its binding"
+        );
+        assert_eq!(
+            approvable(&request("pending", None), Some("b")),
+            Err((409, "device_binding_mismatch"))
+        );
+        assert_eq!(
+            approvable(&request("approved", None), None),
+            Err((409, "device_request_not_pending"))
+        );
+        let mut temporary = request("pending", None);
+        temporary.temporary = true;
+        assert_eq!(
+            approvable(&temporary, None),
+            Err((409, "device_request_invalid")),
+            "a remote-playback handoff isn't a sign-in"
+        );
     }
 
     #[test]

@@ -10,8 +10,9 @@
 //! Foreseerr keeps one long-lived credential for server-wide reads: an
 //! unscoped API key of an administrator account, minted at setup through
 //! the administrator's sign-in (`POST /admin/api-keys`). Per-user sign-ins
-//! open a login session only long enough to learn the account and its
-//! profiles, then close it again.
+//! open a login session that Foreseerr keeps (sealed, see
+//! `crate::silosession`) for what only the account itself may do: approve
+//! the Foreseerr Player's device sign-in.
 
 use std::fmt;
 use std::time::Duration;
@@ -551,6 +552,25 @@ fn wait_for(problem: &Problem) -> Option<Duration> {
     (wait <= MAX_WAIT).then_some(wait)
 }
 
+/// A device sign-in request as an approver looks it up (`DeviceLogin`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeviceLogin {
+    /// `pending`, `approved`, `denied`, `consumed`, `canceled`, `expired`.
+    pub status: String,
+    /// `device_login`, `remote_playback` or `jellyfin_quick_connect`.
+    #[serde(default)]
+    pub client_purpose: String,
+    /// Whether the session it opens is temporary.
+    #[serde(default)]
+    pub temporary: bool,
+    /// The device's name.
+    #[serde(default)]
+    pub device_name: String,
+    /// The fingerprint the device started the request with, if any.
+    #[serde(default)]
+    pub binding: Option<String>,
+}
+
 /// A Silo server and the credential to use on it.
 #[derive(Debug, Clone)]
 pub struct Silo {
@@ -855,6 +875,42 @@ impl Silo {
     /// When Silo refuses or can't be reached.
     pub async fn catalog(&self, filter: &CatalogFilter) -> Result<Vec<CatalogItem>, SiloError> {
         self.all("/admin/catalog/items", &filter.query()).await
+    }
+
+    /// `getDeviceLogin`: a waiting device sign-in, by the code its device
+    /// shows. Any credential may look one up.
+    ///
+    /// # Errors
+    ///
+    /// `404` for a code no request has.
+    pub async fn device_login(&self, user_code: &str) -> Result<DeviceLogin, SiloError> {
+        self.json(
+            Method::GET,
+            "/auth/device",
+            &[("code", user_code.to_owned())],
+            None,
+        )
+        .await
+    }
+
+    /// `approveDeviceLogin`: approve a device sign-in as the caller's
+    /// account. The device then holds a login session of its own.
+    ///
+    /// # Errors
+    ///
+    /// `403` unless the caller is the account's own login session, `404`
+    /// for an unknown code, `409` or `410` for one that was decided or
+    /// expired.
+    pub async fn approve_device(&self, user_code: &str) -> Result<String, SiloError> {
+        let body = serde_json::json!({ "code": user_code });
+        let decision: Value = self
+            .json(Method::POST, "/auth/device/approve", &[], Some(&body))
+            .await?;
+        Ok(decision
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
     }
 }
 

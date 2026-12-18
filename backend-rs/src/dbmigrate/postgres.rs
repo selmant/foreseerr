@@ -757,4 +757,9 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "ALTER TABLE \"user\" ADD \"siloUsername\" character varying",
         ],
     },
+    Migration {
+        timestamp: 1_795_100_000_000,
+        name: "AddSiloSession1795100000000",
+        queries: &["CREATE TABLE \"silo_session\" (\"userId\" integer NOT NULL, \"accountId\" character varying NOT NULL, \"refreshToken\" text NOT NULL, \"updatedAt\" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), CONSTRAINT \"PK_silo_session\" PRIMARY KEY (\"userId\"), CONSTRAINT \"FK_silo_session_user\" FOREIGN KEY (\"userId\") REFERENCES \"user\"(\"id\") ON DELETE CASCADE)"],
+    },
 ];

@@ -1,5 +1,5 @@
 //! Encryption at rest for credentials Foreseerr keeps on someone's behalf:
-//! AI provider API keys and `OAuth` token sets.
+//! AI provider API keys, `OAuth` token sets and Silo login sessions.
 //!
 //! The master key comes from, in order:
 //!
@@ -75,12 +75,15 @@ impl fmt::Debug for Secret {
 pub enum Purpose {
     /// An AI provider credential (API key or `OAuth` token set).
     AiCredential,
+    /// A user's Silo refresh token (`crate::silosession`).
+    SiloSession,
 }
 
 impl Purpose {
     const fn info(self) -> &'static [u8] {
         match self {
             Self::AiCredential => b"ai-credential",
+            Self::SiloSession => b"silo-session",
         }
     }
 }
@@ -88,6 +91,7 @@ impl Purpose {
 /// The master key, with its derived keys.
 pub struct Vault {
     ai_credential: LessSafeKey,
+    silo_session: LessSafeKey,
     rng: SystemRandom,
     /// Where the key came from, for the startup log.
     source: KeySource,
@@ -140,6 +144,7 @@ impl Vault {
         };
         Ok(Self {
             ai_credential: derive(Purpose::AiCredential)?,
+            silo_session: derive(Purpose::SiloSession)?,
             rng: SystemRandom::new(),
             source,
         })
@@ -154,6 +159,7 @@ impl Vault {
     const fn key(&self, purpose: Purpose) -> &LessSafeKey {
         match purpose {
             Purpose::AiCredential => &self.ai_credential,
+            Purpose::SiloSession => &self.silo_session,
         }
     }
 
@@ -231,7 +237,7 @@ pub fn get(config_dir: &Path) -> Result<Arc<Vault>> {
     let vault = Arc::new(Vault::from_master(&master, source)?);
     match vault.source() {
         KeySource::Generated(path) => tracing::warn!(
-            "Created a new secret key at {}. It encrypts saved AI credentials. Back it up \
+            "Created a new secret key at {}. It encrypts saved AI credentials and Silo sessions. Back it up \
              with the database, or move it out of the config directory with \
              FORESEERR_SECRET_KEY_FILE so a copy of the database alone can't be decrypted.",
             path.display()
