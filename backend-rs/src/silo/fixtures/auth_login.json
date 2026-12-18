@@ -1,0 +1,15 @@
+{
+  "access_token": "SCRUBBED",
+  "refresh_token": "SCRUBBED",
+  "expires_in": 28800,
+  "user": {
+    "id": "2",
+    "username": "alice",
+    "email": "alice@example.invalid",
+    "role": "user",
+    "permissions": ["marker_edit"],
+    "download_allowed": true,
+    "password_change_required": false
+  },
+  "account_created_at": "2026-12-18T20:22:35.120362Z"
+}

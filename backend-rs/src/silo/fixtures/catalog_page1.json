@@ -1,0 +1,77 @@
+{
+  "items": [
+    {
+      "content_id": "local-6f719db26f77b4b984b30fa66b38",
+      "type": "movie",
+      "title": "Arrival",
+      "year": 2016,
+      "status": "unmatched",
+      "library_ids": ["1"],
+      "added_at": "2026-12-18T20:22:27.034Z",
+      "versions": [
+        {
+          "file_id": "2",
+          "library_id": "1",
+          "resolution": "2160p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 97,
+          "file_size": 26005
+        }
+      ]
+    },
+    {
+      "content_id": "movie-tmdb-27205",
+      "type": "movie",
+      "title": "Inception",
+      "year": 2010,
+      "status": "matched",
+      "imdb_id": "tt1375666",
+      "tmdb_id": "27205",
+      "library_ids": ["1"],
+      "added_at": "2026-12-18T20:22:27.055Z",
+      "versions": [
+        {
+          "file_id": "1",
+          "library_id": "1",
+          "resolution": "1080p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 29,
+          "file_size": 7792
+        },
+        {
+          "file_id": "3",
+          "library_id": "1",
+          "resolution": "2160p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 97,
+          "file_size": 26005
+        }
+      ],
+      "genres": ["Action", "Science Fiction", "Crime"],
+      "content_rating": "PG-13",
+      "studios": ["Warner Bros. Pictures", "Legendary Pictures", "Syncopy"],
+      "rating_tmdb": 8.373,
+      "release_date": "2010-07-15",
+      "poster_url": "/api/v2/artwork/tmdb/movies/27205/poster/w300.fb60bf025891348d4520eb89ff7b688df1809e7de39ff2238b9a331124329240.webp?exp=SCRUBBED&sig=SCRUBBED"
+    }
+  ],
+  "page": {
+    "next_cursor": "eyJ2IjoxLCJwIjoibW92aWUtdG1kYi0yNzIwNSJ9.tAmTtZ6i2PZHFmh84iN1I6dd1OKf75lJeDHm3Vn2joA",
+    "has_more": true
+  }
+}

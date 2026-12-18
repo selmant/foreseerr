@@ -1,0 +1,368 @@
+{
+  "items": [
+    {
+      "content_id": "episode-tvdb-371980-1-1",
+      "type": "episode",
+      "title": "Good News About Hell",
+      "year": 2022,
+      "tmdb_id": "1982925",
+      "tvdb_id": "8891221",
+      "series_id": "series-tvdb-371980",
+      "series_title": "Severance",
+      "season_number": 1,
+      "episode_number": 1,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.548Z",
+      "versions": [
+        {
+          "file_id": "10",
+          "library_id": "2",
+          "resolution": "2160p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 97,
+          "file_size": 26005
+        }
+      ],
+      "air_date": "2022-02-18",
+      "poster_url": "/api/v2/artwork/tvdb/series/371980/poster/w300.1dcfd7f2c806fbaf2e43c63e288a63aa6e78f327f43ec15bad05a0585ab338a7.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-371980-1-2",
+      "type": "episode",
+      "title": "Half Loop",
+      "year": 2022,
+      "tmdb_id": "3396429",
+      "tvdb_id": "8891222",
+      "series_id": "series-tvdb-371980",
+      "series_title": "Severance",
+      "season_number": 1,
+      "episode_number": 2,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.521Z",
+      "versions": [
+        {
+          "file_id": "9",
+          "library_id": "2",
+          "resolution": "1080p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 29,
+          "file_size": 7792
+        }
+      ],
+      "air_date": "2022-02-18",
+      "poster_url": "/api/v2/artwork/tvdb/series/371980/poster/w300.1dcfd7f2c806fbaf2e43c63e288a63aa6e78f327f43ec15bad05a0585ab338a7.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-81189-1-1",
+      "type": "episode",
+      "title": "Pilot",
+      "year": 2008,
+      "tmdb_id": "62085",
+      "tvdb_id": "349232",
+      "series_id": "series-tvdb-81189",
+      "series_title": "Breaking Bad",
+      "season_number": 1,
+      "episode_number": 1,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.504Z",
+      "versions": [
+        {
+          "file_id": "5",
+          "library_id": "2",
+          "resolution": "720p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 16,
+          "file_size": 4361
+        }
+      ],
+      "air_date": "2008-01-20",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-81189-1-2",
+      "type": "episode",
+      "title": "Cat's in the Bag...",
+      "year": 2008,
+      "tmdb_id": "62086",
+      "tvdb_id": "349233",
+      "series_id": "series-tvdb-81189",
+      "series_title": "Breaking Bad",
+      "season_number": 1,
+      "episode_number": 2,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.521Z",
+      "versions": [
+        {
+          "file_id": "7",
+          "library_id": "2",
+          "resolution": "720p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 16,
+          "file_size": 4361
+        }
+      ],
+      "air_date": "2008-01-27",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-81189-1-3",
+      "type": "episode",
+      "title": "...And the Bag's in the River",
+      "year": 2008,
+      "tmdb_id": "62087",
+      "tvdb_id": "349235",
+      "series_id": "series-tvdb-81189",
+      "series_title": "Breaking Bad",
+      "season_number": 1,
+      "episode_number": 3,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.504Z",
+      "versions": [
+        {
+          "file_id": "6",
+          "library_id": "2",
+          "resolution": "720p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 16,
+          "file_size": 4361
+        }
+      ],
+      "air_date": "2008-02-10",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-81189-1-4",
+      "type": "episode",
+      "title": "Cancer Man",
+      "year": 2008,
+      "tmdb_id": "62088",
+      "tvdb_id": "349236",
+      "series_id": "series-tvdb-81189",
+      "series_title": "Breaking Bad",
+      "season_number": 1,
+      "episode_number": 4,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.504Z",
+      "versions": [],
+      "air_date": "2008-02-17",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "episode-tvdb-81189-2-1",
+      "type": "episode",
+      "title": "Seven Thirty-Seven",
+      "year": 2009,
+      "tmdb_id": "972873",
+      "tvdb_id": "438912",
+      "series_id": "series-tvdb-81189",
+      "series_title": "Breaking Bad",
+      "season_number": 2,
+      "episode_number": 1,
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:28.521Z",
+      "versions": [
+        {
+          "file_id": "8",
+          "library_id": "2",
+          "resolution": "1080p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 29,
+          "file_size": 7792
+        }
+      ],
+      "air_date": "2009-03-08",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "local-6f719db26f77b4b984b30fa66b38",
+      "type": "movie",
+      "title": "Arrival",
+      "year": 2016,
+      "status": "unmatched",
+      "library_ids": ["1"],
+      "added_at": "2026-12-18T20:22:27.034Z",
+      "versions": [
+        {
+          "file_id": "2",
+          "library_id": "1",
+          "resolution": "2160p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 97,
+          "file_size": 26005
+        }
+      ]
+    },
+    {
+      "content_id": "movie-tmdb-27205",
+      "type": "movie",
+      "title": "Inception",
+      "year": 2010,
+      "status": "matched",
+      "imdb_id": "tt1375666",
+      "tmdb_id": "27205",
+      "library_ids": ["1"],
+      "added_at": "2026-12-18T20:22:27.055Z",
+      "versions": [
+        {
+          "file_id": "1",
+          "library_id": "1",
+          "resolution": "1080p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 29,
+          "file_size": 7792
+        },
+        {
+          "file_id": "3",
+          "library_id": "1",
+          "resolution": "2160p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 97,
+          "file_size": 26005
+        }
+      ],
+      "genres": ["Action", "Science Fiction", "Crime"],
+      "content_rating": "PG-13",
+      "studios": ["Warner Bros. Pictures", "Legendary Pictures", "Syncopy"],
+      "rating_tmdb": 8.373,
+      "release_date": "2010-07-15",
+      "poster_url": "/api/v2/item-posters/movie-tmdb-27205?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "movie-tmdb-603",
+      "type": "movie",
+      "title": "The Matrix",
+      "year": 1999,
+      "status": "matched",
+      "imdb_id": "tt0133093",
+      "tmdb_id": "603",
+      "library_ids": ["1"],
+      "added_at": "2026-12-18T20:22:27.055Z",
+      "versions": [
+        {
+          "file_id": "4",
+          "library_id": "1",
+          "resolution": "1080p",
+          "codec_video": "h264",
+          "dynamic_range": "sdr",
+          "codec_audio": "aac",
+          "audio_channels": 1,
+          "atmos": false,
+          "container": "mkv",
+          "bitrate_kbps": 29,
+          "file_size": 7792
+        }
+      ],
+      "genres": ["Action", "Science Fiction"],
+      "content_rating": "R",
+      "studios": [
+        "Village Roadshow Pictures",
+        "Groucho II Film Partnership",
+        "Silver Pictures",
+        "Warner Bros. Pictures"
+      ],
+      "rating_tmdb": 8.268,
+      "release_date": "1999-03-31",
+      "poster_url": "/api/v2/item-posters/movie-tmdb-603?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "series-tvdb-371980",
+      "type": "series",
+      "title": "Severance",
+      "year": 2022,
+      "status": "matched",
+      "imdb_id": "tt11280740",
+      "tmdb_id": "95396",
+      "tvdb_id": "371980",
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:29.038Z",
+      "versions": [],
+      "genres": ["Science Fiction", "Drama", "Thriller", "Mystery"],
+      "content_rating": "TV-MA",
+      "studios": [
+        "Endeavor Content",
+        "Red Hour",
+        "Fifth Season",
+        "Animals & People",
+        "Westward"
+      ],
+      "networks": ["Apple TV"],
+      "rating_tmdb": 8.385,
+      "first_air_date": "2022-02-18",
+      "last_air_date": "2025-03-20",
+      "poster_url": "/api/v2/artwork/tvdb/series/371980/poster/w300.1dcfd7f2c806fbaf2e43c63e288a63aa6e78f327f43ec15bad05a0585ab338a7.webp?exp=SCRUBBED&sig=SCRUBBED"
+    },
+    {
+      "content_id": "series-tvdb-81189",
+      "type": "series",
+      "title": "Breaking Bad",
+      "year": 2008,
+      "status": "matched",
+      "imdb_id": "tt0903747",
+      "tmdb_id": "1396",
+      "tvdb_id": "81189",
+      "library_ids": ["2"],
+      "added_at": "2026-12-18T20:22:29.052Z",
+      "versions": [],
+      "genres": ["Drama", "Crime", "Thriller", "Western"],
+      "content_rating": "TV-MA",
+      "studios": [
+        "Sony Pictures Television",
+        "High Bridge Productions",
+        "Gran Via Productions"
+      ],
+      "networks": ["AMC"],
+      "rating_tmdb": 8.962,
+      "first_air_date": "2008-01-20",
+      "last_air_date": "2013-09-29",
+      "poster_url": "/api/v2/artwork/tvdb/series/81189/poster/w300.5f432b33467784815f4cffa4cc1b577f63b701126f652bc0938c76b16af0f872.webp?exp=SCRUBBED&sig=SCRUBBED"
+    }
+  ],
+  "page": {
+    "has_more": false
+  }
+}

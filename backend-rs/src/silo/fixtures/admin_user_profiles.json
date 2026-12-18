@@ -1,0 +1,29 @@
+{
+  "items": [
+    {
+      "id": "520ec4ae-99a2-4462-b10a-cce9a5c272d3",
+      "sync_id": null,
+      "name": "Kid",
+      "avatar": "",
+      "avatar_source": "none",
+      "has_pin": false,
+      "is_primary": false,
+      "is_child": true,
+      "last_seen_at": null
+    },
+    {
+      "id": "a0f8da20-2974-4c98-aef0-da85001326ea",
+      "sync_id": null,
+      "name": "Alice",
+      "avatar": "",
+      "avatar_source": "none",
+      "has_pin": false,
+      "is_primary": true,
+      "is_child": false,
+      "last_seen_at": null
+    }
+  ],
+  "page": {
+    "has_more": false
+  }
+}

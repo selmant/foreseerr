@@ -58,6 +58,7 @@ pub mod runtime;
 pub mod searxng;
 pub mod servarr;
 pub mod settings;
+pub mod silo;
 pub mod simkl;
 pub mod simklapi;
 pub mod skippedepisodes;
