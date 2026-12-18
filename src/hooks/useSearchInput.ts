@@ -1,116 +1,119 @@
-import useRouteQuery from '@app/hooks/useRouteQuery';
+import {
+  browseStateFromParams,
+  LIBRARY_BROWSE,
+  libraryBrowsePath,
+} from '@app/components/Library/browseUrlState';
 import { buildPath } from '@app/utils/routing';
-import type { Nullable } from '@app/utils/typeHelpers';
-import { useEffect, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router';
-import useDebouncedState from './useDebouncedState';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  useLocation,
+  useNavigate,
+  useNavigation,
+  useNavigationType,
+} from 'react-router';
 
-interface SearchObject {
-  searchValue: string;
-  searchOpen: boolean;
-  setIsOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setSearchValue: React.Dispatch<React.SetStateAction<string>>;
-  clear: () => void;
-  submit: () => boolean;
-}
+const searchScopeFor = (pathname: string) =>
+  pathname === '/library' || pathname.startsWith('/library/')
+    ? 'library'
+    : 'discover';
 
-const queryFromRoute = (query: string | string[] | undefined): string => {
-  if (Array.isArray(query)) {
-    return query[0] ?? '';
-  }
-
-  return query ?? '';
-};
-
-const useSearchInput = (): SearchObject => {
+const useSearchInput = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const routeQuery = useRouteQuery();
-  const urlQuery = location.pathname.startsWith('/search')
-    ? queryFromRoute(routeQuery.query)
-    : '';
-  const [searchOpen, setIsOpen] = useState(false);
-  const lastRoute = useRef<Nullable<string>>(null);
-  const pendingQuery = useRef<Nullable<string>>(null);
-  const [searchValue, debouncedValue, setSearchValue] =
-    useDebouncedState(urlQuery);
+  const action = useNavigationType();
+  const { location: pending } = useNavigation();
+  const pathname = location.pathname.replace(/\/$/, '') || '/';
+  const scope = searchScopeFor(pathname);
+  const onBrowse = pathname === LIBRARY_BROWSE;
+  const onSearch = pathname === '/search';
+  const params = new URLSearchParams(location.search);
+  const query =
+    (onBrowse ? params.get('q') : onSearch ? params.get('query') : '') ?? '';
+  const currentPath = location.pathname + location.search + location.hash;
+  const [draft, setDraft] = useState<string | null>(null);
+  const searchValue = draft ?? query;
 
-  const navigateToSearch = (value: string): boolean => {
-    const term = value.trim();
-    if (!term) return false;
-    if (location.pathname.startsWith('/search') && urlQuery === term)
-      return true;
-    if (pendingQuery.current === term) return true;
-    pendingQuery.current = term;
-
-    if (location.pathname.startsWith('/search')) {
-      navigate(buildPath('/search', { query: term }), { replace: true });
-    } else {
-      lastRoute.current = `${location.pathname}${location.search}${location.hash}`;
-      navigate(buildPath('/search', { query: term }));
-      window.scrollTo(0, 0);
+  // Only edits can start a search. Back, Forward, reset and unrelated links
+  // restore the URL without scheduling another navigation.
+  useEffect(() => {
+    if (action === 'POP' || !location.state?.keepSearchDraft) {
+      setDraft(null);
     }
-    return true;
-  };
+  }, [action, location]);
+
+  const commit = useCallback(
+    (term: string) => {
+      if (term === query || (!term && !onBrowse)) return;
+      const to =
+        scope === 'library'
+          ? libraryBrowsePath({
+              ...browseStateFromParams(
+                new URLSearchParams(onBrowse ? location.search : '')
+              ),
+              q: term || undefined,
+            })
+          : buildPath('/search', { query: term });
+      const replace = onBrowse || onSearch;
+      void navigate(to, {
+        replace,
+        state: {
+          keepSearchDraft: true,
+          searchFrom: onSearch ? location.state?.searchFrom : currentPath,
+        },
+      });
+      if (!replace) window.scrollTo(0, 0);
+    },
+    [
+      currentPath,
+      location.search,
+      location.state,
+      navigate,
+      onBrowse,
+      onSearch,
+      query,
+      scope,
+    ]
+  );
 
   useEffect(() => {
-    if (!searchOpen) return;
-    navigateToSearch(debouncedValue);
-    // Route changes synchronize the input below; this effect runs when typing settles.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [debouncedValue]);
-
-  useEffect(() => {
-    pendingQuery.current = null;
-    if (urlQuery !== searchValue && urlQuery !== debouncedValue) {
-      setSearchValue(urlQuery);
-    }
-
-    if (!location.pathname.startsWith('/search') && !urlQuery) {
-      setIsOpen(false);
-    }
-
-    if (location.pathname.startsWith('/search')) {
-      setIsOpen(true);
-    }
-    // Sync from the URL on location change only. Tying this to debouncedValue
-    // writes the previous query back before the new URL commits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.pathname, location.search]);
+    if (pending || draft === null || draft.trim() === query) return;
+    const timer = setTimeout(() => commit(draft.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [commit, draft, pending, query]);
 
   const clear = () => {
-    const wasNavigating = pendingQuery.current !== null;
-    pendingQuery.current = null;
-    setIsOpen(false);
-    setSearchValue('');
-    if (location.pathname.startsWith('/search') || wasNavigating) {
-      navigate(
-        lastRoute.current ??
-          (wasNavigating
-            ? `${location.pathname}${location.search}${location.hash}`
-            : '/'),
-        { replace: true }
-      );
+    setDraft('');
+    if (onBrowse && query) {
+      commit('');
+    } else if (onSearch) {
+      void navigate(location.state?.searchFrom ?? '/', { replace: true });
       window.scrollTo(0, 0);
+    } else if (pending?.state?.keepSearchDraft) {
+      // Supersede a search whose lazy route hasn't mounted yet.
+      void navigate(currentPath, { replace: true, state: location.state });
     }
   };
 
   const submit = () => {
     const term = searchValue.trim();
-    if (!term) return false;
-    setSearchValue(term);
-    setIsOpen(true);
-    return navigateToSearch(term);
+    if (!term) {
+      clear();
+      return false;
+    }
+    setDraft(term);
+    commit(term);
+    return true;
   };
 
-  return {
-    searchValue,
-    searchOpen,
-    setIsOpen,
-    setSearchValue,
-    clear,
-    submit,
+  const setSearchValue = (value: string) => {
+    if (!value && (scope === 'library' || pending?.state?.keepSearchDraft)) {
+      clear();
+    } else {
+      setDraft(value);
+    }
   };
+
+  return { scope, searchValue, setSearchValue, clear, submit };
 };
 
 export default useSearchInput;

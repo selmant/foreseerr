@@ -4,7 +4,6 @@ import defineMessages from '@app/utils/defineMessages';
 import {
   BarsArrowDownIcon,
   FunnelIcon,
-  MagnifyingGlassIcon,
   XMarkIcon,
 } from '@heroicons/react/24/solid';
 import {
@@ -12,11 +11,10 @@ import {
   type LibraryDensity,
   type ParsedLibraryBrowseQuery,
 } from '@shared/lib/libraryBrowseQuery';
-import { useEffect, useId, useRef } from 'react';
+import { useId, useRef } from 'react';
 import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.Library.LibraryBrowseToolbar', {
-  searchPlaceholder: 'Search your library…',
   all: 'All',
   movies: 'Movies',
   series: 'Series',
@@ -32,7 +30,6 @@ const messages = defineMessages('components.Library.LibraryBrowseToolbar', {
   activefilters:
     '{count, plural, one {Filters, # active filter} other {Filters, # active filters}}',
   results: '{count, plural, one {# title} other {# titles}}',
-  clearSearch: 'Clear search',
   clearFilters: 'Clear filters',
   removeFilter: 'Remove filter: {filter}',
   watchStatus: 'Watch status',
@@ -62,9 +59,6 @@ type WatchStatusOption =
   | 'any';
 
 interface LibraryBrowseToolbarProps {
-  focusSearch?: boolean;
-  query: string;
-  onQueryChange: (value: string) => void;
   state: ParsedLibraryBrowseQuery;
   density: LibraryDensity;
   resultCount?: number;
@@ -75,9 +69,6 @@ interface LibraryBrowseToolbarProps {
 }
 
 const LibraryBrowseToolbar = ({
-  focusSearch = false,
-  query,
-  onQueryChange,
   state,
   density,
   resultCount,
@@ -87,11 +78,7 @@ const LibraryBrowseToolbar = ({
   onResetFilters,
 }: LibraryBrowseToolbarProps) => {
   const intl = useIntl();
-  const searchRef = useRef<HTMLInputElement>(null);
   const filterButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (focusSearch) searchRef.current?.focus();
-  }, [focusSearch]);
   const watchStatusId = useId();
   const sortValue = `${state.sort}:${state.order}`;
   const activeFilterCount = countActiveLibraryBrowseFilters(state);
@@ -144,38 +131,7 @@ const LibraryBrowseToolbar = ({
   return (
     <div className="sm:sticky-below-searchbar -mx-4 space-y-3 bg-gray-900/95 px-4 py-3 backdrop-blur sm:sticky sm:z-40">
       <div className="flex flex-col gap-2 sm:flex-row">
-        <div className="relative flex min-w-0 flex-grow">
-          <MagnifyingGlassIcon
-            aria-hidden="true"
-            className="pointer-events-none absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-gray-400"
-          />
-          <input
-            ref={searchRef}
-            id="library-search"
-            type="text"
-            inputMode="search"
-            data-testid="library-browse-search"
-            aria-label={intl.formatMessage(messages.searchPlaceholder)}
-            value={query}
-            onChange={(event) => onQueryChange(event.target.value)}
-            placeholder={intl.formatMessage(messages.searchPlaceholder)}
-            className="min-h-11 pl-10 pr-12"
-          />
-          {query ? (
-            <button
-              type="button"
-              aria-label={intl.formatMessage(messages.clearSearch)}
-              onClick={() => {
-                onQueryChange('');
-                searchRef.current?.focus();
-              }}
-              className="absolute right-0 top-0 flex h-full min-w-11 items-center justify-center rounded-r-md text-gray-400 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
-            >
-              <XMarkIcon aria-hidden="true" className="h-5 w-5" />
-            </button>
-          ) : null}
-        </div>
-        <div className="flex min-w-0 gap-2">
+        <div className="flex min-w-0 flex-grow gap-2">
           <div className="flex min-w-0 flex-grow lg:flex-grow-0">
             <span className="inline-flex cursor-default items-center rounded-l-md border border-r-0 border-gray-500 bg-gray-800 px-3 text-gray-100 sm:text-sm">
               <BarsArrowDownIcon className="h-6 w-6" />
