@@ -39,9 +39,20 @@ body = """
     {%- endfor -%}
 {%- endfor -%}
 
+{#- git-cliff collects github.contributors before .cliffignore and the commit
+    parsers drop commits, so upstream Seerr authors brought in by an 'ours'
+    merge would show up as new contributors. Only count people who authored a
+    commit that is listed in this release. -#}
+{%- set release_authors = [] -%}
+{%- for commit in commits %}
+  {%- if commit.remote and commit.remote.username %}
+    {%- set_global release_authors = release_authors | concat(with=commit.remote.username) %}
+  {%- endif %}
+{%- endfor %}
+
 {%- set valid_contributors = [] -%}
 {%- for c in github.contributors | filter(attribute="is_first_time", value=true) %}
-  {%- if c.username and c.username not in excluded_users and c.username not in valid_contributors %}
+  {%- if c.username and c.username in release_authors and c.username not in excluded_users and c.username not in valid_contributors %}
     {%- set_global valid_contributors = valid_contributors | concat(with=c.username) %}
   {%- endif %}
 {%- endfor %}
