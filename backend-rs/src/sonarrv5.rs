@@ -640,12 +640,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_probe_for_concurrent_callers() -> std::io::Result<()> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let (port, served) = sonarr5().await?;
         let client = reqwest::Client::new();
         let root = format!("http://127.0.0.1:{port}");
@@ -676,12 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_probes_fall_back_to_v3() -> std::io::Result<()> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let client = reqwest::Client::new();
         for (status, body, what) in [
             ("500 Internal Server Error", "{}", "an error status"),

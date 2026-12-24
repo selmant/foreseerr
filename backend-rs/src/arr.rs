@@ -1010,12 +1010,7 @@ mod tests {
     /// `addMovie` with `searchNow` for a monitored movie without a file
     /// that Radarr's lookup answers with; the commands Radarr got.
     async fn search_existing_movie(movie: Value) -> Result<Vec<Seen>> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let (port, seen) = fake_sonarr(
             "v3",
             vec![("GET", String::from("/api/v3/movie/lookup"), json!([movie]))],
@@ -1074,12 +1069,7 @@ mod tests {
         aired: &dyn AiredSource,
         o: &SeriesOptions,
     ) -> Result<(Vec<Seen>, Vec<i64>)> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let prefix = format!("/api/{api}");
         let (port, seen) = fake_sonarr(
             api,

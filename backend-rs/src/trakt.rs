@@ -1287,12 +1287,7 @@ mod tests {
 
     #[test]
     fn public_gets_never_carry_the_user_token() -> Result<(), reqwest::Error> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let client = TraktClient::with_tokens(
             reqwest::Client::new(),
             String::from("id"),

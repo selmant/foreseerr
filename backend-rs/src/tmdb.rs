@@ -706,12 +706,7 @@ mod tests {
             full.clone(),
             HALF_DAY,
         );
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         // Served from the cache: TMDB itself would answer something else.
         let client = TmdbClient::new(reqwest::Client::new());
         let summary = client.title_summary("tv", 9_700_003, "en").await.ok();

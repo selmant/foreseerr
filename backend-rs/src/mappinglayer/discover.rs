@@ -893,12 +893,7 @@ mod tests {
             sqlx::sqlite::SqlitePoolOptions::new()
                 .connect_lazy_with(sqlx::sqlite::SqliteConnectOptions::new().filename(":memory:")),
         );
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let http = reqwest::Client::new();
         let tmdb = crate::tmdb::TmdbClient::new(http.clone());
         let ctx = Ctx {
