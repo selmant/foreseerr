@@ -30,6 +30,7 @@ import { useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
 import { XCircleIcon } from '@heroicons/react/24/outline';
 import Datepicker from '@seerr-team/react-tailwindcss-datepicker';
+import { formatDiscoverDateInput } from '@shared/lib/discover/dateInput';
 import { Fragment } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
@@ -308,7 +309,7 @@ const FilterSlideover = ({
                 onChange={(value) => {
                   updateQueryParams(
                     dateGte,
-                    value?.startDate ? (value.startDate as string) : undefined
+                    formatDiscoverDateInput(value?.startDate)
                   );
                 }}
                 inputName="fromdate"
@@ -329,7 +330,7 @@ const FilterSlideover = ({
                 onChange={(value) => {
                   updateQueryParams(
                     dateLte,
-                    value?.startDate ? (value.startDate as string) : undefined
+                    formatDiscoverDateInput(value?.startDate)
                   );
                 }}
                 inputName="todate"

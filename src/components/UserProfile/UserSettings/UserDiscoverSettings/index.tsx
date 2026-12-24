@@ -29,6 +29,7 @@ import {
   XCircleIcon,
 } from '@heroicons/react/24/outline';
 import Datepicker from '@seerr-team/react-tailwindcss-datepicker';
+import { formatDiscoverDateInput } from '@shared/lib/discover/dateInput';
 import type { DiscoverFilterDefaults } from '@shared/lib/discover/filterDefaults';
 import axios from 'axios';
 import { useEffect, useState } from 'react';
@@ -402,7 +403,7 @@ const UserDiscoverSettings = () => {
                   onChange={(value) =>
                     setString(
                       'primaryReleaseDateGte',
-                      value?.startDate ? String(value.startDate) : undefined
+                      formatDiscoverDateInput(value?.startDate)
                     )
                   }
                   inputName="moviefrom"
@@ -432,7 +433,7 @@ const UserDiscoverSettings = () => {
                   onChange={(value) =>
                     setString(
                       'primaryReleaseDateLte',
-                      value?.startDate ? String(value.startDate) : undefined
+                      formatDiscoverDateInput(value?.startDate)
                     )
                   }
                   inputName="movieto"
@@ -468,7 +469,7 @@ const UserDiscoverSettings = () => {
                   onChange={(value) =>
                     setString(
                       'firstAirDateGte',
-                      value?.startDate ? String(value.startDate) : undefined
+                      formatDiscoverDateInput(value?.startDate)
                     )
                   }
                   inputName="tvfrom"
@@ -495,7 +496,7 @@ const UserDiscoverSettings = () => {
                   onChange={(value) =>
                     setString(
                       'firstAirDateLte',
-                      value?.startDate ? String(value.startDate) : undefined
+                      formatDiscoverDateInput(value?.startDate)
                     )
                   }
                   inputName="tvto"
