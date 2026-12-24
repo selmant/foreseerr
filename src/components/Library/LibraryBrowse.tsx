@@ -7,22 +7,20 @@ import PageTitle from '@app/components/Common/PageTitle';
 import LibraryBrowseFilters from '@app/components/Library/LibraryBrowseFilters';
 import LibraryBrowseGrid from '@app/components/Library/LibraryBrowseGrid';
 import LibraryBrowseToolbar from '@app/components/Library/LibraryBrowseToolbar';
-import LibraryInspector from '@app/components/Library/LibraryInspector';
+import LibraryTitlePanels from '@app/components/Library/LibraryTitlePanels';
 import {
-  browseStateFromQuery,
+  LIBRARY_PAGE_SIZE,
+  browseStateFromParams,
   libraryBrowseApiPath,
-  mergeBrowsePatch,
+  libraryBrowsePath,
   restoreBrowseScroll,
   serializeBrowseApiQuery,
-  serializeBrowseState,
   storeBrowseScroll,
   storeDensity,
+  type LibraryBrowsePageState,
 } from '@app/components/Library/browseUrlState';
 import useLibraryInfiniteScroll from '@app/components/Library/useLibraryInfiniteScroll';
-import ManageSlideOver from '@app/components/ManageSlideOver';
-import useRouteQuery from '@app/hooks/useRouteQuery';
 import defineMessages from '@app/utils/defineMessages';
-import { registerLibraryShelfRevalidator } from '@app/utils/mediaActionInvalidation';
 import { buildPath } from '@app/utils/routing';
 import {
   ExclamationTriangleIcon,
@@ -34,23 +32,17 @@ import type {
   LibraryFacetsResponse,
   LibraryTitle,
 } from '@shared/interfaces/api/libraryInterfaces';
-import {
-  countActiveLibraryBrowseFilters,
-  type ParsedLibraryBrowseQuery,
-} from '@shared/lib/libraryBrowseQuery';
-import type { MovieDetails } from '@shared/models/Movie';
-import type { TvDetails } from '@shared/models/Tv';
+import { countActiveLibraryBrowseFilters } from '@shared/lib/libraryBrowseQuery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { useLocation, useNavigate } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import useSWR from 'swr';
 import useSWRInfinite from 'swr/infinite';
-
-const PAGE_SIZE = 24;
 
 const messages = defineMessages('components.Library.LibraryBrowse', {
   library: 'Library',
   browse: 'Browse',
+  searchDiscover: 'Search Discover for “{query}”',
   subtitle: 'Search and filter everything in your Jellyfin library.',
   notLinkedTitle: 'Jellyfin account not linked',
   notLinked: 'Link your Jellyfin account in settings to browse your library.',
@@ -63,69 +55,23 @@ const messages = defineMessages('components.Library.LibraryBrowse', {
   retry: 'Retry',
 });
 
-const paramsFromState = (state: ReturnType<typeof browseStateFromQuery>) => {
-  const params = serializeBrowseState({ ...state, take: PAGE_SIZE, skip: 0 });
-  const query: Record<string, string | string[]> = {};
-  for (const [key, value] of params.entries()) {
-    if (key === 'genre') {
-      const current = query.genre;
-      query.genre = current
-        ? [...(Array.isArray(current) ? current : [current]), value]
-        : [value];
-    } else {
-      query[key] = value;
-    }
-  }
-  return query;
-};
-
 const LibraryBrowse = () => {
   const intl = useIntl();
   const navigate = useNavigate();
   const location = useLocation();
-  const routeQuery = useRouteQuery();
+  const [params] = useSearchParams();
   const sentinelRef = useRef<HTMLDivElement>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [inspectorItem, setInspectorItem] = useState<LibraryTitle | null>(null);
-  const [managedTitle, setManagedTitle] = useState<
-    | { data: MovieDetails; mediaType: 'movie' }
-    | { data: TvDetails; mediaType: 'tv' }
-    | null
-  >(null);
-  const [showManager, setShowManager] = useState(false);
-  const [searchInput, setSearchInput] = useState('');
 
-  const state = useMemo(() => browseStateFromQuery(routeQuery), [routeQuery]);
+  const state = useMemo(() => browseStateFromParams(params), [params]);
 
-  useEffect(() => {
-    setSearchInput(state.q ?? '');
-  }, [state.q]);
-
-  useEffect(() => {
-    const handle = window.setTimeout(() => {
-      const next = searchInput.trim();
-      if (next === (state.q ?? '')) {
-        return;
-      }
-      void navigate(
-        buildPath(
-          '/library/browse',
-          paramsFromState({ ...state, q: next || undefined, skip: 0 })
-        ),
-        { replace: true }
-      );
-    }, 300);
-    return () => window.clearTimeout(handle);
-  }, [navigate, searchInput, state]);
-
-  const applyPatch = (patch: Partial<ParsedLibraryBrowseQuery>) => {
-    void navigate(
-      buildPath(
-        '/library/browse',
-        paramsFromState(mergeBrowsePatch(state, patch, searchInput))
-      ),
-      { replace: true }
-    );
+  const applyPatch = (patch: Partial<LibraryBrowsePageState>) => {
+    void navigate(libraryBrowsePath({ ...state, ...patch }), {
+      replace: true,
+      // Filters and density must not discard text still being typed.
+      state: { keepSearchDraft: patch.q === undefined },
+    });
   };
 
   const resetFilters = () =>
@@ -137,7 +83,6 @@ const LibraryBrowse = () => {
     });
 
   const resetBrowse = () => {
-    setSearchInput('');
     applyPatch({
       q: '',
       mediaType: undefined,
@@ -177,8 +122,8 @@ const LibraryBrowse = () => {
       }
       return libraryBrowseApiPath({
         ...state,
-        take: PAGE_SIZE,
-        skip: pageIndex * PAGE_SIZE,
+        take: LIBRARY_PAGE_SIZE,
+        skip: pageIndex * LIBRARY_PAGE_SIZE,
       });
     },
     { revalidateFirstPage: false }
@@ -225,19 +170,17 @@ const LibraryBrowse = () => {
     setInspectorItem(item);
   };
 
-  const openManage = (data: MovieDetails | TvDetails) => {
-    setInspectorItem(null);
-    setManagedTitle(
-      'title' in data ? { data, mediaType: 'movie' } : { data, mediaType: 'tv' }
-    );
-    setShowManager(true);
-  };
-
-  useEffect(() => {
-    return registerLibraryShelfRevalidator(async () => {
-      await mutate();
-    });
-  }, [mutate]);
+  const discoverLink = state.q && (
+    <LinkButton
+      to={buildPath('/search', { query: state.q })}
+      state={{ searchFrom: location.pathname + location.search }}
+      className="min-h-11 max-w-full whitespace-normal text-center [overflow-wrap:anywhere]"
+      buttonType={items.length ? 'default' : 'primary'}
+      onClick={() => window.scrollTo(0, 0)}
+    >
+      {intl.formatMessage(messages.searchDiscover, { query: state.q })}
+    </LinkButton>
+  );
 
   const status =
     code === 'not_linked'
@@ -306,28 +249,13 @@ const LibraryBrowse = () => {
       ) : (
         <>
           <LibraryBrowseToolbar
-            focusSearch={location.hash === '#library-search'}
-            query={searchInput}
-            onQueryChange={(value) => {
-              setSearchInput(value);
-              if (!value.trim()) applyPatch({ q: '', skip: 0 });
-            }}
             state={state}
             density={state.density}
             resultCount={total}
             onChange={applyPatch}
             onDensityChange={(density) => {
               storeDensity(density);
-              void navigate(
-                buildPath(
-                  '/library/browse',
-                  paramsFromState({
-                    ...mergeBrowsePatch(state, {}, searchInput),
-                    density,
-                  })
-                ),
-                { replace: true }
-              );
+              applyPatch({ density });
             }}
             onOpenFilters={() => setFiltersOpen(true)}
             onResetFilters={resetFilters}
@@ -370,38 +298,21 @@ const LibraryBrowse = () => {
                 state.mediaType ||
                 countActiveLibraryBrowseFilters(state)
               )}
+              discoverLink={discoverLink}
               onReset={resetBrowse}
               sentinelRef={sentinelRef}
             />
           )}
         </>
       )}
-      <LibraryInspector
+      {discoverLink && (status || pageError || items.length > 0) && (
+        <div className="mt-6 flex justify-center">{discoverLink}</div>
+      )}
+      <LibraryTitlePanels
         item={inspectorItem}
         onClose={() => setInspectorItem(null)}
-        onManage={openManage}
+        revalidate={mutate}
       />
-      {managedTitle?.mediaType === 'movie' ? (
-        <ManageSlideOver
-          show={showManager}
-          data={managedTitle.data}
-          mediaType="movie"
-          revalidate={() => {
-            void mutate();
-          }}
-          onClose={() => setShowManager(false)}
-        />
-      ) : managedTitle?.mediaType === 'tv' ? (
-        <ManageSlideOver
-          show={showManager}
-          data={managedTitle.data}
-          mediaType="tv"
-          revalidate={() => {
-            void mutate();
-          }}
-          onClose={() => setShowManager(false)}
-        />
-      ) : null}
     </>
   );
 };

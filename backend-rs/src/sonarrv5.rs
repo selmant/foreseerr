@@ -359,7 +359,8 @@ pub fn rejection_code(detail: &Value) -> Option<&str> {
 ///
 /// The rejections stay v3's list of messages; next to them,
 /// `rejectionDetails` keeps v5's typed reasons, and `multiSeason` marks a
-/// pack of several seasons, which Sonarr 5 won't import automatically.
+/// pack of several seasons, which Sonarr 5 never grabs on its own (from
+/// 5.0.0.2941 it imports every season of one grabbed by hand).
 /// v5's `history` (when it grabbed the release before, and whether that
 /// download failed) is kept as it is.
 fn to_v3_release(item: Value) -> Value {
@@ -532,22 +533,21 @@ pub fn queue_item_episodes(item: &Value) -> Vec<Value> {
     }
 }
 
-/// The start of Sonarr 5's warning on a download it won't import
-/// automatically because it holds several seasons
-/// (`DownloadedEpisodesImportService`).
+/// The start of the warning Sonarr 5 builds before 5.0.0.2941 put on a
+/// download they wouldn't import automatically because it holds several
+/// seasons (`DownloadedEpisodesImportService`).
 const MULTI_SEASON_WARNING: &str = "Multi-season download";
 
-/// Whether a queue entry downloads several seasons: v5 lists them in
-/// `seasons`, and warns that it won't import such a download
-/// automatically. Never on v3, which has neither.
+/// Whether Sonarr refused to import a multi-season download at all.
+///
+/// Builds before 5.0.0.2941 import none of it and say so in the entry's
+/// status messages. Later builds import every season of such a pack and reject
+/// only the files whose season they can't tell (`multiSeason` on the
+/// file), so a queue entry listing several `seasons` is fine as it is.
+/// Never on v3.
 #[must_use]
 pub fn queue_item_multi_season(item: &Value) -> bool {
-    let seasons = item
-        .get("seasons")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let warned = item
-        .get("statusMessages")
+    item.get("statusMessages")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -556,8 +556,7 @@ pub fn queue_item_multi_season(item: &Value) -> bool {
         .any(|m| {
             m.as_str()
                 .is_some_and(|m| m.starts_with(MULTI_SEASON_WARNING))
-        });
-    seasons > 1 || warned
+        })
 }
 
 /// Sonarr 5 removes a download from the client before blocklisting it and
@@ -921,7 +920,7 @@ mod tests {
             "release": {"guid": "g", "title": "Show.S01-S02"},
             "parsedInfo": {"fullSeason": true, "seasonNumbers": [1, 2]},
             "decision": {"rejected": true, "rejections": [
-                {"message": "Multi-season releases are not supported", "reason": "multiSeason", "type": "permanent"},
+                {"message": "Multi-season release, not grabbed automatically. Grab it from interactive search to import all seasons", "reason": "multiSeason", "type": "permanent"},
                 {"message": "Blocklisted", "reason": "blocklisted", "type": "permanent"},
                 "an odd one"
             ]},
@@ -935,7 +934,7 @@ mod tests {
         assert_eq!(
             pack.get("rejections"),
             Some(&json!([
-                "Multi-season releases are not supported",
+                "Multi-season release, not grabbed automatically. Grab it from interactive search to import all seasons",
                 "Blocklisted",
                 "an odd one"
             ])),
@@ -990,17 +989,20 @@ mod tests {
 
     #[test]
     fn multi_season_downloads() {
-        assert!(queue_item_multi_season(&json!({"seasons": [
-            {"seasonNumber": 1, "episodeCount": 7, "episodesWithFilesCount": 0},
-            {"seasonNumber": 2, "episodeCount": 13, "episodesWithFilesCount": 0}
-        ]})));
+        assert!(
+            !queue_item_multi_season(&json!({"seasons": [
+                {"seasonNumber": 1, "episodeCount": 7, "episodesWithFilesCount": 0},
+                {"seasonNumber": 2, "episodeCount": 13, "episodesWithFilesCount": 0}
+            ]})),
+            "Sonarr 5.0.0.2941 and later import every season themselves"
+        );
         assert!(
             queue_item_multi_season(
                 &json!({"seasons": [{"seasonNumber": 1}], "statusMessages": [
                     {"title": "t", "messages": ["Multi-season download, unable to import automatically"]}
                 ]})
             ),
-            "Sonarr's warning"
+            "the warning of a Sonarr 5 build before 5.0.0.2941"
         );
         assert!(!queue_item_multi_season(
             &json!({"seasons": [{"seasonNumber": 1}], "statusMessages": [{"title": "t", "messages": ["Sample"]}]})

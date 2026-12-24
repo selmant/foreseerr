@@ -9,7 +9,7 @@ export const rejectionMessages = defineMessages(
   {
     blocklisted: 'Blocklisted: this release failed or was rejected before.',
     multiSeasonRelease:
-      "Multi-season pack: {service} won't grab it on its own or import it automatically.",
+      "Multi-season pack: {service} won't grab it on its own, but imports every season of one you download from here.",
     fullSeasonNotAired: "Season pack for a season that hasn't finished airing.",
     beforeAirDate: 'Published before the episode aired, so it may be fake.',
     episodeNotMonitored: "The episode isn't monitored in {service}.",
@@ -26,6 +26,8 @@ export const rejectionMessages = defineMessages(
     unknownSeries: "{service} couldn't match the name to this series.",
     unknownEpisode: "{service} couldn't tell which episodes it holds.",
     matchesAnotherSeries: 'The name matches another series in {service}.',
+    multipleSeries:
+      "The name matches more than one series in {service}, so it can't tell which this is.",
     fullSeason: 'Season pack, while a single episode was searched for.',
     notSeasonPack:
       'Single episode of a season that ended long ago: {service} wants a season pack.',
@@ -59,7 +61,7 @@ export const rejectionMessages = defineMessages(
     unsupportedExtension:
       "Not a video file: Foreseerr won't import it. Remove the download in your download client.",
     multiSeasonImport:
-      "From a multi-season download, which {service} won't import automatically. Pick the episodes this file holds.",
+      "{service} couldn't tell which season of a multi-season download this file belongs to. Pick the episodes it holds.",
     sampleIndeterminate: "{service} couldn't tell whether this is a sample.",
     unknownEpisodes: "{service} couldn't tell which episodes this file holds.",
     episodeUnexpected:
@@ -90,6 +92,7 @@ const releaseExplanations = new Map<string, Explanation>([
   ['unknownSeries', 'unknownSeries'],
   ['unknownEpisode', 'unknownEpisode'],
   ['matchesAnotherSeries', 'matchesAnotherSeries'],
+  ['multipleSeries', 'multipleSeries'],
   ['fullSeason', 'fullSeason'],
   ['notSeasonPack', 'notSeasonPack'],
   ['diskCutoffMet', 'notUpgrade'],
@@ -144,6 +147,7 @@ const importExplanations = new Map<string, Explanation>([
   ['unsupportedExtension', 'unsupportedExtension'],
   ['multiSeason', 'multiSeasonImport'],
   ['unknownSeries', 'unknownSeries'],
+  ['multipleSeries', 'multipleSeries'],
   ['sample', 'sample'],
   ['sampleIndeterminate', 'sampleIndeterminate'],
   ['unableToParse', 'unknownEpisodes'],

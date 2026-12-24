@@ -47,9 +47,9 @@ fn interactive(item: &Value) -> Option<bool> {
     Some(truthy(item.get("downloadId")) && truthy(item.get("outputPath")))
 }
 
-/// `importSourceFor(item)`. A Sonarr 5 download of several seasons is
-/// marked `multiSeason`: Sonarr won't import it automatically, and its
-/// files are imported only to episodes the user picked.
+/// `importSourceFor(item)`. A Sonarr 5 download Sonarr refused to import
+/// because it holds several seasons (builds before 5.0.0.2941) is marked
+/// `multiSeason`: its files are imported only to episodes the user picked.
 fn source_for(item: &Value) -> Value {
     let mut out = Map::new();
     out.insert(String::from("kind"), Value::from("queue"));
@@ -149,9 +149,10 @@ fn refuse_unsafe(candidate: &Value) -> Step<()> {
     Ok(())
 }
 
-/// Whether a candidate comes from a multi-season download (or Sonarr says
-/// so of the file itself), so it may only be imported to the episodes the
-/// user picked for it.
+/// Whether a candidate comes from a multi-season download Sonarr refused
+/// to import, or Sonarr can't tell which season of a multi-season pack the
+/// file belongs to (`multiSeason` on the file, from 5.0.0.2941), so it may
+/// only be imported to the episodes the user picked for it.
 fn multi_season(candidate: &Value, source: &Value) -> bool {
     truthy(source.get("multiSeason"))
         || candidate
@@ -1472,15 +1473,29 @@ mod tests {
 
     #[test]
     fn multi_season_downloads() {
-        let item = json!({
+        let pack = json!({
             "status": "completed", "trackedDownloadStatus": "warning", "downloadId": "d",
             "outputPath": "/x", "title": "Show.S01-S02",
             "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}]
         });
-        let source = source_for(&item);
-        assert_eq!(source.get("multiSeason"), Some(&json!(true)), "source");
         let file = json!({"path": "/x/Show.S02E01.mkv", "rejections": []});
-        assert!(multi_season(&file, &source), "from the download");
+        assert!(
+            !multi_season(&file, &source_for(&pack)),
+            "Sonarr 5.0.0.2941 and later place a file that names its season"
+        );
+        let refused = json!({
+            "status": "completed", "trackedDownloadStatus": "warning", "downloadId": "d",
+            "outputPath": "/x", "title": "Show.S01-S02",
+            "statusMessages": [
+                {"title": "Show.S01-S02", "messages": ["Multi-season download, unable to import automatically"]}
+            ]
+        });
+        let source = source_for(&refused);
+        assert_eq!(source.get("multiSeason"), Some(&json!(true)), "source");
+        assert!(
+            multi_season(&file, &source),
+            "from a download Sonarr refused"
+        );
         assert!(
             multi_season(
                 &json!({"rejections": [{"reason": "m", "code": "multiSeason"}]}),
@@ -1500,6 +1515,7 @@ mod tests {
         };
         let c = Context {
             media_id: 1,
+            tmdb_id: 1,
             is4k: false,
             radarr: false,
             external_id: 7,

@@ -13,7 +13,7 @@ describe('rejection explanations', () => {
     );
     assert.match(
       explainRejection(intl, 'release', 'multiSeason', 'Sonarr') ?? '',
-      /Sonarr won't grab it on its own or import it automatically/
+      /Sonarr won't grab it on its own, but imports every season/
     );
     for (const code of [
       'fullSeasonNotAired',
@@ -70,8 +70,14 @@ describe('rejection explanations', () => {
     );
     assert.match(
       explainRejection(intl, 'import', 'multiSeason', 'Sonarr') ?? '',
-      /Pick the episodes/
+      /couldn't tell which season .* Pick the episodes/
     );
+    for (const kind of ['release', 'import'] as const) {
+      assert.match(
+        explainRejection(intl, kind, 'multipleSeries', 'Sonarr') ?? '',
+        /matches more than one series in Sonarr/
+      );
+    }
     assert.match(
       explainRejection(intl, 'import', 'userRejectedExtension', 'Sonarr') ?? '',
       /rejected in Sonarr's settings: Foreseerr won't import it/

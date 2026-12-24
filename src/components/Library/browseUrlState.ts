@@ -8,6 +8,9 @@ import {
 } from '@shared/lib/libraryBrowseQuery';
 import type { ParsedUrlQuery } from 'querystring';
 
+export const LIBRARY_BROWSE = '/library/browse';
+export const LIBRARY_PAGE_SIZE = 24;
+
 export type LibraryBrowsePageState = ParsedLibraryBrowseQuery & {
   density: LibraryDensity;
 };
@@ -55,6 +58,12 @@ export const browseStateFromQuery = (
   return { ...parsed, density };
 };
 
+export const browseStateFromParams = (params: URLSearchParams) =>
+  browseStateFromQuery({
+    ...Object.fromEntries(params),
+    genre: params.getAll('genre'),
+  });
+
 export const serializeBrowseState = (
   state: LibraryBrowsePageState
 ): URLSearchParams => {
@@ -78,17 +87,15 @@ export const libraryBrowseApiPath = (state: LibraryBrowsePageState): string => {
   return `/api/v1/library/browse?${params.toString().replace(/\+/g, '%20')}`;
 };
 
-/** Keep a typed-but-not-yet-debounced search when Movies/Unwatched patch. */
-export const mergeBrowsePatch = (
-  state: LibraryBrowsePageState,
-  patch: Partial<ParsedLibraryBrowseQuery>,
-  pendingQuery: string
-): LibraryBrowsePageState => ({
-  ...state,
-  ...patch,
-  q: patch.q !== undefined ? patch.q : pendingQuery.trim() || undefined,
-  skip: 0,
-});
+/** Changing the search or filters always starts at the first page. */
+export const libraryBrowsePath = (state: LibraryBrowsePageState): string => {
+  const params = serializeBrowseState({
+    ...state,
+    skip: 0,
+    take: LIBRARY_PAGE_SIZE,
+  }).toString();
+  return params ? `${LIBRARY_BROWSE}?${params}` : LIBRARY_BROWSE;
+};
 
 export const LIBRARY_SCROLL_KEY = 'foreseer.library.browse.scroll';
 

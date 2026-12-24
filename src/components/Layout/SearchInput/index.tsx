@@ -9,12 +9,15 @@ const messages = defineMessages('components.Layout.SearchInput', {
   searchPlaceholder: 'Search Movies & Series',
   clearSearch: 'Clear search',
   searchLabel: 'Search movies and series',
+  libraryPlaceholder: 'Search Your Library',
+  libraryLabel: 'Search your library',
 });
 
 const SearchInput = () => {
   const intl = useIntl();
-  const { searchValue, setSearchValue, setIsOpen, clear, submit } =
+  const { scope, searchValue, setSearchValue, clear, submit } =
     useSearchInput();
+  const inLibrary = scope === 'library';
   const inputRef = useRef<HTMLInputElement>(null);
   return (
     <div className="flex flex-1">
@@ -32,7 +35,9 @@ const SearchInput = () => {
         }}
       >
         <label htmlFor="search_field" className="sr-only">
-          {intl.formatMessage(messages.searchLabel)}
+          {intl.formatMessage(
+            inLibrary ? messages.libraryLabel : messages.searchLabel
+          )}
         </label>
         <div className="relative flex w-full items-center text-white focus-within:text-gray-200">
           <div className="pointer-events-none absolute inset-y-0 left-4 flex items-center">
@@ -42,13 +47,16 @@ const SearchInput = () => {
             ref={inputRef}
             id="search_field"
             className="block min-h-11 w-full rounded-full border border-gray-600 bg-gray-900/80 py-2 pl-10 pr-12 text-white placeholder-gray-300 hover:border-gray-500 focus:border-indigo-400 focus:bg-gray-900 focus:placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 sm:text-base"
-            placeholder={intl.formatMessage(messages.searchPlaceholder)}
+            placeholder={intl.formatMessage(
+              inLibrary
+                ? messages.libraryPlaceholder
+                : messages.searchPlaceholder
+            )}
             type="search"
             autoComplete="off"
             enterKeyHint="search"
             value={searchValue}
             onChange={(e) => setSearchValue(e.target.value)}
-            onFocus={() => setIsOpen(true)}
             onBlur={() => {
               if (searchValue === '') {
                 clear();

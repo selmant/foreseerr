@@ -13451,7 +13451,7 @@ paths:
             type: integer
       responses:
         '200':
-          description: "Release candidates with short-lived server-side tokens. From Sonarr 5 a release may also carry `rejectionDetails` (each rejection's `message`, typed `code` such as `blocklisted`, and `type`), `history` (`grabbed`/`failed` dates of an earlier grab of the release) and `multiSeason` with `seasonNumbers` for a pack of several seasons, which Sonarr 5 does not import automatically."
+          description: "Release candidates with short-lived server-side tokens. From Sonarr 5 a release may also carry `rejectionDetails` (each rejection's `message`, typed `code` such as `blocklisted`, and `type`), `history` (`grabbed`/`failed` dates of an earlier grab of the release), `multiSeason` with `seasonNumbers` for a pack of several seasons, which Sonarr 5 never grabs on its own but, from 5.0.0.2941, imports in full when grabbed from here, and `otherTmdbId` when the indexer announced the release under another TMDB id than the title's (Radarr, Sonarr 5 from 5.0.0.3119)."
         '401':
           description: Unauthorized
     post:
@@ -13541,7 +13541,7 @@ paths:
                   type: string
       responses:
         '200':
-          description: 'Arr manual import candidates with opaque tokens. Sonarr 5 rejections carry a typed `code` next to `reason`; a candidate flagged as potentially dangerous or executable has `unsafe`, and one from a multi-season download has `multiSeason`.'
+          description: 'Arr manual import candidates with opaque tokens. Sonarr 5 rejections carry a typed `code` next to `reason`; a candidate flagged as potentially dangerous or executable has `unsafe`, and one Sonarr 5 could not place in a season of a multi-season download (or a download Sonarr 5 before 5.0.0.2941 refused to import) has `multiSeason`.'
         '401':
           description: Unauthorized
         '409':

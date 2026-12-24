@@ -5,16 +5,14 @@ import Header from '@app/components/Common/Header';
 import LinkButton from '@app/components/Common/LinkButton';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
-import LibraryInspector from '@app/components/Library/LibraryInspector';
 import LibraryPlayCard from '@app/components/Library/LibraryPlayCard';
+import LibraryTitlePanels from '@app/components/Library/LibraryTitlePanels';
 import { libraryMediaActionRefs } from '@app/components/Library/libraryPosterWatchMark';
 import useLibrarySeeMorePosters from '@app/components/Library/useLibrarySeeMorePosters';
-import ManageSlideOver from '@app/components/ManageSlideOver';
 import Slider from '@app/components/Slider';
 import { TitleCardBatchProvider } from '@app/components/TitleCard/TitleCardBatchContext';
 import useHashNavigation from '@app/hooks/useHashNavigation';
 import defineMessages from '@app/utils/defineMessages';
-import { registerLibraryShelfRevalidator } from '@app/utils/mediaActionInvalidation';
 import {
   ArrowPathIcon,
   ExclamationTriangleIcon,
@@ -28,13 +26,11 @@ import type {
   LibraryTitle,
   LibraryWatchNowResponse,
 } from '@shared/interfaces/api/libraryInterfaces';
-import type { MovieDetails } from '@shared/models/Movie';
-import type { TvDetails } from '@shared/models/Tv';
 import type { ComponentType, ReactNode, SVGProps } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
-import useSWR, { mutate } from 'swr';
+import useSWR from 'swr';
 
 const messages = defineMessages('components.Library', {
   library: 'Library',
@@ -121,12 +117,6 @@ const LibraryShelfSlider = ({
 const Library = () => {
   const intl = useIntl();
   const [inspectorItem, setInspectorItem] = useState<LibraryTitle | null>(null);
-  const [managedTitle, setManagedTitle] = useState<
-    | { data: MovieDetails; mediaType: 'movie' }
-    | { data: TvDetails; mediaType: 'tv' }
-    | null
-  >(null);
-  const [showManager, setShowManager] = useState(false);
   const refreshRef = useRef<HTMLButtonElement>(null);
 
   const {
@@ -191,25 +181,6 @@ const Library = () => {
       href: '/library/browse?watched=unwatched',
       endLabel: intl.formatMessage(messages.browseUnwatched),
     },
-  };
-
-  const revalidateLibrary = useCallback(() => {
-    if (managedTitle) {
-      mutate(`/api/v1/${managedTitle.mediaType}/${managedTitle.data.id}`);
-    }
-    mutate('/api/v1/library/watch-now');
-  }, [managedTitle]);
-
-  useEffect(() => {
-    return registerLibraryShelfRevalidator(revalidateLibrary);
-  }, [revalidateLibrary]);
-
-  const openManager = (data: MovieDetails | TvDetails) => {
-    setInspectorItem(null);
-    setManagedTitle(
-      'title' in data ? { data, mediaType: 'movie' } : { data, mediaType: 'tv' }
-    );
-    setShowManager(true);
   };
 
   const status = ((): {
@@ -304,13 +275,19 @@ const Library = () => {
         {watchNow?.code !== 'unsupported_media_server' && (
           <div className="flex flex-wrap gap-2">
             {watchNow?.code !== 'not_linked' && (
-              <LinkButton
-                to="/library/browse#library-search"
+              <Button
+                type="button"
                 className="min-h-11"
+                onClick={() => {
+                  const input =
+                    document.querySelector<HTMLInputElement>('#search_field');
+                  input?.focus();
+                  input?.select();
+                }}
               >
                 <MagnifyingGlassIcon />
                 <span>{intl.formatMessage(messages.searchLibrary)}</span>
-              </LinkButton>
+              </Button>
             )}
             <Button
               ref={refreshRef}
@@ -406,28 +383,11 @@ const Library = () => {
         </>
       )}
 
-      <LibraryInspector
+      <LibraryTitlePanels
         item={inspectorItem}
         onClose={() => setInspectorItem(null)}
-        onManage={openManager}
+        revalidate={revalidateWatchNow}
       />
-      {managedTitle?.mediaType === 'movie' ? (
-        <ManageSlideOver
-          show={showManager}
-          data={managedTitle.data}
-          mediaType="movie"
-          revalidate={revalidateLibrary}
-          onClose={() => setShowManager(false)}
-        />
-      ) : managedTitle?.mediaType === 'tv' ? (
-        <ManageSlideOver
-          show={showManager}
-          data={managedTitle.data}
-          mediaType="tv"
-          revalidate={revalidateLibrary}
-          onClose={() => setShowManager(false)}
-        />
-      ) : null}
     </>
   );
 };

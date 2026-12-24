@@ -13,7 +13,11 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
 import Select, { type StylesConfig } from 'react-select';
 import { explainRejections } from './rejectionExplanations';
-import { filterReleaseResults, type ReleaseSort } from './releaseResults';
+import {
+  filterReleaseResults,
+  missingInSeasons,
+  type ReleaseSort,
+} from './releaseResults';
 
 import {
   formatSize,
@@ -79,9 +83,13 @@ const messages = defineMessages('components.ManageSlideOver.ReleaseSearch', {
   grabbedBefore: 'Grabbed {date}',
   failedBefore: 'Download failed {date}',
   multiSeason:
-    "Multi-season pack{seasons, select, none {} other { (seasons {seasons})}}. {service} won't import it automatically: when the download finishes, import its files from Import files.",
+    'Multi-season pack{seasons, select, none {} other { (seasons {seasons})}}. {service} imports every season of it when the download finishes.',
+  multiSeasonMissing:
+    "{missing, plural, =0 {You already have every aired episode of these seasons.} one {It covers # aired episode you don't have yet.} other {It covers # aired episodes you don't have yet.}}",
   sentMultiSeason:
-    "Sent to {service}. It won't import this multi-season pack automatically: when the download finishes, import its files from Import files.",
+    "Sent to {service}. It imports every season of this pack when the download finishes; a file it can't place waits in Import files.",
+  otherTmdbTitle:
+    'The indexer lists this release under another TMDB title ({tmdbId}). Check that it is the right one.',
 });
 
 const formatSeasons = (seasonNumbers: number[] | undefined) =>
@@ -241,6 +249,17 @@ const ReleaseSearch = ({
     () => filterReleaseResults(releases ?? [], resultQuery, onlyReady, sort),
     [releases, resultQuery, onlyReady, sort]
   );
+  // What each multi-season pack would bring that the library lacks.
+  const missingByToken = useMemo(() => {
+    const missing = new Map<string, number>();
+    for (const release of releases ?? []) {
+      const count = release.multiSeason
+        ? missingInSeasons(episodes, release.seasonNumbers)
+        : undefined;
+      if (count !== undefined) missing.set(release.token, count);
+    }
+    return missing;
+  }, [releases, episodes]);
   const canSearch =
     context.mediaType === 'movie' ||
     (target === 'episode'
@@ -627,12 +646,32 @@ const ReleaseSearch = ({
                     ))}
                   </ul>
                 )}
+                {release.otherTmdbId !== undefined && (
+                  <p className="break-words text-xs text-yellow-300">
+                    {intl.formatMessage(messages.otherTmdbTitle, {
+                      tmdbId: (
+                        <a
+                          href={`https://www.themoviedb.org/${context.mediaType}/${release.otherTmdbId}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline hover:text-yellow-200"
+                        >
+                          TMDB {release.otherTmdbId}
+                        </a>
+                      ),
+                    })}
+                  </p>
+                )}
                 {release.multiSeason && (
                   <p className="break-words text-xs text-indigo-200">
                     {intl.formatMessage(messages.multiSeason, {
                       seasons: formatSeasons(release.seasonNumbers),
                       service: context.service.name,
                     })}
+                    {missingByToken.has(release.token) &&
+                      ` ${intl.formatMessage(messages.multiSeasonMissing, {
+                        missing: missingByToken.get(release.token),
+                      })}`}
                   </p>
                 )}
                 <div className="pt-1">

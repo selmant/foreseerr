@@ -8,7 +8,7 @@ import defineMessages from '@app/utils/defineMessages';
 import { FunnelIcon } from '@heroicons/react/24/outline';
 import type { LibraryTitle } from '@shared/interfaces/api/libraryInterfaces';
 import type { LibraryDensity } from '@shared/lib/libraryBrowseQuery';
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.Library.LibraryBrowseGrid', {
@@ -42,6 +42,7 @@ interface LibraryBrowseGridProps {
   onLoadMore: () => void;
   onOpen: (item: LibraryTitle) => void;
   hasFilters: boolean;
+  discoverLink?: ReactNode;
   onReset: () => void;
   sentinelRef: RefObject<HTMLDivElement | null>;
 }
@@ -58,6 +59,7 @@ const LibraryBrowseGrid = ({
   onLoadMore,
   onOpen,
   hasFilters,
+  discoverLink,
   onReset,
   sentinelRef,
 }: LibraryBrowseGridProps) => {
@@ -143,13 +145,16 @@ const LibraryBrowseGrid = ({
           )}
           action={
             hasFilters ? (
-              <Button
-                buttonType="primary"
-                className="min-h-11"
-                onClick={onReset}
-              >
-                {intl.formatMessage(messages.reset)}
-              </Button>
+              <div className="flex flex-wrap justify-center gap-2">
+                {discoverLink}
+                <Button
+                  buttonType={discoverLink ? 'default' : 'primary'}
+                  className="min-h-11"
+                  onClick={onReset}
+                >
+                  {intl.formatMessage(messages.reset)}
+                </Button>
+              </div>
             ) : undefined
           }
         />

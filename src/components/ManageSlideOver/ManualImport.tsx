@@ -111,7 +111,7 @@ const messages = defineMessages('components.ManageSlideOver.ManualImport', {
     'Move removes the files from the download folder after adding them to your library.',
   copyHint: 'Copy keeps the original files in the download folder.',
   multiSeasonHint:
-    "This file comes from a multi-season download, which {service} won't import automatically. Check the episodes it holds, then apply them before importing.",
+    "{service} couldn't tell which season of this multi-season download the file belongs to. Check the episodes it holds, then apply them before importing.",
 });
 
 const MANUAL_IMPORT_POLL_MS = 2000;
