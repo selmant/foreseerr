@@ -1,17 +1,17 @@
 import Badge from '@app/components/Common/Badge';
 import { Transition } from '@app/components/Common/Transition';
-import QuitAppControl from '@app/components/Layout/QuitAppControl';
+import DesktopAppControls from '@app/components/Layout/DesktopAppControls';
 import {
   menuMessages,
   useAppNavigation,
   type NavigationCounts,
 } from '@app/components/Layout/navigation';
-import { foreseerrPlayerHost } from '@app/context/foreseerrPlayer';
+import { PLAYER_SETTINGS_PATH } from '@app/context/foreseerrPlayer';
 import useClickOutside from '@app/hooks/useClickOutside';
 import { EllipsisHorizontalIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
-import { Link, useLocation } from 'react-router';
+import { Link, useLocation, useMatch } from 'react-router';
 
 const MobileMenu = (counts: NavigationCounts) => {
   const ref = useRef<HTMLDivElement>(null);
@@ -21,15 +21,15 @@ const MobileMenu = (counts: NavigationCounts) => {
     []
   );
   const intl = useIntl();
-  const canQuit = !!foreseerrPlayerHost();
+  const playerSettingsActive = useMatch(PLAYER_SETTINGS_PATH);
   const [isOpen, setIsOpen] = useState(false);
   const location = useLocation();
   const links = useAppNavigation(counts);
   const bottomBarLinks = links.filter((link) => link.group === 'explore');
   const moreLinks = links.filter((link) => link.group !== 'explore');
-  const moreActive = moreLinks.some((link) =>
-    location.pathname.match(link.activeRegExp)
-  );
+  const moreActive =
+    !!playerSettingsActive ||
+    moreLinks.some((link) => location.pathname.match(link.activeRegExp));
   const moreCount = moreLinks.reduce((total, link) => total + link.count, 0);
   useClickOutside(ref, () => setIsOpen(false));
 
@@ -122,11 +122,10 @@ const MobileMenu = (counts: NavigationCounts) => {
             );
           })}
         </nav>
-        {canQuit && (
-          <div className="mt-4 border-t border-gray-700 px-3 py-4">
-            <QuitAppControl variant="menu" />
-          </div>
-        )}
+        <DesktopAppControls
+          variant="menu"
+          onNavigate={() => setIsOpen(false)}
+        />
       </Transition>
       <nav
         aria-label={intl.formatMessage(menuMessages.navigation)}

@@ -1,12 +1,9 @@
-import UserSettings from '@app/components/UserProfile/UserSettings';
-import UserPlayerSettings from '@app/components/UserProfile/UserSettings/UserPlayerSettings';
+import { PLAYER_SETTINGS_PATH } from '@app/context/foreseerrPlayer';
+import { Navigate } from 'react-router';
 
-const UserSettingsPlayerPage = () => {
-  return (
-    <UserSettings>
-      <UserPlayerSettings />
-    </UserSettings>
-  );
-};
+// Keep bookmarks to the former profile tab working.
+const UserSettingsPlayerPage = () => (
+  <Navigate to={PLAYER_SETTINGS_PATH} replace />
+);
 
 export default UserSettingsPlayerPage;

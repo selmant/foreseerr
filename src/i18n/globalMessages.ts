@@ -32,6 +32,7 @@ const globalMessages = defineMessages('i18n', {
   deleting: 'Deleting…',
   test: 'Test',
   testing: 'Testing…',
+  playerSettings: 'Player Settings',
   save: 'Save Changes',
   saving: 'Saving…',
   import: 'Import',

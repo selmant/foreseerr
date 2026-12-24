@@ -1,7 +1,7 @@
 import AppImage from '@app/components/Common/AppImage';
 import Badge from '@app/components/Common/Badge';
 import { Transition, TransitionChild } from '@app/components/Common/Transition';
-import QuitAppControl from '@app/components/Layout/QuitAppControl';
+import DesktopAppControls from '@app/components/Layout/DesktopAppControls';
 import VersionStatus from '@app/components/Layout/VersionStatus';
 import {
   menuMessages,
@@ -94,7 +94,7 @@ const Sidebar = ({ open, setClosed, ...counts }: SidebarProps) => {
         })}
       </nav>
       <div className="mt-auto space-y-2 px-3 pb-4">
-        <QuitAppControl />
+        <DesktopAppControls onNavigate={mobile ? setClosed : undefined} />
         {hasPermission(Permission.ADMIN) && (
           <VersionStatus onClick={mobile ? setClosed : undefined} />
         )}

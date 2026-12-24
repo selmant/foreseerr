@@ -53,9 +53,10 @@ Foreseerr as usual; the app keeps you signed in.
 
 ## Player settings
 
-In the app, Profile → Settings → **Player** shows the player's own settings,
-such as subtitles, audio and playback options. Change them and press
-**Save Changes**. This page only appears inside the app.
+In the desktop app, open **Player Settings** just above **Quit Foreseerr**
+in the sidebar. In a narrow window, open **More** to find it. Anyone signed
+in to the app can adjust subtitles, audio and playback, then press
+**Save Changes**.
 
 ## Troubleshooting
 

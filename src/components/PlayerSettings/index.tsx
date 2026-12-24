@@ -9,7 +9,6 @@ import type {
 } from '@app/context/foreseerrPlayer';
 import {
   PLAYER_NOT_PAIRED,
-  foreseerrPlayerHost,
   getPlayerSettings,
   pairPlayer,
   setPlayerSetting,
@@ -21,28 +20,20 @@ import { ArrowDownOnSquareIcon } from '@heroicons/react/24/outline';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
 
-const messages = defineMessages(
-  'components.UserProfile.UserSettings.UserPlayerSettings',
-  {
-    title: 'Player',
-    description:
-      'How videos play in this app. These settings belong to the app on this device.',
-    unavailable: 'Player settings are only available in the Foreseerr app.',
-    notPaired:
-      'The player has not signed in to your media server on this device yet.',
-    connect: 'Connect Player',
-    connecting: 'Connecting…',
-    connectFailed: 'The player could not sign in.',
-    loadFailed: 'Could not load the player settings: {error}',
-    saveFailed: 'Could not change “{setting}”: {error}',
-    saved: 'Player settings saved.',
-    discard: 'Discard Changes',
-    unsaved:
-      '{count, plural, one {# unsaved change} other {# unsaved changes}}',
-    search: 'Search player settings',
-    noResults: 'No player settings match “{query}”.',
-  }
-);
+const messages = defineMessages('components.PlayerSettings', {
+  notPaired:
+    'The player has not signed in to your media server on this device yet.',
+  connect: 'Connect Player',
+  connecting: 'Connecting…',
+  connectFailed: 'The player could not sign in.',
+  loadFailed: 'Could not load the player settings: {error}',
+  saveFailed: 'Could not change “{setting}”: {error}',
+  saved: 'Player settings saved.',
+  discard: 'Discard Changes',
+  unsaved: '{count, plural, one {# unsaved change} other {# unsaved changes}}',
+  search: 'Search player settings',
+  noResults: 'No player settings match “{query}”.',
+});
 
 const errorText = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
@@ -233,7 +224,7 @@ const SettingControl = ({
  * The player app's own settings, drawn from the description the app sends.
  * Nothing here knows any particular setting.
  */
-const UserPlayerSettings = () => {
+const PlayerSettings = () => {
   const intl = useIntl();
   const { addToast } = useToasts();
   const [schema, setSchema] = useState<PlayerSettingsSchema>();
@@ -244,7 +235,6 @@ const UserPlayerSettings = () => {
   // Unsaved changes, by key, in the order they were made.
   const [changes, setChanges] = useState<Map<string, unknown>>(new Map());
   const [saving, setSaving] = useState(false);
-  const inApp = !!foreseerrPlayerHost();
 
   const load = useCallback(async () => {
     setError(undefined);
@@ -261,8 +251,8 @@ const UserPlayerSettings = () => {
   }, []);
 
   useEffect(() => {
-    if (inApp) void load();
-  }, [inApp, load]);
+    void load();
+  }, [load]);
 
   // Not while saving: the save replaces the changes when it is done.
   const change = useCallback(
@@ -335,26 +325,9 @@ const UserPlayerSettings = () => {
     [schema, changes, query]
   );
 
-  const header = (
-    <div className="mb-6">
-      <h3 className="heading">{intl.formatMessage(messages.title)}</h3>
-      <p className="description">{intl.formatMessage(messages.description)}</p>
-    </div>
-  );
-
-  if (!inApp) {
-    return (
-      <>
-        {header}
-        <Alert title={intl.formatMessage(messages.unavailable)} type="info" />
-      </>
-    );
-  }
-
   if (notPaired) {
     return (
       <>
-        {header}
         <Alert title={intl.formatMessage(messages.notPaired)} type="info" />
         <Button
           buttonType="primary"
@@ -371,13 +344,10 @@ const UserPlayerSettings = () => {
 
   if (error) {
     return (
-      <>
-        {header}
-        <Alert
-          title={intl.formatMessage(messages.loadFailed, { error })}
-          type="error"
-        />
-      </>
+      <Alert
+        title={intl.formatMessage(messages.loadFailed, { error })}
+        type="error"
+      />
     );
   }
 
@@ -385,7 +355,6 @@ const UserPlayerSettings = () => {
 
   return (
     <>
-      {header}
       <div className="form-input-field mb-2">
         <input
           type="search"
@@ -468,4 +437,4 @@ const UserPlayerSettings = () => {
   );
 };
 
-export default UserPlayerSettings;
+export default PlayerSettings;
