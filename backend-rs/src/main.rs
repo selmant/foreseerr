@@ -121,14 +121,25 @@ fn init_logging() {
         .init();
 }
 
-fn main() -> ExitCode {
-    init_logging();
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
+/// Reqwest's rustls-no-provider mode needs a process default before the
+/// first client is built. Tests can reach this concurrently without main.
+fn install_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_some() {
+        return;
+    }
+    #[expect(
+        deprecated,
+        reason = "keep the same ring provider as lettre and SQLx without adding AWS-LC to cross-builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    if provider.install_default().is_err() {
         tracing::debug!("a TLS crypto provider was already installed");
     }
+}
+
+fn main() -> ExitCode {
+    init_logging();
+    install_tls_provider();
     let started = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -178,4 +189,24 @@ async fn run() -> Result<u8> {
     let listener = runtime::process::bind(&state).await?;
     let app = routes::router(Arc::clone(&state))?;
     runtime::process::serve(state, listener, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::crypto::CryptoProvider;
+    use std::sync::Arc;
+
+    #[test]
+    fn tls_setup_keeps_the_installed_provider() -> anyhow::Result<()> {
+        super::install_tls_provider();
+        let first = CryptoProvider::get_default()
+            .ok_or_else(|| anyhow::anyhow!("no TLS provider installed"))?;
+        super::install_tls_provider();
+        assert!(
+            CryptoProvider::get_default().is_some_and(|current| Arc::ptr_eq(first, current)),
+            "repeated setup must leave the process provider in place"
+        );
+        reqwest::Client::builder().build()?;
+        Ok(())
+    }
 }

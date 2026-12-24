@@ -1168,12 +1168,7 @@ mod tests {
     }
 
     fn client() -> Result<reqwest::Client> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         Ok(reqwest::Client::builder().build()?)
     }
 

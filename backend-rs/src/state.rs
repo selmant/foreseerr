@@ -109,12 +109,7 @@ impl AppState {
     /// Fails when a client can't be built.
     #[cfg(test)]
     pub fn for_tests(db: Db, config_dir: &std::path::Path) -> Result<Self> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let env = Env {
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             config_dir: config_dir.to_owned(),

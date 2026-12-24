@@ -46,12 +46,7 @@ async fn against_a_scratch_database() -> Result<()> {
     let Some(db) = open() else {
         return Ok(());
     };
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::trace!("a provider was installed");
-    }
+    crate::install_tls_provider();
     let http = reqwest::Client::builder().build()?;
     let tmdb = TmdbClient::new(http.clone());
     let ctx = Ctx {

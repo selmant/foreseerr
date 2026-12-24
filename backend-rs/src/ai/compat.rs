@@ -351,12 +351,7 @@ mod completion_review_tests {
 
     #[tokio::test]
     async fn rejects_an_invalid_plan_through_the_fallback_completion_path() -> anyhow::Result<()> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let app = axum::Router::new().route(

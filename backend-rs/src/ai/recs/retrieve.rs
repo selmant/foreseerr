@@ -1064,12 +1064,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_model_queries_still_fetch_web_context() -> anyhow::Result<()> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

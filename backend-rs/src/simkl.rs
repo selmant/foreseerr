@@ -830,12 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_requests_are_spaced() -> anyhow::Result<()> {
-        if rustls::crypto::ring::default_provider()
-            .install_default()
-            .is_err()
-        {
-            tracing::trace!("a provider was installed");
-        }
+        crate::install_tls_provider();
         let settings = Settings::from_file_value(json!({"simkl": {"clientId": "id"}}), None)?;
         let simkl = Simkl::new(&reqwest::Client::new(), &settings, "1.0.0")
             .ok_or_else(|| anyhow::anyhow!("configured"))?;

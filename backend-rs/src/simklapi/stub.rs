@@ -169,11 +169,6 @@ where
 /// A client configuration pointed at `stub`.
 #[must_use]
 pub fn config(stub: &Stub) -> Config {
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::trace!("a provider was installed");
-    }
+    crate::install_tls_provider();
     Config::new(&reqwest::Client::new(), "test-client", "1.0.0", None).with_base(&stub.base)
 }
