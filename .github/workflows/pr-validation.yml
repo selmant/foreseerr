@@ -2,8 +2,11 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: 'PR Validation'
 
+# Not pull_request_target: GitHub blocks it in public repositories. A pull
+# request from a fork, or by Dependabot, gets a read-only token here, so it is
+# checked but gets no comment or label.
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - reopened
@@ -11,6 +14,9 @@ on:
       - synchronize
 
 permissions: {}
+
+env:
+  CAN_WRITE: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -33,7 +39,7 @@ jobs:
 
       - parallel:
           - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-            if: always() && steps.lint_pr_title.outputs.error_message != null
+            if: always() && env.CAN_WRITE == 'true' && steps.lint_pr_title.outputs.error_message != null
             env:
               ERROR_MESSAGE: ${{ steps.lint_pr_title.outputs.error_message }}
             with:
@@ -81,7 +87,7 @@ jobs:
                 }
 
           - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-            if: always() && steps.lint_pr_title.outputs.error_message == null
+            if: always() && env.CAN_WRITE == 'true' && steps.lint_pr_title.outputs.error_message == null
             with:
               github-token: ${{ secrets.GITHUB_TOKEN }}
               script: |
@@ -174,6 +180,9 @@ jobs:
 
                 const issueList = issues.map(i => `- ${i}`).join('\n');
 
+                core.setFailed(`PR template is not properly filled out:\n${issueList}`);
+                if (process.env.CAN_WRITE !== 'true') return;
+
                 const commentBody = [
                   `Hey @${author}, thanks for submitting this PR! However, it looks like the PR template hasn't been fully filled out.\n`,
                   `### Issues found:\n`,
@@ -242,10 +251,8 @@ jobs:
                   }
                 }
 
-                core.setFailed('PR template is not properly filled out.');
-
           - name: Remove label on success
-            if: steps.bot-check.outputs.skip != 'true' && steps.check.outputs.exit_code == '0'
+            if: env.CAN_WRITE == 'true' && steps.bot-check.outputs.skip != 'true' && steps.check.outputs.exit_code == '0'
             uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
             with:
               github-token: ${{ secrets.GITHUB_TOKEN }}
