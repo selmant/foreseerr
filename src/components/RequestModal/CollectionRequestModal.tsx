@@ -2,13 +2,20 @@ import Alert from '@app/components/Common/Alert';
 import Badge from '@app/components/Common/Badge';
 import CachedImage from '@app/components/Common/CachedImage';
 import Modal from '@app/components/Common/Modal';
+import { RequestedVersionBadges } from '@app/components/StatusBadge/ServiceStatusBadges';
 import type { RequestOverrides } from '@app/components/RequestModal/AdvancedRequester';
 import AdvancedRequester from '@app/components/RequestModal/AdvancedRequester';
 import QuotaDisplay from '@app/components/RequestModal/QuotaDisplay';
+import { useRequestRouting } from '@app/hooks/useRequestTargets';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import {
+  isMissing,
+  isOpenRequest,
+  matchesSlot,
+} from '@app/utils/serviceRequestStatus';
 import { CheckIcon, MinusIcon } from '@heroicons/react/24/solid';
 import { MediaRequestStatus, MediaStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
@@ -57,7 +64,7 @@ const CollectionRequestModal = ({
   const requestInFlight = useRef(false);
   const [requestOverrides, setRequestOverrides] =
     useState<RequestOverrides | null>(null);
-  const [selectedParts, setSelectedParts] = useState<number[]>([]);
+  const [chosenParts, setSelectedParts] = useState<number[]>([]);
   const { addToast } = useToasts();
   const { data, error } = useSWR<Collection>(`/api/v1/collection/${tmdbId}`, {
     revalidateOnMount: true,
@@ -71,8 +78,14 @@ const CollectionRequestModal = ({
       : null
   );
 
-  const currentlyRemaining =
-    (quota?.movie.remaining ?? 0) - selectedParts.length;
+  const { targets, automaticVersions } = useRequestRouting('movie', {
+    is4k,
+    requesterId: requestOverrides?.user?.id,
+    serverId: requestOverrides?.server,
+  });
+  const versions = targets.some((target) => target !== 'standard')
+    ? targets
+    : undefined;
 
   const getAllParts = (): number[] => {
     return (data?.parts ?? [])
@@ -83,20 +96,28 @@ const CollectionRequestModal = ({
   const getAllRequestedParts = (): number[] => {
     return (data?.parts ?? [])
       .filter((part) => {
+        if (versions) {
+          return !versions.some((target) => isMissing(part.mediaInfo, target));
+        }
         const status = part.mediaInfo?.[is4k ? 'status4k' : 'status'];
         return (
           status === MediaStatus.AVAILABLE ||
           status === MediaStatus.PROCESSING ||
           (part.mediaInfo?.requests ?? []).some(
-            (request) =>
-              request.is4k === is4k &&
-              request.status !== MediaRequestStatus.DECLINED &&
-              request.status !== MediaRequestStatus.COMPLETED
+            (request) => matchesSlot(request, is4k) && isOpenRequest(request)
           )
         );
       })
       .map((part) => part.id);
   };
+
+  // Another requester or server can leave less to request.
+  const requestedParts = getAllRequestedParts();
+  const selectedParts = chosenParts.filter(
+    (tmdbId) => !requestedParts.includes(tmdbId)
+  );
+  const currentlyRemaining =
+    (quota?.movie.remaining ?? 0) - selectedParts.length;
 
   const isSelectedPart = (tmdbId: number): boolean =>
     selectedParts.includes(tmdbId);
@@ -149,10 +170,7 @@ const CollectionRequestModal = ({
     const part = (data?.parts ?? []).find((part) => part.id === tmdbId);
 
     return (part?.mediaInfo?.requests ?? []).find(
-      (request) =>
-        request.is4k === is4k &&
-        request.status !== MediaRequestStatus.DECLINED &&
-        request.status !== MediaRequestStatus.COMPLETED
+      (request) => matchesSlot(request, is4k) && isOpenRequest(request)
     );
   };
 
@@ -461,34 +479,53 @@ const CollectionRequestModal = ({
                             </div>
                           </td>
                           <td className="py-4 pr-2 text-sm leading-5 text-gray-200 md:px-6 [&_span]:whitespace-normal">
-                            {!partMedia && !partRequest && (
-                              <Badge>
-                                {intl.formatMessage(
-                                  globalMessages.notrequested
-                                )}
-                              </Badge>
-                            )}
-                            {!partMedia &&
-                              partRequest?.status ===
-                                MediaRequestStatus.PENDING && (
-                                <Badge badgeType="warning">
-                                  {intl.formatMessage(globalMessages.pending)}
-                                </Badge>
+                            {versions &&
+                              part.mediaInfo?.status !==
+                                MediaStatus.BLOCKLISTED && (
+                                <RequestedVersionBadges
+                                  media={part.mediaInfo}
+                                  mediaType="movie"
+                                  targets={versions}
+                                />
                               )}
-                            {((!partMedia &&
-                              partRequest?.status ===
-                                MediaRequestStatus.APPROVED) ||
-                              partMedia?.[is4k ? 'status4k' : 'status'] ===
-                                MediaStatus.PROCESSING) && (
-                              <Badge badgeType="primary">
-                                {intl.formatMessage(globalMessages.requested)}
-                              </Badge>
-                            )}
-                            {partMedia?.[is4k ? 'status4k' : 'status'] ===
-                              MediaStatus.AVAILABLE && (
-                              <Badge badgeType="success">
-                                {intl.formatMessage(globalMessages.available)}
-                              </Badge>
+                            {!versions && (
+                              <>
+                                {!partMedia && !partRequest && (
+                                  <Badge>
+                                    {intl.formatMessage(
+                                      globalMessages.notrequested
+                                    )}
+                                  </Badge>
+                                )}
+                                {!partMedia &&
+                                  partRequest?.status ===
+                                    MediaRequestStatus.PENDING && (
+                                    <Badge badgeType="warning">
+                                      {intl.formatMessage(
+                                        globalMessages.pending
+                                      )}
+                                    </Badge>
+                                  )}
+                                {((!partMedia &&
+                                  partRequest?.status ===
+                                    MediaRequestStatus.APPROVED) ||
+                                  partMedia?.[is4k ? 'status4k' : 'status'] ===
+                                    MediaStatus.PROCESSING) && (
+                                  <Badge badgeType="primary">
+                                    {intl.formatMessage(
+                                      globalMessages.requested
+                                    )}
+                                  </Badge>
+                                )}
+                                {partMedia?.[is4k ? 'status4k' : 'status'] ===
+                                  MediaStatus.AVAILABLE && (
+                                  <Badge badgeType="success">
+                                    {intl.formatMessage(
+                                      globalMessages.available
+                                    )}
+                                  </Badge>
+                                )}
+                              </>
                             )}
                             {partMedia?.status === MediaStatus.BLOCKLISTED && (
                               <Badge badgeType="danger">
@@ -512,6 +549,7 @@ const CollectionRequestModal = ({
         <AdvancedRequester
           type="movie"
           is4k={is4k}
+          automaticVersions={automaticVersions}
           onChange={(overrides) => {
             setRequestOverrides(overrides);
           }}

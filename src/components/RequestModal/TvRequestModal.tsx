@@ -4,16 +4,28 @@ import Modal from '@app/components/Common/Modal';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
 import type { RequestOverrides } from '@app/components/RequestModal/AdvancedRequester';
 import AdvancedRequester from '@app/components/RequestModal/AdvancedRequester';
+import EditedVersions from '@app/components/RequestModal/EditedVersions';
 import EpisodeSelector, {
   type EpisodeSelectorRequestState,
 } from '@app/components/RequestModal/EpisodeSelector';
 import QuotaDisplay from '@app/components/RequestModal/QuotaDisplay';
 import SearchByNameModal from '@app/components/RequestModal/SearchByNameModal';
+import { RequestedVersionBadges } from '@app/components/StatusBadge/ServiceStatusBadges';
+import { useRequestRouting } from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { deleteRequests } from '@app/utils/deleteRequests';
+import {
+  coveredSeasons,
+  editedRequests,
+  isOpenRequest,
+  matchesSlot,
+  requestTarget,
+  slotCoveredSeasons,
+} from '@app/utils/serviceRequestStatus';
 import { MediaRequestStatus, MediaStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import type SeasonRequest from '@shared/entity/SeasonRequest';
@@ -118,15 +130,58 @@ const TvRequestModal = ({
   const [isUpdating, setIsUpdating] = useState(false);
   const requestInFlight = useRef(false);
   const { addToast } = useToasts();
-  const editingSeasons: number[] = (editRequest?.seasons ?? []).map(
-    (season) => season.seasonNumber
-  );
   const { data, error } = useSWR<TvDetails>(`/api/v1/tv/${tmdbId}`);
+  const mediaInfo = data?.mediaInfo;
+  // Every version of a group is edited; each can hold different seasons.
+  const edited = useMemo(
+    () =>
+      editRequest
+        ? editedRequests<NonFunctionProperties<MediaRequest>>(
+            mediaInfo,
+            editRequest
+          )
+        : [],
+    [editRequest, mediaInfo]
+  );
+  const editingSeasons = useMemo(
+    () => [
+      ...new Set(
+        edited.flatMap((request) =>
+          (request.seasons ?? []).map((season) => season.seasonNumber)
+        )
+      ),
+    ],
+    [edited]
+  );
   const [requestOverrides, setRequestOverrides] =
     useState<RequestOverrides | null>(null);
-  const [selectedSeasons, setSelectedSeasons] = useState<number[]>(
-    editRequest ? editingSeasons : []
+  const routing = useRequestRouting('tv', {
+    is4k,
+    requesterId: requestOverrides?.user?.id,
+    serverId: requestOverrides?.server,
+  });
+  const targets = useMemo(
+    () => (editRequest ? edited.map(requestTarget) : routing.targets),
+    [editRequest, edited, routing.targets]
   );
+  const isVersioned = targets.some((target) => target !== 'standard');
+  // The seasons that cannot be chosen.
+  const requestedSeasons = useMemo(
+    () =>
+      isVersioned
+        ? coveredSeasons(mediaInfo, targets, editingSeasons)
+        : slotCoveredSeasons(mediaInfo, is4k, undefined, editingSeasons),
+    [editingSeasons, is4k, isVersioned, mediaInfo, targets]
+  );
+  // Unset until a season is toggled: the other versions of an edited group
+  // are only known once the title is loaded.
+  const [chosenSeasons, setSelectedSeasons] = useState<number[]>();
+  const selectedSeasons = editRequest
+    ? (chosenSeasons ?? editingSeasons)
+    : // Another requester or server can leave less to request.
+      (chosenSeasons ?? []).filter(
+        (season) => !requestedSeasons.includes(season)
+      );
   const [requestScope, setRequestScope] = useState<
     'seasons' | 'episodes' | 'watchAhead'
   >(
@@ -183,7 +238,8 @@ const TvRequestModal = ({
     () =>
       (data?.mediaInfo?.requests ?? [])
         .filter(
-          (request) => request.is4k === is4k && request.id !== editRequest?.id
+          (request) =>
+            matchesSlot(request, is4k) && request.id !== editRequest?.id
         )
         .flatMap((request) => [
           ...(request.episodes ?? []).map((episode) => ({
@@ -222,16 +278,20 @@ const TvRequestModal = ({
       : null
   );
 
+  // Labelled servers take whole seasons only.
+  const episodeRequestsEnabled =
+    !!data?.episodeRequestsEnabled && targets.includes('standard');
+
   useEffect(() => {
     if (
       data &&
-      !data.episodeRequestsEnabled &&
+      !episodeRequestsEnabled &&
       (requestScope === 'episodes' || requestScope === 'watchAhead')
     ) {
       setRequestScope('seasons');
       setEpisodeSelection(undefined);
     }
-  }, [data, requestScope]);
+  }, [data, episodeRequestsEnabled, requestScope]);
 
   useEffect(() => {
     if (editRequest?.watchAheadCount != null) {
@@ -262,7 +322,10 @@ const TvRequestModal = ({
   const currentlyRemaining =
     (quota?.tv.remaining ?? 0) -
     selectionQuotaUnits +
-    (editRequest?.tvQuotaUnits ?? (editRequest?.seasons ?? []).length);
+    // A season of a group counts once, whatever the number of versions.
+    (edited.length > 1
+      ? editingSeasons.length
+      : (editRequest?.tvQuotaUnits ?? editingSeasons.length));
 
   const onEpisodeSelectionChange = useCallback(
     (
@@ -301,25 +364,40 @@ const TvRequestModal = ({
         (requestScope !== 'seasons' && episodeSelection) ||
         (requestScope === 'seasons' && selectedSeasons.length > 0)
       ) {
-        const response = await axios.put(`/api/v1/request/${editRequest.id}`, {
-          mediaType: 'tv',
-          serverId: requestOverrides?.server,
-          profileId: requestOverrides?.profile,
-          rootFolder: requestOverrides?.folder,
-          languageProfileId: requestOverrides?.language,
-          // null clears an earlier choice; left out, it stays.
-          metadataLanguageId: requestOverrides
-            ? (requestOverrides.metadataLanguage ?? null)
-            : undefined,
-          userId: requestOverrides?.user?.id,
-          tags: requestOverrides?.tags,
-          ...(requestScope === 'seasons'
-            ? { seasons: selectedSeasons.sort((a, b) => a - b) }
-            : { episodeSelection }),
-        });
+        // The server applies the seasons and the requester to the whole
+        // group. It answers 202, with nothing changed, when the request named
+        // has nothing left to ask for; another version may.
+        let saved: number | undefined;
+        for (const { id } of [
+          editRequest,
+          ...edited.filter((request) => request.id !== editRequest.id),
+        ]) {
+          const response = await axios.put(`/api/v1/request/${id}`, {
+            mediaType: 'tv',
+            userId: requestOverrides?.user?.id,
+            // These options are those of one server.
+            ...(id === editRequest.id && {
+              serverId: requestOverrides?.server,
+              profileId: requestOverrides?.profile,
+              rootFolder: requestOverrides?.folder,
+              languageProfileId: requestOverrides?.language,
+              // null clears an earlier choice; left out, it stays.
+              metadataLanguageId: requestOverrides
+                ? (requestOverrides.metadataLanguage ?? null)
+                : undefined,
+              tags: requestOverrides?.tags,
+            }),
+            ...(requestScope === 'seasons'
+              ? { seasons: selectedSeasons.toSorted((a, b) => a - b) }
+              : { episodeSelection }),
+          });
+          if (response.status !== 202) {
+            saved = id;
+            break;
+          }
+        }
 
-        // 202: the edit left nothing to request, so nothing was changed
-        if (response.status === 202) {
+        if (saved === undefined) {
           addToast(intl.formatMessage(nothingToRequestMessage), {
             appearance: 'info',
             autoDismiss: true,
@@ -328,10 +406,10 @@ const TvRequestModal = ({
         }
 
         if (alsoApproveRequest) {
-          await axios.post(`/api/v1/request/${editRequest.id}/approve`);
+          await axios.post(`/api/v1/request/${saved}/approve`);
         }
       } else {
-        await axios.delete(`/api/v1/request/${editRequest.id}`);
+        await deleteRequests(edited.map((request) => request.id));
       }
       mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
       mutate('/api/v1/request/count');
@@ -424,9 +502,9 @@ const TvRequestModal = ({
             ? { episodeSelection }
             : {
                 seasons: settings.currentSettings.partialRequestsEnabled
-                  ? selectedSeasons.sort((a, b) => a - b)
+                  ? selectedSeasons.toSorted((a, b) => a - b)
                   : getAllSeasons().filter(
-                      (season) => !getAllRequestedSeasons().includes(season)
+                      (season) => !requestedSeasons.includes(season)
                     ),
               }),
           ...overrideParams,
@@ -436,7 +514,13 @@ const TvRequestModal = ({
 
       if (response.data && 'media' in response.data) {
         if (onComplete) {
-          onComplete(response.data.media.status);
+          onComplete(
+            targets.includes('standard')
+              ? response.data.media.status
+              : response.data.status === MediaRequestStatus.PENDING
+                ? MediaStatus.PENDING
+                : MediaStatus.PROCESSING
+          );
         }
         addToast(
           <span>
@@ -478,47 +562,6 @@ const TvRequestModal = ({
     return allSeasons.map((season) => season.seasonNumber);
   }, [data?.seasons, settings.currentSettings.enableSpecialEpisodes]);
 
-  const getAllRequestedSeasons = useCallback((): number[] => {
-    const activeRequests = (data?.mediaInfo?.requests ?? []).filter(
-      (request) =>
-        request.is4k === is4k &&
-        request.status !== MediaRequestStatus.DECLINED &&
-        request.status !== MediaRequestStatus.COMPLETED
-    );
-    const requestedSeasons = activeRequests
-      .filter((request) => request.seasons.length > 0)
-      .reduce((requestedSeasons, request) => {
-        return [
-          ...requestedSeasons,
-          ...request.seasons
-            .filter((season) => !editingSeasons.includes(season.seasonNumber))
-            .map((sr) => sr.seasonNumber),
-        ];
-      }, [] as number[]);
-    const activeEpisodeRequestedSeasons = new Set(
-      activeRequests.flatMap((request) =>
-        request.episodes.map((episode) => episode.seasonNumber)
-      )
-    );
-
-    const availableSeasons = (data?.mediaInfo?.seasons ?? [])
-      .filter(
-        (season) =>
-          isSeasonCoveredForFullRequest(
-            season[is4k ? 'status4k' : 'status'],
-            activeEpisodeRequestedSeasons.has(season.seasonNumber)
-          ) && !requestedSeasons.includes(season.seasonNumber)
-      )
-      .map((season) => season.seasonNumber);
-
-    return [...requestedSeasons, ...availableSeasons];
-  }, [
-    data?.mediaInfo?.requests,
-    data?.mediaInfo?.seasons,
-    editingSeasons,
-    is4k,
-  ]);
-
   useEffect(() => {
     if (initialSeasonSelection !== 'all') {
       setDidApplyInitialSelection(false);
@@ -529,18 +572,17 @@ const TvRequestModal = ({
       return;
     }
 
-    const requested = getAllRequestedSeasons();
     setSelectedSeasons(
-      getAllSeasons().filter((season) => !requested.includes(season))
+      getAllSeasons().filter((season) => !requestedSeasons.includes(season))
     );
     setDidApplyInitialSelection(true);
   }, [
     data,
     didApplyInitialSelection,
     editRequest,
-    getAllRequestedSeasons,
     getAllSeasons,
     initialSeasonSelection,
+    requestedSeasons,
   ]);
 
   const isSelectedSeason = (seasonNumber: number): boolean =>
@@ -548,7 +590,7 @@ const TvRequestModal = ({
 
   const toggleSeason = (seasonNumber: number): void => {
     // If this season already has a pending request, don't allow it to be toggled
-    if (getAllRequestedSeasons().includes(seasonNumber)) {
+    if (requestedSeasons.includes(seasonNumber)) {
       return;
     }
 
@@ -562,16 +604,14 @@ const TvRequestModal = ({
     }
 
     if (selectedSeasons.includes(seasonNumber)) {
-      setSelectedSeasons((seasons) =>
-        seasons.filter((sn) => sn !== seasonNumber)
-      );
+      setSelectedSeasons(selectedSeasons.filter((sn) => sn !== seasonNumber));
     } else {
-      setSelectedSeasons((seasons) => [...seasons, seasonNumber]);
+      setSelectedSeasons([...selectedSeasons, seasonNumber]);
     }
   };
 
   const unrequestedSeasons = getAllSeasons().filter(
-    (season) => !getAllRequestedSeasons().includes(season)
+    (season) => !requestedSeasons.includes(season)
   );
 
   const toggleAllSeasons = (): void => {
@@ -601,7 +641,7 @@ const TvRequestModal = ({
     return (
       selectedSeasons.filter((season) => season !== 0).length ===
       getAllSeasons().filter(
-        (season) => !getAllRequestedSeasons().includes(season) && season !== 0
+        (season) => !requestedSeasons.includes(season) && season !== 0
       ).length
     );
   };
@@ -611,36 +651,24 @@ const TvRequestModal = ({
   ): SeasonRequest | undefined => {
     let seasonRequest: SeasonRequest | undefined;
 
-    if (
-      data?.mediaInfo &&
-      (data.mediaInfo.requests || []).filter(
-        (request) =>
-          request.is4k === is4k &&
-          request.status !== MediaRequestStatus.DECLINED &&
-          request.status !== MediaRequestStatus.COMPLETED
-      ).length > 0
-    ) {
-      data.mediaInfo.requests
-        .filter(
-          (request) =>
-            request.is4k === is4k &&
-            request.status !== MediaRequestStatus.DECLINED &&
-            request.status !== MediaRequestStatus.COMPLETED
-        )
-        .forEach((request) => {
-          if (!seasonRequest) {
-            seasonRequest = request.seasons.find(
-              (season) =>
-                season.seasonNumber === seasonNumber &&
-                season.status !== MediaRequestStatus.COMPLETED
-            );
-          }
-        });
-    }
+    (mediaInfo?.requests ?? [])
+      .filter((request) => matchesSlot(request, is4k) && isOpenRequest(request))
+      .forEach((request) => {
+        if (!seasonRequest) {
+          seasonRequest = request.seasons.find(
+            (season) =>
+              season.seasonNumber === seasonNumber &&
+              season.status !== MediaRequestStatus.COMPLETED
+          );
+        }
+      });
 
     return seasonRequest;
   };
 
+  // The request list only knows part of the others in a group.
+  const stored =
+    edited.find((request) => request.id === editRequest?.id) ?? editRequest;
   const isOwner = editRequest && editRequest.requestedBy.id === user?.id;
   const hasSelection =
     requestScope === 'watchAhead'
@@ -781,7 +809,8 @@ const TvRequestModal = ({
               username: editRequest?.requestedBy.displayName,
             })
         : null}
-      {data?.episodeRequestsEnabled && !editRequest && (
+      <EditedVersions type="tv" requests={edited} />
+      {episodeRequestsEnabled && !editRequest && (
         <div className="mt-5">
           <SegmentedControl<'seasons' | 'episodes' | 'watchAhead'>
             ariaLabel={intl.formatMessage(messages.requestScope)}
@@ -832,7 +861,7 @@ const TvRequestModal = ({
           !settings.currentSettings.partialRequestsEnabled &&
           unrequestedSeasons.length > (quota?.tv.remaining ?? 0)
         ) &&
-        getAllRequestedSeasons().length < getAllSeasons().length &&
+        requestedSeasons.length < getAllSeasons().length &&
         !editRequest && (
           <div className="mt-6">
             <Alert
@@ -947,20 +976,21 @@ const TvRequestModal = ({
                           data?.mediaInfo?.requests ?? []
                         ).some(
                           (request) =>
-                            request.is4k === is4k &&
-                            request.status !== MediaRequestStatus.DECLINED &&
-                            request.status !== MediaRequestStatus.COMPLETED &&
+                            matchesSlot(request, is4k) &&
+                            isOpenRequest(request) &&
                             request.episodes.some(
                               (episode) =>
                                 episode.seasonNumber === season.seasonNumber
                             )
                         );
-                        const seasonIsCoveredByAvailability =
-                          isSeasonCoveredForFullRequest(
-                            mediaSeason?.[is4k ? 'status4k' : 'status'],
-                            seasonHasActiveEpisodeRequest
-                          );
+                        const seasonIsCoveredByAvailability = isVersioned
+                          ? requestedSeasons.includes(season.seasonNumber)
+                          : isSeasonCoveredForFullRequest(
+                              mediaSeason?.[is4k ? 'status4k' : 'status'],
+                              seasonHasActiveEpisodeRequest
+                            );
                         const seasonHasActiveRequest =
+                          !isVersioned &&
                           !!seasonRequest &&
                           !editingSeasons.includes(season.seasonNumber);
                         const seasonIsQuotaBlocked =
@@ -1038,42 +1068,62 @@ const TvRequestModal = ({
                               {season.episodeCount}
                             </td>
                             <td className="whitespace-nowrap py-4 pr-2 text-sm leading-5 text-gray-200 md:px-6">
-                              {!seasonRequest && !mediaSeason && (
-                                <Badge>
-                                  {intl.formatMessage(
-                                    globalMessages.notrequested
+                              {isVersioned ? (
+                                <RequestedVersionBadges
+                                  media={mediaInfo}
+                                  mediaType="tv"
+                                  targets={targets}
+                                  seasonNumber={season.seasonNumber}
+                                />
+                              ) : (
+                                <>
+                                  {!seasonRequest && !mediaSeason && (
+                                    <Badge>
+                                      {intl.formatMessage(
+                                        globalMessages.notrequested
+                                      )}
+                                    </Badge>
                                   )}
-                                </Badge>
-                              )}
-                              {!mediaSeason &&
-                                seasonRequest?.status ===
-                                  MediaRequestStatus.PENDING && (
-                                  <Badge badgeType="warning">
-                                    {intl.formatMessage(globalMessages.pending)}
-                                  </Badge>
-                                )}
-                              {((!mediaSeason &&
-                                seasonRequest?.status ===
-                                  MediaRequestStatus.APPROVED) ||
-                                mediaSeason?.[is4k ? 'status4k' : 'status'] ===
-                                  MediaStatus.PROCESSING) && (
-                                <Badge badgeType="primary">
-                                  {intl.formatMessage(globalMessages.requested)}
-                                </Badge>
-                              )}
-                              {mediaSeason?.[is4k ? 'status4k' : 'status'] ===
-                                MediaStatus.PARTIALLY_AVAILABLE && (
-                                <Badge badgeType="success">
-                                  {intl.formatMessage(
-                                    globalMessages.partiallyavailable
+                                  {!mediaSeason &&
+                                    seasonRequest?.status ===
+                                      MediaRequestStatus.PENDING && (
+                                      <Badge badgeType="warning">
+                                        {intl.formatMessage(
+                                          globalMessages.pending
+                                        )}
+                                      </Badge>
+                                    )}
+                                  {((!mediaSeason &&
+                                    seasonRequest?.status ===
+                                      MediaRequestStatus.APPROVED) ||
+                                    mediaSeason?.[
+                                      is4k ? 'status4k' : 'status'
+                                    ] === MediaStatus.PROCESSING) && (
+                                    <Badge badgeType="primary">
+                                      {intl.formatMessage(
+                                        globalMessages.requested
+                                      )}
+                                    </Badge>
                                   )}
-                                </Badge>
-                              )}
-                              {mediaSeason?.[is4k ? 'status4k' : 'status'] ===
-                                MediaStatus.AVAILABLE && (
-                                <Badge badgeType="success">
-                                  {intl.formatMessage(globalMessages.available)}
-                                </Badge>
+                                  {mediaSeason?.[
+                                    is4k ? 'status4k' : 'status'
+                                  ] === MediaStatus.PARTIALLY_AVAILABLE && (
+                                    <Badge badgeType="success">
+                                      {intl.formatMessage(
+                                        globalMessages.partiallyavailable
+                                      )}
+                                    </Badge>
+                                  )}
+                                  {mediaSeason?.[
+                                    is4k ? 'status4k' : 'status'
+                                  ] === MediaStatus.AVAILABLE && (
+                                    <Badge badgeType="success">
+                                      {intl.formatMessage(
+                                        globalMessages.available
+                                      )}
+                                    </Badge>
+                                  )}
+                                </>
                               )}
                             </td>
                           </tr>
@@ -1182,6 +1232,10 @@ const TvRequestModal = ({
           type="tv"
           tmdbId={tmdbId}
           is4k={is4k}
+          fixedServerId={stored?.isServiceRequest ? stored.serverId : undefined}
+          automaticVersions={
+            editRequest ? undefined : routing.automaticVersions
+          }
           isAnime={
             data
               ? isAnimeMedia({
@@ -1197,14 +1251,14 @@ const TvRequestModal = ({
           requestUser={editRequest?.requestedBy}
           requestId={editRequest?.id}
           defaultOverrides={
-            editRequest
+            stored
               ? {
-                  folder: editRequest.rootFolder,
-                  profile: editRequest.profileId,
-                  server: editRequest.serverId,
-                  language: editRequest.languageProfileId,
-                  metadataLanguage: editRequest.metadataLanguageId,
-                  tags: editRequest.tags,
+                  folder: stored.rootFolder,
+                  profile: stored.profileId,
+                  server: stored.serverId,
+                  language: stored.languageProfileId,
+                  metadataLanguage: stored.metadataLanguageId,
+                  tags: stored.tags,
                 }
               : undefined
           }

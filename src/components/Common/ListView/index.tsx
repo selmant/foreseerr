@@ -132,6 +132,7 @@ const ListView = ({
                     }
                     image={title.posterPath}
                     status={title.mediaInfo?.status}
+                    serviceStatuses={title.mediaInfo?.serviceStatuses}
                     summary={title.overview}
                     title={title.title}
                     userScore={title.voteAverage}
@@ -156,6 +157,7 @@ const ListView = ({
                     }
                     image={title.posterPath}
                     status={title.mediaInfo?.status}
+                    serviceStatuses={title.mediaInfo?.serviceStatuses}
                     summary={title.overview}
                     title={title.name}
                     userScore={title.voteAverage}

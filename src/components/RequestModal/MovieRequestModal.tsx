@@ -2,11 +2,15 @@ import Alert from '@app/components/Common/Alert';
 import Modal from '@app/components/Common/Modal';
 import type { RequestOverrides } from '@app/components/RequestModal/AdvancedRequester';
 import AdvancedRequester from '@app/components/RequestModal/AdvancedRequester';
+import EditedVersions from '@app/components/RequestModal/EditedVersions';
 import QuotaDisplay from '@app/components/RequestModal/QuotaDisplay';
+import { useRequestRouting } from '@app/hooks/useRequestTargets';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { deleteRequests } from '@app/utils/deleteRequests';
+import { editedRequests } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import type { NonFunctionProperties } from '@shared/interfaces/api/common';
@@ -70,6 +74,18 @@ const MovieRequestModal = ({
       ? `/api/v1/user/${requestOverrides?.user?.id ?? user.id}/quota`
       : null
   );
+
+  const { automaticVersions } = useRequestRouting('movie', {
+    is4k,
+    requesterId: requestOverrides?.user?.id,
+    serverId: requestOverrides?.server,
+  });
+  const edited = editRequest
+    ? editedRequests<NonFunctionProperties<MediaRequest>>(
+        data?.mediaInfo,
+        editRequest
+      )
+    : [];
 
   useEffect(() => {
     if (onUpdating) {
@@ -154,26 +170,22 @@ const MovieRequestModal = ({
     setIsUpdating(true);
 
     try {
-      const response = await axios.delete<MediaRequest>(
-        `/api/v1/request/${editRequest?.id}`
-      );
+      await deleteRequests(edited.map((request) => request.id));
       mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
       mutate('/api/v1/request/count');
 
-      if (response.status === 204) {
-        if (onComplete) {
-          onComplete(MediaStatus.UNKNOWN);
-        }
-        addToast(
-          <span>
-            {intl.formatMessage(messages.requestCancel, {
-              title: data?.title,
-              strong: (msg: React.ReactNode) => <strong>{msg}</strong>,
-            })}
-          </span>,
-          { appearance: 'success', autoDismiss: true }
-        );
+      if (onComplete) {
+        onComplete(MediaStatus.UNKNOWN);
       }
+      addToast(
+        <span>
+          {intl.formatMessage(messages.requestCancel, {
+            title: data?.title,
+            strong: (msg: React.ReactNode) => <strong>{msg}</strong>,
+          })}
+        </span>,
+        { appearance: 'success', autoDismiss: true }
+      );
     } catch {
       // Keep the request open so the user can retry cancelling it.
     } finally {
@@ -188,6 +200,8 @@ const MovieRequestModal = ({
     setIsUpdating(true);
 
     try {
+      // The server applies the requester to the group; the other options are
+      // those of one server.
       await axios.put(`/api/v1/request/${editRequest?.id}`, {
         mediaType: 'movie',
         serverId: requestOverrides?.server,
@@ -237,6 +251,9 @@ const MovieRequestModal = ({
 
   if (editRequest) {
     const isOwner = editRequest.requestedBy.id === user?.id;
+    // The request list only knows part of the others in a group.
+    const stored =
+      edited.find((request) => request.id === editRequest.id) ?? editRequest;
 
     return (
       <Modal
@@ -303,6 +320,7 @@ const MovieRequestModal = ({
           : intl.formatMessage(messages.requestfrom, {
               username: editRequest.requestedBy.displayName,
             })}
+        <EditedVersions type="movie" requests={edited} />
         {hasPermission(
           [Permission.REQUEST_ADVANCED, Permission.MANAGE_REQUESTS],
           { type: 'or' }
@@ -311,13 +329,16 @@ const MovieRequestModal = ({
             type="movie"
             tmdbId={tmdbId}
             is4k={is4k}
+            fixedServerId={
+              stored.isServiceRequest ? stored.serverId : undefined
+            }
             requestUser={editRequest.requestedBy}
-            requestId={editRequest.id}
+            requestId={stored.id}
             defaultOverrides={{
-              folder: editRequest.rootFolder,
-              profile: editRequest.profileId,
-              server: editRequest.serverId,
-              tags: editRequest.tags,
+              folder: stored.rootFolder,
+              profile: stored.profileId,
+              server: stored.serverId,
+              tags: stored.tags,
             }}
             onChange={(overrides) => {
               setRequestOverrides(overrides);
@@ -388,6 +409,7 @@ const MovieRequestModal = ({
           tmdbId={tmdbId}
           is4k={is4k}
           quota={quota}
+          automaticVersions={automaticVersions}
           onChange={(overrides) => {
             setRequestOverrides(overrides);
           }}

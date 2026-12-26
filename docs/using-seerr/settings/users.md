@@ -43,3 +43,11 @@ Select the permissions you would like assigned to new users to have by default u
 If [Enable New Jellyfin/Emby/Plex Sign-In](#enable-new-jellyfinembyplex-sign-in) is enabled, any user with access to your media server will be able to sign in to Foreseerr, and they will be granted the permissions you select here upon first sign-in.
 
 This setting only affects new users, and has no impact on existing users. In order to modify permissions for existing users, you will need to edit the users.
+
+## Send Requests To
+
+Shown once a Radarr or Sonarr server has a [version name](/using-seerr/settings/services#version-name-optional), separately for movies and series.
+
+Select the versions of a title that requests ask for by default: **Standard**, which is your default server, and any server with a version name. At least one is required. It starts as **Standard** only, so adding such a server changes nothing until you select it here or for a user.
+
+Unlike the default permissions, this applies to every user, new or existing, whose own [Send Requests To](/using-seerr/users/editing-users#send-requests-to) setting is not overridden.

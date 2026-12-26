@@ -4,21 +4,21 @@ import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import Tooltip from '@app/components/Common/Tooltip';
 import RequestModal from '@app/components/RequestModal';
-import StatusBadge from '@app/components/StatusBadge';
+import RequestStatusBadges from '@app/components/RequestStatusBadges';
 import {
   RemovedEpisodesBadge,
   WatchAheadInactiveBadge,
 } from '@app/components/WatchAheadBadges';
-import useDeepLinks from '@app/hooks/useDeepLinks';
+import { useVersionName } from '@app/hooks/useLabelledServices';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { deleteRequests } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
-import {
-  getRequestDownloadStatus,
-  refreshIntervalHelper,
-} from '@app/utils/refreshIntervalHelper';
+import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
+import { refreshRequestLists } from '@app/utils/requestLists';
+import { entryRequests, requestTarget } from '@app/utils/serviceRequestStatus';
 import { withProperties } from '@app/utils/typeHelpers';
 import {
   ArrowPathIcon,
@@ -27,9 +27,10 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/solid';
-import { MediaRequestStatus, MediaStatus } from '@shared/constants/media';
+import { MediaRequestStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import type { NonFunctionProperties } from '@shared/interfaces/api/common';
+import type { RequestVersion } from '@shared/interfaces/api/requestInterfaces';
 import type { MovieDetails } from '@shared/models/Movie';
 import type { TvDetails } from '@shared/models/Tv';
 import axios from 'axios';
@@ -79,32 +80,14 @@ const RequestCardPlaceholder = ({
 };
 
 interface RequestCardErrorProps {
-  requestData?: NonFunctionProperties<MediaRequest>;
+  /** What the card stands for; without any, nothing is known about it. */
+  requests?: NonFunctionProperties<MediaRequest>[];
 }
 
-const RequestCardError = ({ requestData }: RequestCardErrorProps) => {
+const RequestCardError = ({ requests = [] }: RequestCardErrorProps) => {
+  const requestData = requests.at(0);
   const { hasPermission } = useUser();
   const intl = useIntl();
-
-  const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
-    mediaUrl: requestData?.media?.mediaUrl,
-    mediaUrl4k: requestData?.media?.mediaUrl4k,
-    iOSPlexUrl: requestData?.media?.iOSPlexUrl,
-    iOSPlexUrl4k: requestData?.media?.iOSPlexUrl4k,
-  });
-
-  const requestDownloadStatus = getRequestDownloadStatus(
-    requestData?.media?.[
-      requestData?.is4k ? 'downloadStatus4k' : 'downloadStatus'
-    ],
-    requestData?.type === 'tv'
-      ? {
-          type: 'tv',
-          seasons: requestData.seasons ?? [],
-          episodes: requestData.episodes ?? [],
-        }
-      : { type: 'movie' }
-  );
 
   const deleteRequest = async () => {
     await axios.delete(`/api/v1/media/${requestData?.media.id}`);
@@ -166,38 +149,11 @@ const RequestCardError = ({ requestData }: RequestCardErrorProps) => {
                   <span className="mr-2 hidden font-bold sm:block">
                     {intl.formatMessage(globalMessages.status)}
                   </span>
-                  {requestData.status === MediaRequestStatus.DECLINED ||
-                  requestData.status === MediaRequestStatus.FAILED ? (
-                    <Badge badgeType="danger">
-                      {requestData.status === MediaRequestStatus.DECLINED
-                        ? intl.formatMessage(globalMessages.declined)
-                        : intl.formatMessage(globalMessages.failed)}
-                    </Badge>
-                  ) : (
-                    <StatusBadge
-                      status={
-                        requestData.media[
-                          requestData.is4k ? 'status4k' : 'status'
-                        ]
-                      }
-                      downloadItem={requestDownloadStatus}
-                      title={intl.formatMessage(messages.unknowntitle)}
-                      inProgress={requestDownloadStatus.length > 0}
-                      is4k={requestData.is4k}
-                      mediaType={requestData.type}
-                      plexUrl={requestData.is4k ? plexUrl4k : plexUrl}
-                      jellyfinItemId={
-                        requestData.is4k
-                          ? requestData.media.jellyfinMediaId4k
-                          : requestData.media.jellyfinMediaId
-                      }
-                      serviceUrl={
-                        requestData.is4k
-                          ? requestData.media.serviceUrl4k
-                          : requestData.media.serviceUrl
-                      }
-                    />
-                  )}
+                  <RequestStatusBadges
+                    requests={requests}
+                    title={intl.formatMessage(messages.unknowntitle)}
+                    linked={false}
+                  />
                 </div>
               </>
             )}
@@ -237,7 +193,9 @@ const RequestCardError = ({ requestData }: RequestCardErrorProps) => {
 };
 
 interface RequestCardProps {
-  request: NonFunctionProperties<MediaRequest>;
+  request: NonFunctionProperties<MediaRequest> & {
+    versions?: RequestVersion[];
+  };
   onTitleData?: (requestId: number, title: MovieDetails | TvDetails) => void;
 }
 
@@ -273,24 +231,35 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
         {
           downloadStatus: request.media.downloadStatus,
           downloadStatus4k: request.media.downloadStatus4k,
+          serviceStatuses: request.media.serviceStatuses,
         },
         15000
       ),
     }
   );
 
-  const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
-    mediaUrl: requestData?.media?.mediaUrl,
-    mediaUrl4k: requestData?.media?.mediaUrl4k,
-    iOSPlexUrl: requestData?.media?.iOSPlexUrl,
-    iOSPlexUrl4k: requestData?.media?.iOSPlexUrl4k,
-  });
+  const requests = requestData
+    ? entryRequests(requestData, request.versions)
+    : [];
+  const pending = requests.filter(
+    (item) => item.status === MediaRequestStatus.PENDING
+  );
+  const isGroup = requests.length > 1;
+  const versionName = useVersionName(isGroup ? request.type : undefined);
+
+  const refreshRequest = () => {
+    revalidate();
+    if (isGroup) {
+      refreshRequestLists();
+    }
+  };
 
   const modifyRequest = async (type: 'approve' | 'decline') => {
     setUpdatingType(type);
     try {
-      await axios.post(`/api/v1/request/${request.id}/${type}`);
-      revalidate();
+      // The server applies it to every pending request of the group.
+      await axios.post(`/api/v1/request/${pending[0].id}/${type}`);
+      refreshRequest();
       mutate('/api/v1/request/count');
     } catch {
       addToast(intl.formatMessage(messages.failedmodify), {
@@ -303,19 +272,23 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   };
 
   const deleteRequest = async () => {
-    await axios.delete(`/api/v1/request/${request.id}`);
-    mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
+    await deleteRequests(pending.map((item) => item.id));
+    if (isGroup) {
+      refreshRequestLists();
+    } else {
+      mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
+    }
     mutate('/api/v1/request/count');
   };
 
-  const retryRequest = async () => {
+  const retryRequest = async (requestId: number) => {
     setRetrying(true);
 
     try {
-      const response = await axios.post(`/api/v1/request/${request.id}/retry`);
+      const response = await axios.post(`/api/v1/request/${requestId}/retry`);
 
       if (response) {
-        revalidate();
+        refreshRequest();
       }
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
@@ -346,19 +319,8 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   }
 
   if (!title || !requestData) {
-    return <RequestCardError requestData={requestData} />;
+    return <RequestCardError requests={requests} />;
   }
-
-  const requestDownloadStatus = getRequestDownloadStatus(
-    requestData.media[requestData.is4k ? 'downloadStatus4k' : 'downloadStatus'],
-    requestData.type === 'tv'
-      ? {
-          type: 'tv',
-          seasons: requestData.seasons ?? [],
-          episodes: requestData.episodes ?? [],
-        }
-      : { type: 'movie' }
-  );
 
   return (
     <>
@@ -367,10 +329,10 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
         tmdbId={request.media.tmdbId}
         type={request.type}
         is4k={request.is4k}
-        editRequest={request}
+        editRequest={pending.at(0) ?? request}
         onCancel={() => setShowEditModal(false)}
         onComplete={() => {
-          revalidate();
+          refreshRequest();
           setShowEditModal(false);
         }}
       />
@@ -487,71 +449,43 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
             <span className="mr-2 hidden font-bold sm:block">
               {intl.formatMessage(globalMessages.status)}
             </span>
-            {requestData.status === MediaRequestStatus.DECLINED ? (
-              <Badge badgeType="danger">
-                {intl.formatMessage(globalMessages.declined)}
-              </Badge>
-            ) : requestData.status === MediaRequestStatus.FAILED ? (
-              <Badge
-                badgeType="danger"
-                href={`/${requestData.type}/${requestData.media.tmdbId}?manage=1`}
-              >
-                {intl.formatMessage(globalMessages.failed)}
-              </Badge>
-            ) : requestData.status === MediaRequestStatus.PENDING &&
-              requestData.media[requestData.is4k ? 'status4k' : 'status'] ===
-                MediaStatus.DELETED ? (
-              <Badge
-                badgeType="warning"
-                href={`/${requestData.type}/${requestData.media.tmdbId}?manage=1`}
-              >
-                {intl.formatMessage(globalMessages.pending)}
-              </Badge>
-            ) : (
-              <StatusBadge
-                status={
-                  requestData.media[requestData.is4k ? 'status4k' : 'status']
-                }
-                downloadItem={requestDownloadStatus}
-                title={isMovie(title) ? title.title : title.name}
-                inProgress={requestDownloadStatus.length > 0}
-                is4k={requestData.is4k}
-                tmdbId={requestData.media.tmdbId}
-                mediaType={requestData.type}
-                plexUrl={requestData.is4k ? plexUrl4k : plexUrl}
-                jellyfinItemId={
-                  requestData.is4k
-                    ? requestData.media.jellyfinMediaId4k
-                    : requestData.media.jellyfinMediaId
-                }
-                serviceUrl={
-                  requestData.is4k
-                    ? requestData.media.serviceUrl4k
-                    : requestData.media.serviceUrl
-                }
-              />
-            )}
+            <RequestStatusBadges
+              requests={requests}
+              title={isMovie(title) ? title.title : title.name}
+            />
             <WatchAheadInactiveBadge request={requestData} className="ml-2" />
           </div>
           <div className="flex flex-1 items-end space-x-2">
-            {requestData.status === MediaRequestStatus.FAILED &&
-              hasPermission(Permission.MANAGE_REQUESTS) && (
-                <Button
-                  buttonType="primary"
-                  buttonSize="sm"
-                  disabled={isRetrying}
-                  onClick={() => retryRequest()}
-                >
-                  <ArrowPathIcon
-                    className={isRetrying ? 'animate-spin' : ''}
-                    style={{ marginRight: '0', animationDirection: 'reverse' }}
-                  />
-                  <span className="ml-1.5 hidden sm:block">
-                    {intl.formatMessage(globalMessages.retry)}
-                  </span>
-                </Button>
-              )}
-            {requestData.status === MediaRequestStatus.PENDING &&
+            {hasPermission(Permission.MANAGE_REQUESTS) &&
+              requests
+                .filter((item) => item.status === MediaRequestStatus.FAILED)
+                .map((item) => {
+                  const label = isGroup
+                    ? intl.formatMessage(globalMessages.retryversion, {
+                        version: versionName(requestTarget(item)),
+                      })
+                    : intl.formatMessage(globalMessages.retry);
+                  return (
+                    <Button
+                      key={`retry-${item.id}`}
+                      buttonType="primary"
+                      buttonSize="sm"
+                      disabled={isRetrying}
+                      aria-label={isGroup ? label : undefined}
+                      onClick={() => retryRequest(item.id)}
+                    >
+                      <ArrowPathIcon
+                        className={isRetrying ? 'animate-spin' : ''}
+                        style={{
+                          marginRight: '0',
+                          animationDirection: 'reverse',
+                        }}
+                      />
+                      <span className="ml-1.5 hidden sm:block">{label}</span>
+                    </Button>
+                  );
+                })}
+            {pending.length > 0 &&
               hasPermission(Permission.MANAGE_REQUESTS) && (
                 <>
                   <div>
@@ -614,7 +548,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
                   </div>
                 </>
               )}
-            {requestData.status === MediaRequestStatus.PENDING &&
+            {pending.length > 0 &&
               !hasPermission(Permission.MANAGE_REQUESTS) &&
               requestData.requestedBy.id === user?.id &&
               (requestData.type === 'tv' ||
@@ -645,7 +579,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
                   </Tooltip>
                 </div>
               )}
-            {requestData.status === MediaRequestStatus.PENDING &&
+            {pending.length > 0 &&
               !hasPermission(Permission.MANAGE_REQUESTS) &&
               requestData.requestedBy.id === user?.id && (
                 <div>

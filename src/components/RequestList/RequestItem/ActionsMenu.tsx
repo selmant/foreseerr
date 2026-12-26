@@ -2,7 +2,9 @@ import Alert from '@app/components/Common/Alert';
 import LinkButton from '@app/components/Common/LinkButton';
 import Modal from '@app/components/Common/Modal';
 import { Transition } from '@app/components/Common/Transition';
+import { useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
+import { refusalReason } from '@app/utils/refusalReason';
 import { Menu, MenuButton, MenuItem, MenuItems } from '@headlessui/react';
 import {
   ChevronDownIcon,
@@ -19,6 +21,7 @@ const messages = defineMessages(
     actions: 'Actions',
     actionsLabel: 'Request actions for {title}',
     delete: 'Delete request',
+    deleteVersion: 'Delete {version} request',
     remove: 'Remove from {service}',
     deleteTitle: 'Delete this request?',
     deleteHint:
@@ -35,28 +38,41 @@ const messages = defineMessages(
   }
 );
 
+interface ManagedRequest {
+  id: number;
+  /** Which version it is for, when the entry has several. */
+  version?: string;
+  /** The labelled server the request is for. */
+  serviceLabel?: string;
+  onDelete: () => Promise<void>;
+  onRemove?: () => Promise<void>;
+}
+
 const RequestActionsMenu = ({
   title,
   mediaType,
   tmdbId,
-  onDelete,
-  onRemove,
+  requests,
 }: {
   title: string;
   mediaType: 'movie' | 'tv';
   tmdbId: number;
-  onDelete: () => Promise<void>;
-  onRemove?: () => Promise<void>;
+  requests: ManagedRequest[];
 }) => {
   const intl = useIntl();
+  const { user } = useUser();
   const [action, setAction] = useState<'delete' | 'remove'>('delete');
+  const [selectedId, setSelectedId] = useState<number>();
+  const selected = requests.find(({ id }) => id === selectedId);
   const [showConfirm, setShowConfirm] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
-  const service = mediaType === 'movie' ? 'Radarr' : 'Sonarr';
-  const chooseAction = (next: 'delete' | 'remove') => {
-    setError(false);
+  const [error, setError] = useState<string>();
+  const serviceOf = (request?: ManagedRequest) =>
+    request?.serviceLabel ?? (mediaType === 'movie' ? 'Radarr' : 'Sonarr');
+  const chooseAction = (id: number, next: 'delete' | 'remove') => {
+    setSelectedId(id);
+    setError(undefined);
     setAction(next);
     setShowConfirm(true);
   };
@@ -71,15 +87,25 @@ const RequestActionsMenu = ({
   };
   const confirm = async () => {
     setBusy(true);
-    setError(false);
+    setError(undefined);
     try {
       if (action === 'remove') {
-        if (!onRemove) throw new Error('File removal is no longer available');
-        await onRemove();
-      } else await onDelete();
+        if (!selected?.onRemove)
+          throw new Error('File removal is no longer available');
+        await selected.onRemove();
+      } else await selected?.onDelete();
       setShowConfirm(false);
-    } catch {
-      setError(true);
+    } catch (e) {
+      const reason =
+        action === 'remove' && user?.effectiveRequestTargets
+          ? refusalReason(e)
+          : undefined;
+      setError(
+        reason ??
+          intl.formatMessage(
+            action === 'remove' ? messages.removeFailed : messages.deleteFailed
+          )
+      );
     } finally {
       setBusy(false);
     }
@@ -110,28 +136,44 @@ const RequestActionsMenu = ({
             anchor={{ to: 'bottom end', gap: 8 }}
             className="z-[60] w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-gray-600 bg-gray-800 p-1 shadow-xl focus:outline-none"
           >
-            <MenuItem>
-              <button
-                type="button"
-                className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-300 data-[focus]:bg-gray-700"
-                onClick={() => chooseAction('delete')}
-              >
-                <TrashIcon aria-hidden="true" className="h-5 w-5 shrink-0" />
-                {intl.formatMessage(messages.delete)}
-              </button>
-            </MenuItem>
-            {onRemove && (
-              <MenuItem>
-                <button
-                  type="button"
-                  className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-300 data-[focus]:bg-gray-700"
-                  onClick={() => chooseAction('remove')}
-                >
-                  <TrashIcon aria-hidden="true" className="h-5 w-5 shrink-0" />
-                  {intl.formatMessage(messages.remove, { service })}
-                </button>
-              </MenuItem>
-            )}
+            {requests.map((request) => (
+              <Fragment key={request.id}>
+                <MenuItem>
+                  <button
+                    type="button"
+                    className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-300 data-[focus]:bg-gray-700"
+                    onClick={() => chooseAction(request.id, 'delete')}
+                  >
+                    <TrashIcon
+                      aria-hidden="true"
+                      className="h-5 w-5 shrink-0"
+                    />
+                    {request.version
+                      ? intl.formatMessage(messages.deleteVersion, {
+                          version: request.version,
+                        })
+                      : intl.formatMessage(messages.delete)}
+                  </button>
+                </MenuItem>
+                {request.onRemove && (
+                  <MenuItem>
+                    <button
+                      type="button"
+                      className="flex min-h-11 w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm text-red-300 data-[focus]:bg-gray-700"
+                      onClick={() => chooseAction(request.id, 'remove')}
+                    >
+                      <TrashIcon
+                        aria-hidden="true"
+                        className="h-5 w-5 shrink-0"
+                      />
+                      {intl.formatMessage(messages.remove, {
+                        service: serviceOf(request),
+                      })}
+                    </button>
+                  </MenuItem>
+                )}
+              </Fragment>
+            ))}
           </MenuItems>
         </Menu>
       </div>
@@ -144,7 +186,9 @@ const RequestActionsMenu = ({
           title={intl.formatMessage(
             action === 'remove' ? messages.removeTitle : messages.deleteTitle
           )}
-          subTitle={title}
+          subTitle={
+            selected?.version ? `${title} (${selected.version})` : title
+          }
           onCancel={() => {
             if (!busy) setShowConfirm(false);
           }}
@@ -171,20 +215,11 @@ const RequestActionsMenu = ({
                     ? messages.removeSeriesHint
                     : messages.removeMovieHint
                   : messages.deleteHint,
-                { service }
+                { service: serviceOf(selected) }
               )}
             </p>
           )}
-          {error && (
-            <Alert
-              type="error"
-              title={intl.formatMessage(
-                action === 'remove'
-                  ? messages.removeFailed
-                  : messages.deleteFailed
-              )}
-            />
-          )}
+          {error && <Alert type="error" title={error} />}
         </Modal>
       </Transition>
     </>

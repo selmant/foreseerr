@@ -9,6 +9,7 @@ import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { downloadLabel, groupDownloads } from '@app/utils/downloadGroups';
+import type { RequestedStatus } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 import { MediaServerType } from '@shared/constants/server';
 import type { DownloadingItem } from '@shared/lib/downloadtracker';
@@ -23,9 +24,11 @@ const messages = defineMessages('components.StatusBadge', {
 });
 
 interface StatusBadgeProps {
-  status?: MediaStatus;
+  status?: RequestedStatus;
   downloadItem?: DownloadingItem[];
   is4k?: boolean;
+  /** The labelled server this status is about. */
+  label?: string;
   inProgress?: boolean;
   plexUrl?: string;
   jellyfinItemId?: string | null;
@@ -40,6 +43,7 @@ const StatusBadge = ({
   status,
   downloadItem = [],
   is4k = false,
+  label,
   inProgress = false,
   plexUrl,
   jellyfinItemId,
@@ -53,6 +57,13 @@ const StatusBadge = ({
   const { hasPermission } = useUser();
   const settings = useSettings();
   const play = usePlayInApp();
+
+  const statusText = (status: string) =>
+    label
+      ? intl.formatMessage(globalMessages.labelledstatus, { label, status })
+      : intl.formatMessage(is4k ? messages.status4k : messages.status, {
+          status,
+        });
 
   let mediaLink: string | undefined;
   let mediaLinkDescription: string | undefined;
@@ -124,6 +135,7 @@ const StatusBadge = ({
             items={download.items}
             title={titleOf(download.item)}
             is4k={is4k}
+            label={label}
           />
         </li>
       ))}
@@ -175,13 +187,10 @@ const StatusBadge = ({
         <ProgressBadge
           status={status}
           badgeType="success"
-          statusText={intl.formatMessage(
-            is4k ? messages.status4k : messages.status,
-            {
-              status: inProgress
-                ? intl.formatMessage(globalMessages.processing)
-                : intl.formatMessage(globalMessages.available),
-            }
+          statusText={statusText(
+            inProgress
+              ? intl.formatMessage(globalMessages.processing)
+              : intl.formatMessage(globalMessages.available)
           )}
           inProgress={inProgress}
           mediaLink={mediaLink}
@@ -232,13 +241,10 @@ const StatusBadge = ({
               }`}
             >
               <span>
-                {intl.formatMessage(
-                  is4k ? messages.status4k : messages.status,
-                  {
-                    status: inProgress
-                      ? intl.formatMessage(globalMessages.processing)
-                      : intl.formatMessage(globalMessages.partiallyavailable),
-                  }
+                {statusText(
+                  inProgress
+                    ? intl.formatMessage(globalMessages.processing)
+                    : intl.formatMessage(globalMessages.partiallyavailable)
                 )}
               </span>
               {downloadContext}
@@ -272,13 +278,10 @@ const StatusBadge = ({
               }`}
             >
               <span>
-                {intl.formatMessage(
-                  is4k ? messages.status4k : messages.status,
-                  {
-                    status: inProgress
-                      ? intl.formatMessage(globalMessages.processing)
-                      : intl.formatMessage(globalMessages.requested),
-                  }
+                {statusText(
+                  inProgress
+                    ? intl.formatMessage(globalMessages.processing)
+                    : intl.formatMessage(globalMessages.requested)
                 )}
               </span>
               {downloadContext}
@@ -291,9 +294,7 @@ const StatusBadge = ({
       return (
         <Tooltip content={mediaLinkDescription}>
           <Badge badgeType="warning" href={mediaLink}>
-            {intl.formatMessage(is4k ? messages.status4k : messages.status, {
-              status: intl.formatMessage(globalMessages.pending),
-            })}
+            {statusText(intl.formatMessage(globalMessages.pending))}
           </Badge>
         </Tooltip>
       );
@@ -302,11 +303,10 @@ const StatusBadge = ({
       return (
         <Tooltip content={mediaLinkDescription}>
           <Badge badgeType="danger" href={mediaLink}>
-            {intl.formatMessage(is4k ? messages.status4k : messages.status, {
-              status:
-                statusLabelOverride ??
-                intl.formatMessage(globalMessages.blocklisted),
-            })}
+            {statusText(
+              statusLabelOverride ??
+                intl.formatMessage(globalMessages.blocklisted)
+            )}
           </Badge>
         </Tooltip>
       );
@@ -336,17 +336,32 @@ const StatusBadge = ({
               }`}
             >
               <span>
-                {intl.formatMessage(
-                  is4k ? messages.status4k : messages.status,
-                  {
-                    status: inProgress
-                      ? intl.formatMessage(globalMessages.processing)
-                      : intl.formatMessage(globalMessages.deleted),
-                  }
+                {statusText(
+                  inProgress
+                    ? intl.formatMessage(globalMessages.processing)
+                    : intl.formatMessage(globalMessages.deleted)
                 )}
               </span>
               {downloadContext}
             </div>
+          </Badge>
+        </Tooltip>
+      );
+
+    case 'failed':
+      return (
+        <Tooltip content={mediaLinkDescription}>
+          <Badge badgeType="danger" href={mediaLink}>
+            {statusText(intl.formatMessage(globalMessages.failed))}
+          </Badge>
+        </Tooltip>
+      );
+
+    case 'completed':
+      return (
+        <Tooltip content={mediaLinkDescription}>
+          <Badge badgeType="success" href={mediaLink}>
+            {statusText(intl.formatMessage(globalMessages.completed))}
           </Badge>
         </Tooltip>
       );

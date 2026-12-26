@@ -3,15 +3,19 @@ import { CheckCircleIcon } from '@heroicons/react/20/solid';
 import {
   BellIcon,
   ClockIcon,
+  ExclamationTriangleIcon,
   EyeSlashIcon,
   MinusSmallIcon,
   TrashIcon,
 } from '@heroicons/react/24/solid';
+import type { SlotStatus } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 
 interface StatusBadgeMiniProps {
-  status: MediaStatus;
+  status: SlotStatus;
   is4k?: boolean;
+  /** The labelled server this status is about. */
+  label?: string;
   inProgress?: boolean;
   // Should the badge shrink on mobile to a smaller size? (TitleCard)
   shrink?: boolean;
@@ -20,6 +24,7 @@ interface StatusBadgeMiniProps {
 const StatusBadgeMini = ({
   status,
   is4k = false,
+  label,
   inProgress = false,
   shrink = false,
 }: StatusBadgeMiniProps) => {
@@ -64,6 +69,10 @@ const StatusBadgeMini = ({
       badgeStyle.push('bg-red-500/80 border-red-400 ring-red-400 text-red-100');
       indicatorIcon = <TrashIcon />;
       break;
+    case 'failed':
+      badgeStyle.push('bg-red-500/80 border-red-400 ring-red-400 text-red-100');
+      indicatorIcon = <ExclamationTriangleIcon />;
+      break;
   }
 
   if (inProgress) {
@@ -78,6 +87,11 @@ const StatusBadgeMini = ({
     >
       <div className={badgeStyle.join(' ')}>{indicatorIcon}</div>
       {is4k && <span className="pl-1 pr-2 text-gray-200">4K</span>}
+      {label && (
+        <span className="max-w-24 truncate pl-1 pr-2 text-gray-200">
+          {label}
+        </span>
+      )}
     </div>
   );
 };

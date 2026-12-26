@@ -32,6 +32,10 @@ export interface MediaRequest {
   ongoingEpisodeRequestKey?: string;
   tvQuotaUnits: number;
   is4k: boolean;
+  /** For the labelled server `serverId`, not the standard or 4K copy. */
+  isServiceRequest?: boolean;
+  /** Shared by the requests one press created, one per version. */
+  requestGroup?: string | null;
   serverId: number;
   profileId: number;
   rootFolder: string;

@@ -13,6 +13,7 @@ use super::syncutil::{boolean, date, date_bind, date_ph, int, iso, now_ms, opt_d
 use super::JobCtx;
 use crate::db::Bind;
 use crate::notify::{self, Kind, Payload, Person};
+use crate::serviceslot::Slot;
 use crate::state::AppState;
 
 const DAY_MS: i64 = 86_400_000;
@@ -815,7 +816,8 @@ async fn notification_context(
     let db = &state.db;
     let requests = db.requests_of_media(media_id).await?;
     let mut user_ids: Vec<i64> = Vec::new();
-    for request in requests.iter().filter(|r| r.is4k == occurrence.is4k) {
+    let slot = Slot::quality(occurrence.is4k);
+    for request in requests.iter().filter(|r| r.slot() == slot) {
         let episodes: Vec<i64> = request.episodes.iter().map(|e| e.tvdb_id).collect();
         let seasons: Vec<i64> = request.seasons.iter().map(|s| s.season_number).collect();
         let reason = relevance_reason(
@@ -1141,5 +1143,48 @@ mod tests {
             "The digital release moved from 2024-10-04 to 2024-10-05.",
             "moved"
         );
+    }
+
+    #[tokio::test]
+    async fn a_service_request_gets_no_release_news() -> Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("release-service").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2), (2, 'friend@example.test', '', 32)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId") VALUES (5, 'movie', 603)"#,
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 5, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-release-service-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let state = AppState::for_tests(db.clone(), &dir)?;
+        let entry = EventOccurrence {
+            media_id: Some(5),
+            ..occ("digital", "{}")
+        };
+        let (users, _) = notification_context(&state, &entry).await?;
+        assert!(
+            users.is_empty(),
+            "only asked for the labelled server's copy"
+        );
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById") VALUES (2, 'movie', 5, 2)"#],
+        )
+        .await?;
+        let (users, _) = notification_context(&state, &entry).await?;
+        assert_eq!(users.len(), 1, "the one who asked for this copy");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

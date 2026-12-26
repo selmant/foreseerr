@@ -15,21 +15,23 @@ use crate::servarr::api_timeout;
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
 
 /// The fields `GET /service/radarr` copies from each server's settings.
-const RADARR_FIELDS: [&str; 6] = [
+const RADARR_FIELDS: [&str; 7] = [
     "id",
     "name",
     "is4k",
     "isDefault",
+    "buttonLabel",
     "activeDirectory",
     "activeProfileId",
 ];
 
 /// The fields `GET /service/sonarr` copies from each server's settings.
-const SONARR_FIELDS: [&str; 12] = [
+const SONARR_FIELDS: [&str; 13] = [
     "id",
     "name",
     "is4k",
     "isDefault",
+    "buttonLabel",
     "activeDirectory",
     "activeProfileId",
     "activeAnimeProfileId",
@@ -291,6 +293,36 @@ mod tests {
             json!({"id": 3, "name": "x", "is4k": null}),
             "declared order, nulls kept, missing left out"
         );
+    }
+
+    #[tokio::test]
+    async fn only_labelled_servers_list_a_label() -> anyhow::Result<()> {
+        use axum::http::Method;
+        let scratch = crate::dbtx::scratch::sqlite("service-label").await?;
+        let kit = crate::routes::testkit::Kit::new(
+            "service-label",
+            scratch.db.clone(),
+            json!({
+                "radarr": [{"id": 0, "name": "Main", "isDefault": true}, {"id": 1, "name": "Dub", "buttonLabel": "Dub", "apiKey": "k"}],
+                "sonarr": [{"id": 0, "name": "Main", "isDefault": true}, {"id": 1, "name": "Dub", "buttonLabel": "Dub", "apiKey": "k"}]
+            }),
+        )?;
+        // Permission 32 is REQUEST alone.
+        let expected = json!([
+            {"id": 0, "name": "Main", "isDefault": true, "activeTags": []},
+            {"id": 1, "name": "Dub", "buttonLabel": "Dub", "activeTags": []}
+        ]);
+        let uri = "/api/v1/service/radarr";
+        let listed = kit
+            .call(radarr, (Method::GET, uri), Some((3, 32)), None)
+            .await?;
+        assert_eq!(listed, (200, expected.clone()), "Radarr");
+        let uri = "/api/v1/service/sonarr";
+        let listed = kit
+            .call(sonarr, (Method::GET, uri), Some((3, 32)), None)
+            .await?;
+        assert_eq!(listed, (200, expected), "Sonarr");
+        Ok(())
     }
 
     /// One plain HTTP answer with `status` to every connection.

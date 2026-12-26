@@ -229,6 +229,9 @@ const TmdbTitleCard = ({
           }
           image={rowPosterPath}
           status={title?.mediaInfo?.status ?? mediaInfo?.status}
+          serviceStatuses={
+            title?.mediaInfo?.serviceStatuses ?? mediaInfo?.serviceStatuses
+          }
           summary={title?.overview}
           title={originalTitle ?? ''}
           userScore={title?.voteAverage ?? voteAverage}
@@ -323,6 +326,7 @@ const TmdbTitleCard = ({
       }
       image={title.posterPath}
       status={title.mediaInfo?.status}
+      serviceStatuses={title.mediaInfo?.serviceStatuses}
       summary={title.overview}
       title={title.title}
       userScore={title.voteAverage}
@@ -342,6 +346,7 @@ const TmdbTitleCard = ({
       }
       image={title.posterPath}
       status={title.mediaInfo?.status}
+      serviceStatuses={title.mediaInfo?.serviceStatuses}
       summary={title.overview}
       title={title.name}
       userScore={title.voteAverage}

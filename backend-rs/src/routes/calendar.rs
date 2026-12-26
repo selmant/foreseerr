@@ -497,13 +497,14 @@ struct Request {
 }
 
 /// Every request of these media, by id, with season numbers and episode
-/// TVDB ids.
+/// TVDB ids. Not those for a labelled server: its releases aren't in the
+/// calendar, and the entries here are another copy's.
 async fn requests(db: &Db, media_ids: &[i64]) -> Result<Vec<Request>> {
     if media_ids.is_empty() {
         return Ok(Vec::new());
     }
     let sql = format!(
-        r#"SELECT r."id" AS "id", r."status" AS "status", r."is4k" AS "is4k", r."mediaId" AS "mediaId", r."requestedById" AS "requestedById", r."episodeSelectionType" AS "episodeSelectionType" FROM "media_request" r WHERE r."mediaId" IN ({}) ORDER BY r."id" ASC"#,
+        r#"SELECT r."id" AS "id", r."status" AS "status", r."is4k" AS "is4k", r."mediaId" AS "mediaId", r."requestedById" AS "requestedById", r."episodeSelectionType" AS "episodeSelectionType" FROM "media_request" r WHERE r."mediaId" IN ({}) AND r."isServiceRequest" = false ORDER BY r."id" ASC"#,
         id_list(media_ids)
     );
     let rows = db.rows(&sql, &[]).await?;
@@ -1080,5 +1081,35 @@ mod tests {
             None,
             "invalid"
         );
+    }
+
+    #[tokio::test]
+    async fn a_service_request_marks_no_calendar_entry() -> Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("calendar-service").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2), (2, 'friend@example.test', '', 32)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId") VALUES (5, 'movie', 603)"#,
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 5, 1, true, 1), (1, 'movie', 5, 2, false, 0)"#,
+            ],
+        )
+        .await?;
+        let requests = requests(db, &[5]).await?;
+        let entry = occ(1, "radarr", 1, "digital");
+        assert_eq!(
+            user_relevance(&entry, &requests, 1),
+            Ok(None),
+            "only asked for the labelled server's copy"
+        );
+        assert_eq!(
+            user_relevance(&entry, &requests, 2),
+            Ok(Some(1)),
+            "asked for this one"
+        );
+        Ok(())
     }
 }

@@ -9,6 +9,7 @@ import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { formatBytes } from '@app/utils/numberHelpers';
+import { isLabelledServer } from '@app/utils/serviceRequestStatus';
 import {
   Label,
   Listbox,
@@ -43,6 +44,8 @@ const messages = defineMessages('components.RequestModal.AdvancedRequester', {
   rootfolder: 'Root Folder',
   animenote: '* This series is an anime.',
   default: '{name} (Default)',
+  automatic: 'Automatic',
+  automaticVersions: 'Automatic ({versions})',
   folder: '{path} ({space})',
   requestas: 'Request As',
   languageprofile: 'Language Profile',
@@ -57,6 +60,9 @@ const messages = defineMessages('components.RequestModal.AdvancedRequester', {
   ignoreQuotaDescription:
     "This request will not count against the user's quota limits. Use with caution.",
 });
+
+/** The choice to name no server. */
+const AUTOMATIC = 'automatic';
 
 export type RequestOverrides = {
   server?: number;
@@ -75,6 +81,13 @@ interface AdvancedRequesterProps {
   /** The title the override rules are evaluated for. */
   tmdbId?: number;
   is4k: boolean;
+  /** A labelled server the request is for; no other server can be chosen. */
+  fixedServerId?: number;
+  /**
+   * Set when the backend sends the request to the requester's versions unless
+   * a server is chosen here: their names, or empty when not known.
+   */
+  automaticVersions?: string;
   isAnime?: boolean;
   defaultOverrides?: RequestOverrides;
   requestUser?: User;
@@ -88,6 +101,8 @@ const AdvancedRequester = ({
   type,
   tmdbId,
   is4k = false,
+  fixedServerId,
+  automaticVersions,
   isAnime = false,
   defaultOverrides,
   requestUser,
@@ -107,11 +122,21 @@ const AdvancedRequester = ({
       revalidateOnMount: true,
     }
   );
-  const [selectedServer, setSelectedServer] = useState<number | null>(
-    defaultOverrides?.server !== undefined && defaultOverrides?.server >= 0
-      ? defaultOverrides?.server
-      : null
+  // Requests reach a labelled server by the settings of the requester.
+  const selectableServers = (data ?? []).filter((server) =>
+    fixedServerId !== undefined
+      ? server.id === fixedServerId
+      : server.is4k === is4k && !isLabelledServer(server)
   );
+  const [selectedServer, setSelectedServer] = useState<number | null>(
+    fixedServerId ??
+      (defaultOverrides?.server !== undefined && defaultOverrides?.server >= 0
+        ? defaultOverrides?.server
+        : null)
+  );
+  const [isServerChosen, setIsServerChosen] = useState(false);
+  // The options below belong to one server, so they need a chosen one.
+  const isAutomatic = automaticVersions !== undefined && !isServerChosen;
   const [selectedProfile, setSelectedProfile] = useState<number>(
     defaultOverrides?.profile ?? -1
   );
@@ -204,12 +229,17 @@ const AdvancedRequester = ({
   }, [filteredUserData]);
 
   useEffect(() => {
-    let defaultServer = data?.find(
+    if (fixedServerId !== undefined) {
+      return;
+    }
+
+    const servers = data?.filter((server) => !isLabelledServer(server));
+    let defaultServer = servers?.find(
       (server) => server.isDefault && is4k === server.is4k
     );
 
-    if (!defaultServer && (data ?? []).length > 0) {
-      defaultServer = data?.[0];
+    if (!defaultServer && (servers ?? []).length > 0) {
+      defaultServer = servers?.[0];
     }
 
     if (
@@ -344,7 +374,12 @@ const AdvancedRequester = ({
   }, [isIgnoreQuotaVisible, selectedUserId]);
 
   useEffect(() => {
-    if (selectedServer !== null || selectedUser) {
+    if (isAutomatic) {
+      onChange({
+        user: selectedUser ?? undefined,
+        ignoreQuota: isIgnoreQuotaVisible && ignoreQuota ? true : undefined,
+      });
+    } else if (selectedServer !== null || selectedUser) {
       onChange({
         folder: selectedFolder !== '' ? selectedFolder : undefined,
         profile: selectedProfile !== -1 ? selectedProfile : undefined,
@@ -367,6 +402,7 @@ const AdvancedRequester = ({
     selectedTags,
     ignoreQuota,
     isIgnoreQuotaVisible,
+    isAutomatic,
   ]);
 
   // Start from what the override rules would pick for this title, server
@@ -456,6 +492,13 @@ const AdvancedRequester = ({
         })
       : intl.formatMessage(messages.sonarrDefault);
 
+  const chooseServer = (value: string) => {
+    setIsServerChosen(value !== AUTOMATIC);
+    if (value !== AUTOMATIC) {
+      setSelectedServer(Number(value));
+    }
+  };
+
   if (!data && !error) {
     return (
       <div className="mb-2 w-full">
@@ -467,7 +510,8 @@ const AdvancedRequester = ({
   if (
     (!data ||
       selectedServer === null ||
-      (data.filter((server) => server.is4k === is4k).length < 2 &&
+      (automaticVersions === undefined &&
+        selectableServers.length < 2 &&
         (!serverData ||
           (serverData.profiles.length < 2 &&
             serverData.rootFolders.length < 2 &&
@@ -487,7 +531,8 @@ const AdvancedRequester = ({
       <div className="rounded-md">
         {!!data && selectedServer !== null && (
           <div className="flex flex-col md:flex-row">
-            {data.filter((server) => server.is4k === is4k).length > 1 && (
+            {(selectableServers.length > 1 ||
+              automaticVersions !== undefined) && (
               <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
                 <label htmlFor="server">
                   {intl.formatMessage(messages.destinationserver)}
@@ -495,133 +540,143 @@ const AdvancedRequester = ({
                 <select
                   id="server"
                   name="server"
-                  value={selectedServer}
-                  onChange={(e) => setSelectedServer(Number(e.target.value))}
-                  onBlur={(e) => setSelectedServer(Number(e.target.value))}
+                  value={isAutomatic ? AUTOMATIC : selectedServer}
+                  onChange={(e) => chooseServer(e.target.value)}
+                  onBlur={(e) => chooseServer(e.target.value)}
                   className="min-h-11 border-gray-700 bg-gray-800"
                 >
-                  {data
-                    .filter((server) => server.is4k === is4k)
-                    .map((server) => (
-                      <option
-                        key={`server-list-${server.id}`}
-                        value={server.id}
-                      >
-                        {server.isDefault
-                          ? intl.formatMessage(messages.default, {
-                              name: server.name,
-                            })
-                          : server.name}
-                      </option>
-                    ))}
+                  {automaticVersions !== undefined && (
+                    <option value={AUTOMATIC}>
+                      {automaticVersions
+                        ? intl.formatMessage(messages.automaticVersions, {
+                            versions: automaticVersions,
+                          })
+                        : intl.formatMessage(messages.automatic)}
+                    </option>
+                  )}
+                  {selectableServers.map((server) => (
+                    <option key={`server-list-${server.id}`} value={server.id}>
+                      {server.isDefault
+                        ? intl.formatMessage(messages.default, {
+                            name: server.name,
+                          })
+                        : server.name}
+                    </option>
+                  ))}
                 </select>
               </div>
             )}
-            {(isValidating ||
-              !serverData ||
-              serverData.profiles.length > 1) && (
-              <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
-                <label htmlFor="profile">
-                  {intl.formatMessage(messages.qualityprofile)}
-                </label>
-                <select
-                  id="profile"
-                  name="profile"
-                  value={selectedProfile}
-                  onChange={(e) => setSelectedProfile(Number(e.target.value))}
-                  onBlur={(e) => setSelectedProfile(Number(e.target.value))}
-                  className="min-h-11 border-gray-700 bg-gray-800"
-                  disabled={isValidating || !serverData}
-                >
-                  {(isValidating || !serverData) && (
-                    <option value="">
-                      {intl.formatMessage(globalMessages.loading)}
-                    </option>
-                  )}
-                  {!isValidating &&
-                    serverData &&
-                    serverData.profiles
-                      .toSorted((a, b) =>
-                        a.name.localeCompare(b.name, intl.locale, {
-                          numeric: true,
-                          sensitivity: 'base',
-                        })
-                      )
-                      .map((profile) => (
-                        <option
-                          key={`profile-list${profile.id}`}
-                          value={profile.id}
-                        >
-                          {isAnime &&
-                          serverData.server.activeAnimeProfileId === profile.id
-                            ? intl.formatMessage(messages.default, {
-                                name: profile.name,
-                              })
-                            : !isAnime &&
-                                serverData.server.activeProfileId === profile.id
+            {!isAutomatic &&
+              (isValidating ||
+                !serverData ||
+                serverData.profiles.length > 1) && (
+                <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
+                  <label htmlFor="profile">
+                    {intl.formatMessage(messages.qualityprofile)}
+                  </label>
+                  <select
+                    id="profile"
+                    name="profile"
+                    value={selectedProfile}
+                    onChange={(e) => setSelectedProfile(Number(e.target.value))}
+                    onBlur={(e) => setSelectedProfile(Number(e.target.value))}
+                    className="min-h-11 border-gray-700 bg-gray-800"
+                    disabled={isValidating || !serverData}
+                  >
+                    {(isValidating || !serverData) && (
+                      <option value="">
+                        {intl.formatMessage(globalMessages.loading)}
+                      </option>
+                    )}
+                    {!isValidating &&
+                      serverData &&
+                      serverData.profiles
+                        .toSorted((a, b) =>
+                          a.name.localeCompare(b.name, intl.locale, {
+                            numeric: true,
+                            sensitivity: 'base',
+                          })
+                        )
+                        .map((profile) => (
+                          <option
+                            key={`profile-list${profile.id}`}
+                            value={profile.id}
+                          >
+                            {isAnime &&
+                            serverData.server.activeAnimeProfileId ===
+                              profile.id
                               ? intl.formatMessage(messages.default, {
                                   name: profile.name,
                                 })
-                              : profile.name}
-                        </option>
-                      ))}
-                </select>
-              </div>
-            )}
-            {(isValidating ||
-              !serverData ||
-              serverData.rootFolders.length > 1) && (
-              <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
-                <label htmlFor="folder">
-                  {intl.formatMessage(messages.rootfolder)}
-                </label>
-                <select
-                  id="folder"
-                  name="folder"
-                  value={selectedFolder}
-                  onChange={(e) => setSelectedFolder(e.target.value)}
-                  onBlur={(e) => setSelectedFolder(e.target.value)}
-                  className="min-h-11 border-gray-700 bg-gray-800"
-                  disabled={isValidating || !serverData}
-                >
-                  {(isValidating || !serverData) && (
-                    <option value="">
-                      {intl.formatMessage(globalMessages.loading)}
-                    </option>
-                  )}
-                  {!isValidating &&
-                    serverData &&
-                    serverData.rootFolders.map((folder) => (
-                      <option
-                        key={`folder-list${folder.id}`}
-                        value={folder.path}
-                      >
-                        {isAnime &&
-                        serverData.server.activeAnimeDirectory === folder.path
-                          ? intl.formatMessage(messages.default, {
-                              name: intl.formatMessage(messages.folder, {
-                                path: folder.path,
-                                space: formatBytes(folder.freeSpace ?? 0),
-                              }),
-                            })
-                          : !isAnime &&
-                              serverData.server.activeDirectory === folder.path
+                              : !isAnime &&
+                                  serverData.server.activeProfileId ===
+                                    profile.id
+                                ? intl.formatMessage(messages.default, {
+                                    name: profile.name,
+                                  })
+                                : profile.name}
+                          </option>
+                        ))}
+                  </select>
+                </div>
+              )}
+            {!isAutomatic &&
+              (isValidating ||
+                !serverData ||
+                serverData.rootFolders.length > 1) && (
+                <div className="mb-3 w-full flex-shrink-0 flex-grow last:pr-0 md:w-1/4 md:pr-4">
+                  <label htmlFor="folder">
+                    {intl.formatMessage(messages.rootfolder)}
+                  </label>
+                  <select
+                    id="folder"
+                    name="folder"
+                    value={selectedFolder}
+                    onChange={(e) => setSelectedFolder(e.target.value)}
+                    onBlur={(e) => setSelectedFolder(e.target.value)}
+                    className="min-h-11 border-gray-700 bg-gray-800"
+                    disabled={isValidating || !serverData}
+                  >
+                    {(isValidating || !serverData) && (
+                      <option value="">
+                        {intl.formatMessage(globalMessages.loading)}
+                      </option>
+                    )}
+                    {!isValidating &&
+                      serverData &&
+                      serverData.rootFolders.map((folder) => (
+                        <option
+                          key={`folder-list${folder.id}`}
+                          value={folder.path}
+                        >
+                          {isAnime &&
+                          serverData.server.activeAnimeDirectory === folder.path
                             ? intl.formatMessage(messages.default, {
                                 name: intl.formatMessage(messages.folder, {
                                   path: folder.path,
                                   space: formatBytes(folder.freeSpace ?? 0),
                                 }),
                               })
-                            : intl.formatMessage(messages.folder, {
-                                path: folder.path,
-                                space: formatBytes(folder.freeSpace ?? 0),
-                              })}
-                      </option>
-                    ))}
-                </select>
-              </div>
-            )}
+                            : !isAnime &&
+                                serverData.server.activeDirectory ===
+                                  folder.path
+                              ? intl.formatMessage(messages.default, {
+                                  name: intl.formatMessage(messages.folder, {
+                                    path: folder.path,
+                                    space: formatBytes(folder.freeSpace ?? 0),
+                                  }),
+                                })
+                              : intl.formatMessage(messages.folder, {
+                                  path: folder.path,
+                                  space: formatBytes(folder.freeSpace ?? 0),
+                                })}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
             {type === 'tv' &&
+              !isAutomatic &&
               (isValidating ||
                 !serverData ||
                 (serverData.languageProfiles ?? []).length > 1) && (
@@ -673,6 +728,7 @@ const AdvancedRequester = ({
                 </div>
               )}
             {type === 'tv' &&
+              !isAutomatic &&
               !isValidating &&
               serverData &&
               metadataLanguages && (
@@ -707,6 +763,7 @@ const AdvancedRequester = ({
           </div>
         )}
         {selectedServer !== null &&
+          !isAutomatic &&
           (isValidating || !serverData || !!serverData?.tags?.length) && (
             <div className="mb-2">
               <label htmlFor="tags">{intl.formatMessage(messages.tags)}</label>
@@ -780,6 +837,7 @@ const AdvancedRequester = ({
               value={selectedUser}
               onChange={(value) => {
                 setIgnoreQuota(false);
+                setIsServerChosen(false);
                 setSelectedUser(value);
               }}
               className="space-y-1"

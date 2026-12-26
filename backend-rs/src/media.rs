@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::db::{MediaRow, SeasonRow};
 use crate::downloads::Downloads;
+use crate::serviceslot::ServiceStatusRow;
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 
@@ -41,6 +42,14 @@ pub fn media_json(
         String::from("downloadStatus4k"),
         Value::Array(progress(row, downloads, true)),
     );
+    // Left out without one, so an install without a labelled server
+    // answers as it always did.
+    if !row.services.is_empty() {
+        out.insert(
+            String::from("serviceStatuses"),
+            services_json(&row.media_type, &row.services, settings, downloads),
+        );
+    }
     insert_text(&mut out, "mediaUrl", links.media_url.as_deref());
     insert_text(&mut out, "mediaUrl4k", links.media_url4k.as_deref());
     insert_text(&mut out, "iOSPlexUrl", links.ios_plex_url.as_deref());
@@ -128,13 +137,71 @@ pub fn media_json(
     Value::Object(out)
 }
 
+/// `serviceStatuses`: a title's copies on labelled servers.
+#[must_use]
+pub fn services_json(
+    media_type: &str,
+    services: &[ServiceStatusRow],
+    settings: &Settings,
+    downloads: &Downloads,
+) -> Value {
+    Value::Array(
+        services
+            .iter()
+            .map(|service| service_json(media_type, service, settings, downloads))
+            .collect(),
+    )
+}
+
+/// The title's copy on one labelled server.
+fn service_json(
+    media_type: &str,
+    service: &ServiceStatusRow,
+    settings: &Settings,
+    downloads: &Downloads,
+) -> Value {
+    let seasons: Map<String, Value> = service
+        .season_statuses
+        .iter()
+        .map(|(number, status)| (number.to_string(), Value::from(*status)))
+        .collect();
+    let url = service_url(
+        settings,
+        media_type,
+        Some(service.service_id),
+        service.external_service_slug.as_deref(),
+    );
+    let mut out = Map::new();
+    out.insert(String::from("serviceId"), Value::from(service.service_id));
+    out.insert(String::from("status"), Value::from(service.status));
+    out.insert(
+        String::from("seasonStatuses"),
+        if seasons.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(seasons)
+        },
+    );
+    insert_text(&mut out, "serviceUrl", url.as_deref());
+    out.insert(
+        String::from("downloadStatus"),
+        Value::Array(progress_on(
+            media_type,
+            (Some(service.service_id), service.external_service_id),
+            downloads,
+        )),
+    );
+    Value::Object(out)
+}
+
 /// Whether `getDownloadingItem` consults the tracker for this row, so the
 /// caller knows if it has to be fetched at all.
 #[must_use]
 pub fn tracks_downloads(row: &MediaRow) -> bool {
     matches!(row.media_type.as_str(), "movie" | "tv")
         && ((row.service_id.is_some() && row.external_service_id.is_some())
-            || (row.service_id4k.is_some() && row.external_service_id4k.is_some()))
+            || (row.service_id4k.is_some() && row.external_service_id4k.is_some())
+            || row.services.iter().any(|s| s.external_service_id.is_some()))
 }
 
 /// A `Season` row as its entity prints.
@@ -162,17 +229,26 @@ pub fn season_json(season: &SeasonRow) -> Value {
 /// `getDownloadingItem`: the tracker's items for this row's server and
 /// external id, or `[]` (the field's initialiser) when either is missing.
 fn progress(row: &MediaRow, downloads: &Downloads, four_k: bool) -> Vec<Value> {
-    let tv = match row.media_type.as_str() {
-        "movie" => false,
-        "tv" => true,
-        _ => return Vec::new(),
-    };
-    let (service, external) = if four_k {
+    let ids = if four_k {
         (row.service_id4k, row.external_service_id4k)
     } else {
         (row.service_id, row.external_service_id)
     };
-    match (service, external) {
+    progress_on(&row.media_type, ids, downloads)
+}
+
+/// The tracker's items for a title on this server with this external id.
+fn progress_on(
+    media_type: &str,
+    ids: (Option<i64>, Option<i64>),
+    downloads: &Downloads,
+) -> Vec<Value> {
+    let tv = match media_type {
+        "movie" => false,
+        "tv" => true,
+        _ => return Vec::new(),
+    };
+    match ids {
         (Some(service), Some(external)) => downloads.progress(tv, service, external),
         (None, _) | (_, None) => Vec::new(),
     }
@@ -510,6 +586,61 @@ mod tests {
     }
 
     #[test]
+    fn labelled_copies_are_listed_only_when_there_are_any() -> anyhow::Result<()> {
+        let s = settings(json!({
+            "radarr": [
+                {"id": 0, "hostname": "main", "port": 1, "useSsl": false},
+                {"id": 2, "hostname": "dub", "port": 2, "useSsl": false, "buttonLabel": "Dub"}
+            ],
+            "sonarr": []
+        }))?;
+        let downloads = Downloads::from_parts(
+            json!({"0": [{"externalId": 7, "title": "original"}], "2": [{"externalId": 7, "title": "dub"}, {"externalId": 8}]}),
+            json!({}),
+        );
+        let plain = media_json(&movie(), &s, &downloads, true);
+        let mut row = movie();
+        row.services = vec![
+            ServiceStatusRow {
+                service_id: 2,
+                status: 3,
+                external_service_id: Some(7),
+                external_service_slug: Some(String::from("fight-club")),
+                ..ServiceStatusRow::default()
+            },
+            ServiceStatusRow {
+                service_id: 9,
+                status: 4,
+                season_statuses: std::collections::BTreeMap::from([(1, 5), (2, 3)]),
+                ..ServiceStatusRow::default()
+            },
+        ];
+        let mut with = media_json(&row, &s, &downloads, true);
+        let statuses = with
+            .as_object_mut()
+            .and_then(|o| o.shift_remove("serviceStatuses"));
+        assert_eq!(
+            statuses,
+            Some(json!([
+                {
+                    "serviceId": 2, "status": 3, "seasonStatuses": null,
+                    "serviceUrl": "http://dub:2/movie/fight-club",
+                    "downloadStatus": [{"externalId": 7, "title": "dub"}]
+                },
+                {"serviceId": 9, "status": 4, "seasonStatuses": {"1": 5, "2": 3}, "downloadStatus": []}
+            ])),
+            "each copy with its own server's link and downloads"
+        );
+        assert!(plain.get("serviceStatuses").is_none(), "no labelled copies");
+        assert_eq!(
+            serde_json::to_string(&with)?,
+            serde_json::to_string(&plain)?,
+            "everything else as before, in the same order"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn tracker_use() {
         assert!(tracks_downloads(&movie()), "ids on both qualities");
         assert!(
@@ -520,5 +651,16 @@ mod tests {
             }),
             "no external id"
         );
+        let on_server = |external_service_id| MediaRow {
+            media_type: String::from("movie"),
+            services: vec![ServiceStatusRow {
+                service_id: 1,
+                external_service_id,
+                ..ServiceStatusRow::default()
+            }],
+            ..MediaRow::default()
+        };
+        assert!(tracks_downloads(&on_server(Some(3))), "a labelled copy");
+        assert!(!tracks_downloads(&on_server(None)), "without an id there");
     }
 }

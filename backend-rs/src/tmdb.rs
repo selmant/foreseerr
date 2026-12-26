@@ -548,6 +548,13 @@ pub fn remember_for_tests(path: &str, params: &[(&str, &str)], value: Value) {
     memcache::set(CacheId::Tmdb, cache_key(path, params), value, HALF_DAY);
 }
 
+/// [`remember_for_tests`] for the scanners' lookups
+/// ([`TmdbClient::raw_scan`]), which have a cache of their own.
+#[cfg(test)]
+pub fn remember_scan_for_tests(path: &str, params: &[(&str, &str)], value: Value) {
+    memcache::set(CacheId::TmdbScan, cache_key(path, params), value, HALF_DAY);
+}
+
 /// Put a `getMovie` (`kind` `movie`) or `getTvShow` (`tv`) answer in the
 /// `tmdb` cache, for tests that must not reach TMDB.
 #[cfg(test)]

@@ -78,6 +78,14 @@ const messages = defineMessages('components.Settings.SonarrModal', {
   enableInstantRequests: 'Enable Instant Requests',
   enableInstantRequestsHelp:
     "Offer one-click Season 1 and All Seasons requests using this server's defaults. When disabled, requests open the season, server, quality profile, and root folder window.",
+  versionName: 'Version Name',
+  versionNameHelp:
+    'Marks a separate version of your library, such as a dub, with its own status and removal. Choose who requests it in the user settings. Leave blank for a normal server. It can only be set when the server is added.',
+  versionNameRequires:
+    'Needs Enable Scan, and cannot be a default or 4K server.',
+  versionNameRenameHelp:
+    'Shown on status badges and requests. It can be renamed but not removed.',
+  validationVersionNameRequired: 'You must provide a version name',
   tagRequests: 'Tag Requests',
   tagRequestsInfo:
     "Automatically add an additional tag with the requester's user ID & display name",
@@ -163,6 +171,7 @@ interface SonarrModalProps {
 
 const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
   const intl = useIntl();
+  const isLabelled = !!sonarr?.buttonLabel;
   const { addToast } = useToasts();
   const initialResponse: SonarrTestResponse = {
     profiles: [],
@@ -268,6 +277,11 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
         intl.formatMessage(messages.validationBaseUrlTrailingSlash),
         (value) => !value || !value.endsWith('/')
       ),
+    buttonLabel: isLabelled
+      ? Yup.string()
+          .trim()
+          .required(intl.formatMessage(messages.validationVersionNameRequired))
+      : Yup.string(),
   });
 
   const metadataLanguages = testResponse.metadataLanguages;
@@ -327,6 +341,7 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
           enableSearch: !sonarr?.preventSearch,
           enableInstantRequests: sonarr?.enableInstantRequests !== false,
           tagRequests: sonarr?.tagRequests ?? false,
+          buttonLabel: sonarr?.buttonLabel ?? '',
           monitorNewItems: sonarr?.monitorNewItems ?? 'all',
           requiredAudioLanguages: sonarr?.requiredAudioLanguages ?? [],
           requiredSubtitleLanguages: sonarr?.requiredSubtitleLanguages ?? [],
@@ -384,6 +399,9 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
               preventSearch: !values.enableSearch,
               enableInstantRequests: values.enableInstantRequests,
               tagRequests: values.tagRequests,
+              // Left out when blank: the server refuses to change whether
+              // an existing entry has a label.
+              buttonLabel: values.buttonLabel.trim() || undefined,
               monitorNewItems: values.monitorNewItems,
               requiredAudioLanguages: values.requiredAudioLanguages.length
                 ? values.requiredAudioLanguages
@@ -410,8 +428,19 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
             }
 
             onSave();
-          } catch {
-            // set error here
+          } catch (e) {
+            // A labelled server has rules only the backend can check, such as
+            // not pointing at the same instance as another entry.
+            if (
+              axios.isAxiosError(e) &&
+              e.response?.status === 400 &&
+              e.response.data?.message
+            ) {
+              addToast(e.response.data.message, {
+                appearance: 'error',
+                autoDismiss: true,
+              });
+            }
           }
         }}
       >
@@ -424,6 +453,10 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
           isSubmitting,
           isValid,
         }) => {
+          // A label rules out these settings and the other way round. A box
+          // that already conflicts stays usable, so that it can be corrected.
+          const hasLabel = !!values.buttonLabel.trim();
+
           return (
             <Modal
               onCancel={onClose}
@@ -486,7 +519,12 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                     )}
                   </label>
                   <div className="form-input-area">
-                    <Field type="checkbox" id="isDefault" name="isDefault" />
+                    <Field
+                      type="checkbox"
+                      id="isDefault"
+                      name="isDefault"
+                      disabled={hasLabel && !values.isDefault}
+                    />
                   </div>
                 </div>
                 <div className="form-row">
@@ -497,7 +535,12 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                     </span>
                   </label>
                   <div className="form-input-area">
-                    <Field type="checkbox" id="is4k" name="is4k" />
+                    <Field
+                      type="checkbox"
+                      id="is4k"
+                      name="is4k"
+                      disabled={hasLabel && !values.is4k}
+                    />
                   </div>
                 </div>
                 <div className="form-row">
@@ -1246,9 +1289,49 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                       type="checkbox"
                       id="syncEnabled"
                       name="syncEnabled"
+                      disabled={hasLabel && values.syncEnabled}
                     />
                   </div>
                 </div>
+                {(!sonarr || isLabelled) && (
+                  <div className="form-row">
+                    <label htmlFor="buttonLabel" className="text-label">
+                      {intl.formatMessage(messages.versionName)}
+                      <span className="label-tip">
+                        {intl.formatMessage(
+                          isLabelled
+                            ? messages.versionNameRenameHelp
+                            : messages.versionNameHelp
+                        )}
+                      </span>
+                      <span className="label-tip">
+                        {intl.formatMessage(messages.versionNameRequires)}
+                      </span>
+                    </label>
+                    <div className="form-input-area">
+                      <div className="form-input-field">
+                        <Field
+                          id="buttonLabel"
+                          name="buttonLabel"
+                          type="text"
+                          autoComplete="off"
+                          disabled={
+                            !hasLabel &&
+                            !isLabelled &&
+                            (values.isDefault ||
+                              values.is4k ||
+                              !values.syncEnabled)
+                          }
+                        />
+                      </div>
+                      {errors.buttonLabel &&
+                        touched.buttonLabel &&
+                        typeof errors.buttonLabel === 'string' && (
+                          <div className="error">{errors.buttonLabel}</div>
+                        )}
+                    </div>
+                  </div>
+                )}
                 <div className="form-row">
                   <label
                     htmlFor="enableInstantRequests"

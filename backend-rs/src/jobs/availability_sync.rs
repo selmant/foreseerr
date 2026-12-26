@@ -23,6 +23,7 @@ use crate::db::{Bind, Db, MediaRow, SeasonRow};
 use crate::jellyfin::{hostname, Item, JellyfinClient, JfError};
 use crate::lifecycle::{Lc, APPROVED};
 use crate::routes::mediasave::{self, MediaEdit};
+use crate::serviceslot::{default_servers, Slot};
 use crate::settings::public::truthy;
 
 const PAGE_SIZE: i64 = 50;
@@ -214,22 +215,16 @@ pub async fn run(job: &JobCtx) -> Result<()> {
     Ok(())
 }
 
-fn servers(job: &JobCtx, kind: &str) -> Vec<Value> {
-    job.settings
-        .get(&format!("/{kind}"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-}
-
 async fn sync(job: &JobCtx) -> Result<()> {
     let settings = &job.settings;
     let server_type = settings
         .get("/main/mediaServerType")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let radarr = servers(job, "radarr");
-    let sonarr = servers(job, "sonarr");
+    // `media` holds the ids of the default servers' titles; on a labelled
+    // server they are other titles, which would pass for these.
+    let radarr = default_servers(settings, "/radarr");
+    let sonarr = default_servers(settings, "/sonarr");
     let mut s = Sync {
         job,
         lc: Lc {
@@ -635,8 +630,11 @@ impl Sync<'_> {
             .state
             .db
             .scalar(
-                r#"SELECT COUNT(*) FROM "media_request" WHERE "mediaId" = ?1 AND "is4k" = ?2 AND "status" = ?3"#,
-                &[Bind::Int(media.id), Bind::Bool(four_k), Bind::Int(APPROVED)],
+                &format!(
+                    r#"SELECT COUNT(*) FROM "media_request" r WHERE r."mediaId" = ?1 AND {} AND r."status" = ?2"#,
+                    Slot::quality(four_k).sql("r")
+                ),
+                &[Bind::Int(media.id), Bind::Int(APPROVED)],
             )
             .await;
         let processing = match processing {
@@ -1807,6 +1805,58 @@ mod tests {
         assert_eq!(text(row, "ratingKey"), None, "deep link cleared");
         let season = r#"SELECT "status" FROM "season" WHERE "mediaId" = 2"#;
         assert_eq!(ints(db, season).await?, [DELETED], "its season too");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_approved_service_request_doesnt_keep_the_service_ids() -> Result<()> {
+        let port = serve(Vec::new()).await?;
+        let settings = json!({
+            "main": { "mediaServerType": PLEX },
+            "plex": { "ip": "127.0.0.1", "port": port, "useSsl": false },
+            "sonarr": [], "radarr": [],
+        });
+        // Two movies gone everywhere, each with an approved request: the
+        // first for the default copy, the second on labelled server 1.
+        let h = harness(
+            "service-request",
+            settings,
+            &[
+                ADMIN,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "ratingKey", "serviceId") VALUES (1, 'movie', 1, 5, 'rk-1', 0), (2, 'movie', 2, 5, 'rk-2', 0)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (1, 2, 'movie', 1, 1, false, 0), (2, 2, 'movie', 2, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        for id in [1, 2] {
+            crate::tmdb::remember_title_for_tests(
+                "movie",
+                id,
+                "en",
+                json!({"title": "Movie", "release_date": "2020-01-01"}),
+            );
+        }
+        sync(&h.job).await?;
+        let db = &h.scratch.db;
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media" ORDER BY "id""#).await?,
+            [DELETED, DELETED],
+            "both are gone"
+        );
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "id" FROM "media" WHERE "serviceId" IS NOT NULL"#
+            )
+            .await?,
+            [1],
+            "only the one whose own copy is still on its way keeps its server"
+        );
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request" WHERE "id" = 2"#).await?,
+            [APPROVED],
+            "the service request goes on"
+        );
         Ok(())
     }
 }

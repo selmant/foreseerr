@@ -248,6 +248,11 @@ pub struct RequestInfo {
     pub id: i64,
     /// `is4k`.
     pub is4k: bool,
+    /// The names of the copies it is for: a labelled server's, or of several
+    /// requested together. None for the standard or 4K copy alone.
+    pub version: Option<String>,
+    /// Whether it waits for approval.
+    pub pending: bool,
     /// `requestedBy`.
     pub requested_by: Person,
     /// `modifiedBy`.
@@ -373,7 +378,13 @@ pub fn request_status(kind: Kind, payload: &Payload, intl: &Intl) -> Option<Stri
     let common = |key: &str| intl.format(&format!("notifications.common.{key}"), &[]);
     match kind {
         Kind::MediaAutoRequested => {
-            Some(if payload.media.as_ref().is_some_and(|m| m.status == 2) {
+            // `media.status` only describes the standard copy.
+            let named = payload.request.as_ref().filter(|r| r.version.is_some());
+            let pending = named.map_or_else(
+                || payload.media.as_ref().is_some_and(|m| m.status == 2),
+                |request| request.pending,
+            );
+            Some(if pending {
                 common("pendingApproval")
             } else {
                 common("processing")
@@ -391,6 +402,37 @@ pub fn request_status(kind: Kind, payload: &Payload, intl: &Intl) -> Option<Stri
         | Kind::IssueReopened
         | Kind::NewSeason
         | Kind::ReleaseDateChanged => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `media.status` is the standard copy's, which says nothing about a
+    /// request for another one.
+    #[test]
+    fn an_automatic_request_waits_when_its_own_copy_does() {
+        let intl = Intl::new(None, "en");
+        let status = |media: i64, version: Option<&str>, pending: bool| {
+            let payload = Payload {
+                media: Some(MediaRow {
+                    status: media,
+                    ..MediaRow::default()
+                }),
+                request: Some(RequestInfo {
+                    version: version.map(str::to_owned),
+                    pending,
+                    ..RequestInfo::default()
+                }),
+                ..Payload::default()
+            };
+            request_status(Kind::MediaAutoRequested, &payload, &intl)
+        };
+        let (waits, runs) = (status(2, None, true), status(3, None, true));
+        assert_ne!(waits, runs, "by the title, as always");
+        assert_eq!(status(5, Some("Dub"), true), waits, "the dub waits");
+        assert_eq!(status(2, Some("Dub"), false), runs, "the dub is on its way");
     }
 }
 

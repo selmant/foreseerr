@@ -5,10 +5,15 @@ import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import PermissionEdit from '@app/components/PermissionEdit';
 import QuotaSelector from '@app/components/QuotaSelector';
+import RequestTargetsEdit, {
+  lacksTarget,
+} from '@app/components/RequestTargetsEdit';
+import { useHasLabelledServices } from '@app/hooks/useLabelledServices';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { STANDARD_ONLY } from '@app/utils/serviceRequestStatus';
 import { ArrowDownOnSquareIcon } from '@heroicons/react/24/outline';
 import { MediaServerType } from '@shared/constants/server';
 import type { MainSettings } from '@shared/lib/settings';
@@ -42,6 +47,8 @@ const messages = defineMessages('components.Settings.SettingsUsers', {
   tvRequestLimitLabel: 'Global Series Request Limit',
   defaultPermissions: 'Default Permissions',
   defaultPermissionsTip: 'Initial permissions assigned to new users',
+  defaultRequestTargetsTip:
+    'Applies to new users and to users without a setting of their own',
   disabledMediaServerLoginWarning:
     'Some users may not have a {applicationTitle} password set. Disabling {mediaServerName} sign-in could lock them out. Affected users will need to set a password from their profile or via a password reset link.',
 });
@@ -49,6 +56,7 @@ const messages = defineMessages('components.Settings.SettingsUsers', {
 const SettingsUsers = () => {
   const { addToast } = useToasts();
   const intl = useIntl();
+  const hasLabelledServices = useHasLabelledServices();
   const {
     data,
     error,
@@ -117,6 +125,10 @@ const SettingsUsers = () => {
             tvQuotaLimit: data?.defaultQuotas.tv.quotaLimit ?? 0,
             tvQuotaDays: data?.defaultQuotas.tv.quotaDays ?? 7,
             defaultPermissions: data?.defaultPermissions ?? 0,
+            defaultRequestTargets: {
+              movie: data?.defaultRequestTargets?.movie ?? STANDARD_ONLY,
+              tv: data?.defaultRequestTargets?.tv ?? STANDARD_ONLY,
+            },
           }}
           validationSchema={schema}
           enableReinitialize
@@ -137,8 +149,16 @@ const SettingsUsers = () => {
                   },
                 },
                 defaultPermissions: values.defaultPermissions,
+                // Nothing to choose, and nothing to store, without a
+                // labelled server.
+                defaultRequestTargets: hasLabelledServices
+                  ? values.defaultRequestTargets
+                  : undefined,
               });
               mutate('/api/v1/settings/public');
+              if (hasLabelledServices) {
+                mutate('/api/v1/auth/me');
+              }
 
               addToast(intl.formatMessage(messages.toastSettingsSuccess), {
                 autoDismiss: true,
@@ -307,13 +327,30 @@ const SettingsUsers = () => {
                     </div>
                   </div>
                 </div>
+                {(['movie', 'tv'] as const).map((type) => (
+                  <RequestTargetsEdit
+                    key={type}
+                    type={type}
+                    tip={intl.formatMessage(messages.defaultRequestTargetsTip)}
+                    value={values.defaultRequestTargets[type]}
+                    onChange={(targets) =>
+                      setFieldValue(`defaultRequestTargets.${type}`, targets)
+                    }
+                  />
+                ))}
                 <div className="actions">
                   <div className="flex justify-end">
                     <span className="ml-3 inline-flex rounded-md shadow-sm">
                       <Button
                         buttonType="primary"
                         type="submit"
-                        disabled={isSubmitting || !isValid}
+                        disabled={
+                          isSubmitting ||
+                          !isValid ||
+                          Object.values(values.defaultRequestTargets).some(
+                            lacksTarget
+                          )
+                        }
                       >
                         <ArrowDownOnSquareIcon />
                         <span>

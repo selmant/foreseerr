@@ -223,4 +223,11 @@ pub mod scratch {
         r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "tvQuotaUnits") VALUES (1, 1, 'tv', 1, 1, 1)"#,
         r#"INSERT INTO "season_request" ("seasonNumber", "status", "requestId") VALUES (1, 1, 1)"#,
     ];
+
+    /// On top of [`PENDING_SEASON_ONE`]: a pending request (2) of the same
+    /// user for the same season, on labelled server 1.
+    pub const SERVICE_SEASON_ONE: [&str; 2] = [
+        r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "tvQuotaUnits", "isServiceRequest", "serverId") VALUES (2, 1, 'tv', 1, 1, 1, true, 1)"#,
+        r#"INSERT INTO "season_request" ("seasonNumber", "status", "requestId") VALUES (1, 1, 2)"#,
+    ];
 }

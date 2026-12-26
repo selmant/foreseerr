@@ -1,5 +1,6 @@
 import { MediaStatus } from '@shared/constants/media';
 import type Media from '@shared/entity/Media';
+import type { MediaServiceStatus } from '@shared/entity/Media';
 import type { DownloadingItem } from '@shared/lib/downloadtracker';
 
 type RequestDownloadScope =
@@ -40,12 +41,16 @@ export const refreshIntervalHelper = (
   downloadItem: {
     downloadStatus: DownloadingItem[] | undefined;
     downloadStatus4k: DownloadingItem[] | undefined;
+    serviceStatuses?: MediaServiceStatus[];
   },
   timer: number
 ) => {
   if (
     (downloadItem.downloadStatus ?? []).length > 0 ||
-    (downloadItem.downloadStatus4k ?? []).length > 0
+    (downloadItem.downloadStatus4k ?? []).length > 0 ||
+    (downloadItem.serviceStatuses ?? []).some(
+      (service) => (service.downloadStatus ?? []).length > 0
+    )
   ) {
     return timer;
   } else {
@@ -68,6 +73,7 @@ export const mediaRefreshInterval = (
       {
         downloadStatus: media?.downloadStatus,
         downloadStatus4k: media?.downloadStatus4k,
+        serviceStatuses: media?.serviceStatuses,
       },
       timer
     )
@@ -76,11 +82,17 @@ export const mediaRefreshInterval = (
     return timer;
   }
 
-  const processing = [media, ...(media?.seasons ?? [])].some(
-    (item) =>
-      item?.status === MediaStatus.PROCESSING ||
-      item?.status4k === MediaStatus.PROCESSING
-  );
+  const processing =
+    [media, ...(media?.seasons ?? [])].some(
+      (item) =>
+        item?.status === MediaStatus.PROCESSING ||
+        item?.status4k === MediaStatus.PROCESSING
+    ) ||
+    (media?.serviceStatuses ?? []).some((service) =>
+      [service.status, ...Object.values(service.seasonStatuses ?? {})].includes(
+        MediaStatus.PROCESSING
+      )
+    );
 
   return sawDownload.current && processing ? timer : 0;
 };

@@ -108,7 +108,7 @@ fn merges_plainly(current: &Value, body: &Value) -> bool {
 }
 
 /// `POST /settings/main`: lodash `merge` into `main`, then the setter's
-/// clamp of `imageCacheIdleDays`.
+/// clamp of `imageCacheIdleDays`; `defaultRequestTargets` is checked first.
 fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(admin(ctx));
@@ -122,14 +122,23 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         if !conforms(body, MAIN_SCHEMA, &[]) {
             return Outcome::forward(String::from("a body the validator may reject"));
         }
-        let body = js_numbers(body.clone());
+        let mut body = js_numbers(body.clone());
+        // Replaced as a whole: `merge` would keep what a shorter list drops.
+        let targets = body
+            .as_object_mut()
+            .and_then(|body| body.shift_remove("defaultRequestTargets"));
         let mut main = try_saved!(
-            change_settings(ctx, |doc| {
+            super::nodestate::mutate(ctx, |doc| {
+                if let Some(targets) = &targets {
+                    crate::requesttargets::set_default(doc, targets)
+                        .map_err(|why| Box::new(ctx.error(400, &why)))?;
+                }
+                let forward = |why: &str| Box::new(Outcome::forward(why.to_owned()));
                 let Some(main) = doc.get_mut("main") else {
-                    return Err(String::from("no main settings"));
+                    return Err(forward("no main settings"));
                 };
                 if !merges_plainly(main, &body) {
-                    return Err(String::from("lodash would merge an object into an array"));
+                    return Err(forward("lodash would merge an object into an array"));
                 }
                 lodash_merge(main, &body);
                 if let Some(days) = main.get_mut("imageCacheIdleDays") {
@@ -145,7 +154,7 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 }
 
 /// `crypto.randomUUID()`.
-fn uuid_v4() -> String {
+pub(super) fn uuid_v4() -> String {
     let mut bytes: [u8; 16] = rand::random();
     if let Some(b) = bytes.get_mut(6) {
         *b = (*b & 0x0f) | 0x40;
@@ -919,5 +928,48 @@ mod tests {
             slider_in(&json!({"type": 1.5, "enabled": true, "title": "t", "data": "x"})).is_none(),
             "integer type"
         );
+    }
+
+    #[tokio::test]
+    async fn the_default_targets_are_checked_and_replaced() -> anyhow::Result<()> {
+        use crate::routes::testkit::Kit;
+        let scratch = crate::dbtx::scratch::sqlite("settings-targets").await?;
+        let kit = Kit::new("settings-targets", scratch.db.clone(), json!({}))?;
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}]);
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, json!({"radarr": servers})))
+            .await?;
+        let save = |body: Value| {
+            let post = (Method::POST, "/api/v1/settings/main");
+            kit.call(main, post, Some((1, 2)), Some(body))
+        };
+        let key = "defaultRequestTargets";
+        let (status, plain) = save(json!({"applicationTitle": "A"})).await?;
+        assert_eq!((status, plain.get(key)), (200, None), "absent until set");
+        for (sent, stored) in [
+            (json!({"movie": ["standard", 1]}), json!(["standard", 1])),
+            // `merge` would leave a second entry behind.
+            (json!({"movie": [1]}), json!([1])),
+        ] {
+            let body = json!({"applicationTitle": "B", key: sent});
+            let (status, answer) = save(body).await?;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(
+                answer.get(key),
+                Some(&json!({"movie": stored, "tv": ["standard"]})),
+                "as sent"
+            );
+        }
+        let (status, answer) = save(json!({"applicationTitle": "C", key: {"movie": [2]}})).await?;
+        assert_eq!(status, 400, "no such server: {answer}");
+        let current = kit.state.settings.current().await?;
+        assert_eq!(current.str("/main/applicationTitle"), "B", "nothing saved");
+        assert_eq!(
+            current.get("/main/defaultRequestTargets/movie"),
+            Some(&json!([1])),
+            "nor changed"
+        );
+        Ok(())
     }
 }

@@ -16,6 +16,7 @@ use crate::db::{Bind, Db, MediaRow, SeasonRequestRow, SeasonRow};
 use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
 use crate::lifecycle::{Entity, Lc, APPROVED, COMPLETED, FAILED, PENDING};
+use crate::serviceslot::{ServiceStatusRow, Slot};
 
 /// `MediaStatus` values.
 pub(super) const M_PARTIAL: i64 = 4;
@@ -438,13 +439,17 @@ async fn before_update(lc: &Lc, edit: &MediaEdit) -> Result<Vec<SeasonRow>> {
 
 /// `completePendingRequests`: the pending requests of a title that turned
 /// available are done, seasons and selected episodes and all. Not
-/// approved, which would send them to Radarr or Sonarr.
+/// approved, which would send them to Radarr or Sonarr. Those for a labelled
+/// server's copy stay: this one arriving says nothing about it.
 async fn complete_pending(lc: &Lc, media_id: i64, four_k: bool) -> Result<()> {
     let pending = load_requests(
         lc,
         media_id,
-        r#" AND r."status" = ?2 AND r."is4k" = ?3"#,
-        vec![Bind::Int(PENDING), Bind::Bool(four_k)],
+        &format!(
+            r#" AND r."status" = ?2 AND {}"#,
+            Slot::quality(four_k).sql("r")
+        ),
+        vec![Bind::Int(PENDING)],
     )
     .await?;
     for mut entity in pending {
@@ -512,8 +517,11 @@ async fn complete_related(
     let entities = load_requests(
         lc,
         edit.after.id,
-        r#" AND r."status" IN (?2, ?3) AND r."is4k" = ?4"#,
-        vec![Bind::Int(APPROVED), Bind::Int(FAILED), Bind::Bool(four_k)],
+        &format!(
+            r#" AND r."status" IN (?2, ?3) AND {}"#,
+            Slot::quality(four_k).sql("r")
+        ),
+        vec![Bind::Int(APPROVED), Bind::Int(FAILED)],
     )
     .await?;
     let mut completed = Vec::new();
@@ -545,6 +553,88 @@ async fn complete_related(
         }
     }
     for mut entity in completed {
+        lc.save(&mut entity).await?;
+    }
+    Ok(())
+}
+
+/// Complete the open requests that a labelled server's copy of `media`
+/// answers, now that it is as in `row` (already saved).
+///
+/// As for the other copies, one that is only partly there marks the seasons
+/// that came in for the requests approved so far. A season marked that way
+/// stays answered: that server losing it later doesn't keep the request
+/// waiting for it again.
+///
+/// # Errors
+///
+/// Database errors.
+pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -> Result<()> {
+    let open = load_requests(
+        lc,
+        media.id,
+        &format!(
+            r#" AND r."status" IN (?2, ?3, ?4) AND {}"#,
+            Slot::Service(row.service_id).sql("r")
+        ),
+        vec![Bind::Int(PENDING), Bind::Int(APPROVED), Bind::Int(FAILED)],
+    )
+    .await?;
+    for mut entity in open {
+        let (ready, touched) = if media.media_type == "movie" {
+            (row.status == M_AVAILABLE, false)
+        } else if entity.row.seasons.is_empty() {
+            continue;
+        } else {
+            let mut statuses = row.season_statuses.clone();
+            for season in &entity.row.seasons {
+                if season.status == COMPLETED {
+                    statuses.insert(season.season_number, M_AVAILABLE);
+                }
+            }
+            let seasons: Vec<SeasonRow> = statuses
+                .into_iter()
+                .map(|(season_number, status)| SeasonRow {
+                    season_number,
+                    status,
+                    ..SeasonRow::default()
+                })
+                .collect();
+            settle_seasons(&mut entity.row.seasons, &seasons, &[], false)
+        };
+        if ready {
+            entity.row.status = COMPLETED;
+        } else if !(touched && entity.row.status == APPROVED) {
+            continue;
+        }
+        lc.save(&mut entity).await?;
+    }
+    Ok(())
+}
+
+/// A labelled server's copy of a title was removed (its row says so
+/// already): the approved and failed requests for it are done, as a
+/// removal of the other copies leaves theirs.
+///
+/// # Errors
+///
+/// Database errors.
+pub(super) async fn complete_removed(lc: &Lc, media_id: i64, server_id: i64) -> Result<()> {
+    let entities = load_requests(
+        lc,
+        media_id,
+        &format!(
+            r#" AND r."status" IN (?2, ?3) AND {}"#,
+            Slot::Service(server_id).sql("r")
+        ),
+        vec![Bind::Int(APPROVED), Bind::Int(FAILED)],
+    )
+    .await?;
+    for mut entity in entities {
+        entity.row.status = COMPLETED;
+        for season in &mut entity.row.seasons {
+            season.status = COMPLETED;
+        }
         lc.save(&mut entity).await?;
     }
     Ok(())
@@ -905,6 +995,72 @@ mod tests {
         );
         let status = r#"SELECT "status" FROM "media" WHERE "id" = 1"#;
         assert_eq!(ints(db, status).await?, [M_PARTIAL], "and the media");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_default_copy_arriving_leaves_service_requests_open() -> Result<()> {
+        let scratch = scratch::sqlite("mediasave-service").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-mediasave-service-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let lc = Lc {
+            state: Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?),
+            settings: Arc::new(crate::settings::Settings::from_file_value(
+                serde_json::json!({}),
+                None,
+            )?),
+        };
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            1399,
+            "en",
+            serde_json::json!({"name": "Show", "first_air_date": "2011-04-17"}),
+        );
+        let requests = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+        let seasons = r#"SELECT "status" FROM "season_request" ORDER BY "requestId""#;
+        // Pending requests, then approved and failed ones: the two ways a
+        // save completes requests.
+        for open in [PENDING, APPROVED, FAILED] {
+            for sql in [
+                format!(r#"UPDATE "media_request" SET "status" = {open}"#),
+                format!(
+                    r#"UPDATE "season_request" SET "status" = {}"#,
+                    open.min(APPROVED)
+                ),
+                String::from(r#"UPDATE "media" SET "status" = 3"#),
+                String::from(r#"UPDATE "season" SET "status" = 3"#),
+            ] {
+                db.execute(&sql, &[]).await?;
+            }
+            let media = db
+                .media_by_ids(&[1], true)
+                .await?
+                .pop()
+                .context("media 1")?;
+            let mut edit = MediaEdit::new(media);
+            edit.after.status = M_AVAILABLE;
+            edit.set_season_status(1, false, M_AVAILABLE);
+            save(&lc, &mut edit).await?;
+            assert_eq!(
+                ints(db, requests).await?,
+                [COMPLETED, open],
+                "only the request for the copy that arrived, from {open}"
+            );
+            assert_eq!(
+                ints(db, seasons).await?,
+                [COMPLETED, open.min(APPROVED)],
+                "and its season, from {open}"
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

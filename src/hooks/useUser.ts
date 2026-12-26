@@ -1,4 +1,5 @@
 import { UserType } from '@shared/constants/user';
+import type { RequestTargets } from '@shared/interfaces/api/requestInterfaces';
 import type { PermissionCheckOptions } from '@shared/lib/permissions';
 import { hasPermission, Permission } from '@shared/lib/permissions';
 import type { NotificationAgentKey } from '@shared/lib/settings';
@@ -24,6 +25,8 @@ export interface User {
   updatedAt: Date;
   requestCount: number;
   settings?: UserSettings;
+  /** Only on the signed-in user, and only when a labelled server exists. */
+  effectiveRequestTargets?: RequestTargets;
 }
 
 type NotificationAgentTypes = Record<NotificationAgentKey, number>;

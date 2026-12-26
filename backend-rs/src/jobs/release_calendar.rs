@@ -20,6 +20,7 @@ use super::syncutil::{axios_message, date, int, iso, now_ms, parse_js_date, text
 use super::JobCtx;
 use crate::db::{Bind, Db};
 use crate::episodeorder::AiredNumbers;
+use crate::serviceslot::default_servers;
 use crate::settings::public::truthy;
 
 /// `RELEASE_SYNC_LEASE_MS`.
@@ -613,9 +614,9 @@ async fn run_servers(job: &JobCtx) -> Result<()> {
     let mut result = SyncResult::default();
     let mut sources: Vec<(&'static str, Value)> = Vec::new();
     for source in ["radarr", "sonarr"] {
-        if let Some(Value::Array(servers)) = job.settings.get(&format!("/{source}")) {
-            sources.extend(servers.iter().map(|s| (source, s.clone())));
-        }
+        // A labelled server would list its titles a second time.
+        let servers = default_servers(&job.settings, &format!("/{source}"));
+        sources.extend(servers.into_iter().map(|s| (source, s)));
     }
     for (source, server) in &sources {
         if job.cancelled() {

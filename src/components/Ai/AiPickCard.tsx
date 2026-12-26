@@ -195,6 +195,7 @@ const AiPickCard = ({ pick, onFeedback, canExpand }: AiPickCardProps) => {
         isAddedToWatchlist={item.mediaInfo?.watchlists?.length ?? 0}
         image={item.posterPath}
         status={item.mediaInfo?.status}
+        serviceStatuses={item.mediaInfo?.serviceStatuses}
         summary={item.overview}
         title={title}
         userScore={item.voteAverage}

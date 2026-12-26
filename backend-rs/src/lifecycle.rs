@@ -24,6 +24,7 @@ use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
 use crate::media::js_string;
 use crate::notify::{self, Kind, Payload, Person, RequestInfo};
+use crate::serviceslot::{self, ServiceStatusRow, Slot};
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -79,10 +80,13 @@ impl Entity {
         Person::from_records(u, s.as_ref())
     }
 
-    fn info(&self) -> RequestInfo {
+    /// `version` names the copies the request is for, when they need a name.
+    fn info(&self, version: Option<String>) -> RequestInfo {
         RequestInfo {
             id: self.row.id,
             is4k: self.row.is4k,
+            version,
+            pending: self.row.status == PENDING,
             requested_by: self
                 .requested_by
                 .as_ref()
@@ -91,19 +95,30 @@ impl Entity {
             modified_by: self.modified_by.as_ref().map(Self::person),
         }
     }
+}
 
-    const fn key_4k(&self) -> bool {
-        self.row.is4k
+/// Whether the copy a request asks for is available, so there is nothing
+/// to send.
+///
+/// For a series the title's own status answers, as in Node. A labelled
+/// server's copy goes by the requested seasons instead: that server only
+/// follows what was asked of it, so "all it has" isn't "all requested".
+fn copy_available(media: &MediaRow, row: &RequestRow) -> bool {
+    let slot = row.slot();
+    if matches!(slot, Slot::Service(_)) && row.request_type == "tv" {
+        seasons_available(media, row)
+    } else {
+        media.status_in(slot) == M_AVAILABLE
     }
 }
 
-/// Which media status column a request drives.
-const fn status_of(media: &MediaRow, four_k: bool) -> i64 {
-    if four_k {
-        media.status4k
-    } else {
-        media.status
-    }
+/// Whether every season a request asks for is available in its copy.
+fn seasons_available(media: &MediaRow, row: &RequestRow) -> bool {
+    !row.seasons.is_empty()
+        && row
+            .seasons
+            .iter()
+            .all(|s| media.season_status_in(row.slot(), s.season_number) == Some(M_AVAILABLE))
 }
 
 impl Lc {
@@ -151,24 +166,43 @@ impl Lc {
     /// what changed (the row and its cascaded seasons and episodes) and,
     /// when the row itself changed, runs the update hooks.
     pub fn save<'a>(&'a self, e: &'a mut Entity) -> Boxed<'a, Result<()>> {
+        self.save_all(std::slice::from_mut(e))
+    }
+
+    /// [`Self::save`] for requests that are decided together: all are
+    /// written or none, and one notification tells about them.
+    pub fn save_all<'a>(&'a self, group: &'a mut [Entity]) -> Boxed<'a, Result<()>> {
         Box::pin(async move {
-            let changed = self.write(e, true).await?;
-            if changed {
-                self.after_update(e).await;
+            let changed = write_requests(&self.state.db, group, true).await?;
+            let mut updated: Vec<&mut Entity> = group
+                .iter_mut()
+                .zip(changed)
+                .filter_map(|(e, changed)| changed.then_some(e))
+                .collect();
+            self.notify_approved_or_declined(&as_shared(&updated), false);
+            for e in &mut updated {
+                self.carry_out(e).await;
             }
             Ok(())
         })
     }
 
-    /// The writes of a save ([`write_request`]); whether the request row
+    /// The writes of a save ([`write_requests`]); whether the request row
     /// changed.
     async fn write(&self, e: &mut Entity, with_row: bool) -> Result<bool> {
-        write_request(&self.state.db, e, with_row).await
+        let changed = write_requests(&self.state.db, std::slice::from_mut(e), with_row).await?;
+        Ok(changed.contains(&true))
     }
 
     /// `@AfterUpdate` listener, then the subscriber's `afterUpdate`.
     pub async fn after_update(&self, e: &mut Entity) {
-        self.notify_approved_or_declined(e, false);
+        self.notify_approved_or_declined(&[e], false);
+        self.carry_out(e).await;
+    }
+
+    /// The subscriber's `afterUpdate`: send what was approved, bring the
+    /// title's status in line, and tell when a request was completed.
+    async fn carry_out(&self, e: &mut Entity) {
         // A request completed on the way was notified by that save.
         let mut notified = false;
         match self.send_to_radarr(e).await {
@@ -205,76 +239,153 @@ impl Lc {
         }
     }
 
-    /// What follows the insert of a new request: the entity's
-    /// `@AfterInsert` listeners (`notifyNewRequest`,
-    /// `autoapprovalNotification`), then the subscriber's `afterInsert`
-    /// (`sendToRadarr`, `sendToSonarr`, `updateParentStatus`). A nested
-    /// save (`COMPLETED`, `FAILED`) runs the update hooks as usual.
-    pub async fn after_insert(&self, e: &mut Entity) {
-        if e.row.status == PENDING {
-            if let Some(media) = e.media.clone() {
-                self.send_request_notification(e, media.clone(), Kind::MediaPending);
-                if e.row.is_auto_request {
-                    self.send_request_notification(e, media, Kind::MediaAutoRequested);
+    /// What follows the insert of new requests, all of one press of the
+    /// button: the entity's `@AfterInsert` listeners (`notifyNewRequest`,
+    /// `autoapprovalNotification`), once for all of them, then for each the
+    /// subscriber's `afterInsert` (`sendToRadarr`, `sendToSonarr`,
+    /// `updateParentStatus`). A nested save (`COMPLETED`, `FAILED`) runs the
+    /// update hooks as usual.
+    pub async fn after_insert(&self, group: &mut [Entity]) {
+        let pending: Vec<&Entity> = group.iter().filter(|e| e.row.status == PENDING).collect();
+        if let Some(first) = pending.first() {
+            if first.media.is_some() {
+                self.notify_together(&pending, Kind::MediaPending);
+                if first.row.is_auto_request {
+                    self.notify_together(&pending, Kind::MediaAutoRequested);
                 }
             } else {
                 tracing::error!("Media data not found");
             }
         }
-        if e.row.status == APPROVED {
-            self.notify_approved_or_declined(e, true);
-        }
-        let mut sent = self.send_to_radarr(e).await;
-        if sent.is_ok() {
-            sent = self.send_to_sonarr(e).await;
-        }
-        if let Err(err) = sent {
-            tracing::error!("Error while sending to *arr in afterInsert subscriber: {err:#}");
-        }
-        if let Err(err) = self.update_parent_status(e).await {
-            tracing::error!(
-                "Error while updating parent status in afterInsert subscriber: {err:#}"
-            );
+        self.notify_approved_or_declined(&group.iter().collect::<Vec<_>>(), true);
+        for e in group {
+            let mut sent = self.send_to_radarr(e).await;
+            if sent.is_ok() {
+                sent = self.send_to_sonarr(e).await;
+            }
+            if let Err(err) = sent {
+                tracing::error!("Error while sending to *arr in afterInsert subscriber: {err:#}");
+            }
+            if let Err(err) = self.update_parent_status(e).await {
+                tracing::error!(
+                    "Error while updating parent status in afterInsert subscriber: {err:#}"
+                );
+            }
         }
     }
 
-    /// `notifyApprovedOrDeclined`.
-    fn notify_approved_or_declined(&self, e: &Entity, auto_approved: bool) {
-        if e.row.status != APPROVED && e.row.status != DECLINED {
-            return;
+    /// `notifyApprovedOrDeclined`, once for requests decided together. One
+    /// whose copy is already available is told so on its own.
+    fn notify_approved_or_declined(&self, group: &[&Entity], auto_approved: bool) {
+        let mut decided: Vec<&Entity> = Vec::new();
+        for e in group {
+            if e.row.status != APPROVED && e.row.status != DECLINED {
+                continue;
+            }
+            let Some(media) = &e.media else {
+                tracing::error!("Media data not found");
+                continue;
+            };
+            if e.row.status == APPROVED && copy_available(media, &e.row) {
+                self.send_request_notification(e, media.clone(), Kind::MediaAvailable);
+            } else {
+                decided.push(e);
+            }
         }
-        let Some(media) = e.media.clone() else {
-            tracing::error!("Media data not found");
+        let Some(first) = decided.first() else {
             return;
         };
-        if e.row.status == APPROVED && status_of(&media, e.key_4k()) == M_AVAILABLE {
-            self.send_request_notification(e, media, Kind::MediaAvailable);
+        let approved = first.row.status == APPROVED;
+        self.notify_together(
+            &decided,
+            match (approved, auto_approved) {
+                (true, true) => Kind::MediaAutoApproved,
+                (true, false) => Kind::MediaApproved,
+                (false, _) => Kind::MediaDeclined,
+            },
+        );
+        if approved && auto_approved && first.row.is_auto_request {
+            self.notify_together(&decided, Kind::MediaAutoRequested);
+        }
+    }
+
+    /// One notification about requests one press made: the first, naming
+    /// every copy and with the seasons asked for in any of them.
+    fn notify_together(&self, group: &[&Entity], kind: Kind) {
+        let Some(first) = group.first() else {
             return;
-        }
-        let kind = match (e.row.status, auto_approved) {
-            (APPROVED, true) => Kind::MediaAutoApproved,
-            (APPROVED, false) => Kind::MediaApproved,
-            _ => Kind::MediaDeclined,
         };
-        self.send_request_notification(e, media.clone(), kind);
-        if e.row.status == APPROVED && auto_approved && e.row.is_auto_request {
-            self.send_request_notification(e, media, Kind::MediaAutoRequested);
+        let Some(media) = first.media.clone() else {
+            return;
+        };
+        let mut told = (*first).clone();
+        for season in group.iter().skip(1).flat_map(|e| &e.row.seasons) {
+            let seasons = &mut told.row.seasons;
+            if !seasons
+                .iter()
+                .any(|s| s.season_number == season.season_number)
+            {
+                seasons.push(season.clone());
+                seasons.sort_by_key(|s| s.season_number);
+            }
         }
+        self.spawn_notification(told, self.version_names(group), media, kind);
+    }
+
+    /// What a notification calls the copies of these requests: nothing for
+    /// a standard or 4K one alone, `Standard + Dub` for several.
+    fn version_names(&self, group: &[&Entity]) -> Option<String> {
+        if let [only] = group {
+            return self.service_label(only);
+        }
+        let names: Vec<String> = group
+            .iter()
+            .map(|e| {
+                self.service_label(e)
+                    .unwrap_or_else(|| String::from("Standard"))
+            })
+            .collect();
+        (!names.is_empty()).then(|| names.join(" + "))
+    }
+
+    /// What notifications call the labelled server a service request is
+    /// for; `None` for the other copies. One no longer configured is still
+    /// named, so that the text isn't taken for the default copy's.
+    fn service_label(&self, e: &Entity) -> Option<String> {
+        let Slot::Service(id) = e.row.slot() else {
+            return None;
+        };
+        serviceslot::label(&self.settings, &e.row.request_type, id).or_else(|| {
+            Some(if id == serviceslot::NO_SERVER {
+                String::from("unknown server")
+            } else {
+                format!("server {id}")
+            })
+        })
     }
 
     /// `MediaRequest.sendNotification`: in the background, as Node does not
     /// await it.
     pub fn send_request_notification(&self, e: &Entity, media: MediaRow, kind: Kind) {
+        self.spawn_notification(e.clone(), self.service_label(e), media, kind);
+    }
+
+    fn spawn_notification(&self, e: Entity, version: Option<String>, media: MediaRow, kind: Kind) {
         let lc = self.clone();
-        let e = e.clone();
         tokio::spawn(async move {
-            if let Err(err) = lc.request_notification(&e, media, kind).await {
+            if let Err(err) = lc.request_notification(&e, version, media, kind).await {
                 tracing::error!("Something went wrong sending media notification(s): {err:#}");
             }
         });
     }
 
-    async fn request_notification(&self, e: &Entity, media: MediaRow, kind: Kind) -> Result<()> {
+    async fn request_notification(
+        &self,
+        e: &Entity,
+        version: Option<String>,
+        media: MediaRow,
+        kind: Kind,
+    ) -> Result<()> {
         let four = if e.row.is4k { "4K " } else { "" };
         let media_type = if e.row.request_type == "movie" {
             "Movie"
@@ -323,7 +434,8 @@ impl Lc {
             | Kind::NewSeason
             | Kind::ReleaseDateChanged => (None, true, true),
         };
-        let info = e.info();
+        let info = e.info(version);
+        let event = event.map(|text| labelled_event(text, info.version.as_deref()));
         let notify_user = if notify_admin {
             None
         } else {
@@ -373,22 +485,25 @@ impl Lc {
         let Some(latest) = self.state.db.media_by_ids(&[media_id], true).await?.pop() else {
             return Ok(());
         };
-        if status_of(&latest, e.key_4k()) != M_AVAILABLE {
+        if latest.status_in(e.row.slot()) != M_AVAILABLE {
             return Ok(());
         }
         let tmdb_id = e.media.as_ref().map_or(latest.tmdb_id, |m| m.tmdb_id);
         let movie = self.state.tmdb.movie(tmdb_id, &self.main_locale()).await?;
-        let info = e.info();
+        let info = e.info(self.service_label(e));
         let mut payload = Payload {
-            event: Some(format!(
-                "{}Movie Request Now Available",
-                if e.row.is4k { "4K " } else { "" }
+            event: Some(labelled_event(
+                format!(
+                    "{}Movie Request Now Available",
+                    if e.row.is4k { "4K " } else { "" }
+                ),
+                info.version.as_deref(),
             )),
             notify_admin: false,
             notify_system: true,
             notify_user: Some(info.requested_by.clone()),
             request: Some(info),
-            watch_url: crate::media::media_url(&latest, &self.settings, e.row.is4k),
+            watch_url: self.watch_url(&latest, e),
             ..Payload::default()
         };
         fill_title(&mut payload, &movie, "title", "release_date");
@@ -402,6 +517,15 @@ impl Lc {
         Ok(())
     }
 
+    /// Where to watch what a request asked for. None for a service request:
+    /// the media server links of `media` open another copy.
+    fn watch_url(&self, media: &MediaRow, e: &Entity) -> Option<String> {
+        if matches!(e.row.slot(), Slot::Service(_)) {
+            return None;
+        }
+        crate::media::media_url(media, &self.settings, e.row.is4k)
+    }
+
     /// `notifyAvailableSeries`.
     async fn notify_available_series(&self, e: &Entity) -> Result<()> {
         let Some(media_id) = e.row.media_id else {
@@ -411,21 +535,24 @@ impl Lc {
             return Ok(());
         };
         let available: Vec<i64> = latest
-            .seasons
-            .iter()
-            .filter(|s| (if e.row.is4k { s.status4k } else { s.status }) == M_AVAILABLE)
-            .map(|s| s.season_number)
+            .seasons_in(e.row.slot())
+            .into_iter()
+            .filter(|(_, status)| *status == M_AVAILABLE)
+            .map(|(number, _)| number)
             .collect();
         if !series_ready(&e.row, &available) {
             return Ok(());
         }
         let tmdb_id = e.media.as_ref().map_or(latest.tmdb_id, |m| m.tmdb_id);
         let tv = self.state.tmdb.tv(tmdb_id, &self.main_locale()).await?;
-        let info = e.info();
+        let info = e.info(self.service_label(e));
         let mut payload = Payload {
-            event: Some(format!(
-                "{}Series Request Now Available",
-                if e.row.is4k { "4K " } else { "" }
+            event: Some(labelled_event(
+                format!(
+                    "{}Series Request Now Available",
+                    if e.row.is4k { "4K " } else { "" }
+                ),
+                info.version.as_deref(),
             )),
             notify_admin: false,
             notify_system: true,
@@ -434,7 +561,7 @@ impl Lc {
                 .chain(unavailable_extra(&e.row))
                 .collect(),
             request: Some(info),
-            watch_url: crate::media::media_url(&latest, &self.settings, e.row.is4k),
+            watch_url: self.watch_url(&latest, e),
             ..Payload::default()
         };
         fill_title(&mut payload, &tv, "name", "first_air_date");
@@ -456,7 +583,7 @@ impl Lc {
     /// The configured server for a request (see [`pick_server`]).
     fn pick_server(&self, section: &str, e: &Entity) -> Option<(Value, bool)> {
         let servers = self.settings.get(section).and_then(Value::as_array)?;
-        pick_server(servers, e.row.server_id, e.row.is4k, e.row.id)
+        pick_server(servers, e.row.server_id, e.row.slot(), e.row.id)
     }
 
     /// The TVDB id of a show TMDB has none for, from the request's Sonarr:
@@ -483,6 +610,20 @@ impl Lc {
                 None
             }
         }
+    }
+
+    /// Whether deleting the media row for the sake of `request` could take
+    /// something of a labelled server with it: its copy or its requests.
+    async fn beside_labelled(&self, request: &RequestRow, media: &MediaRow) -> Result<bool> {
+        if matches!(request.slot(), Slot::Service(_)) {
+            return Ok(true);
+        }
+        let servers = serviceslot::servers_in(self.settings.data(), "/sonarr");
+        if !servers.iter().any(serviceslot::opted_in) {
+            return Ok(false);
+        }
+        let requests = self.state.db.requests_of_media(media.id).await?;
+        Ok(!media.services.is_empty() || requests.iter().any(|r| r.is_service_request))
     }
 
     /// Keeps a TVDB id Sonarr's lookup found on the media row, as the Sonarr
@@ -553,11 +694,13 @@ impl Lc {
     /// `handleUnresolvedServer`: no Radarr or Sonarr server to send an
     /// approved request to. Without a server of its own the request waits
     /// for a default; when the server it names was deleted, it is completed
-    /// if its title is already available and failed otherwise. Whether it
-    /// was completed (and so notified).
+    /// if its title is already available and failed otherwise. A service
+    /// request never waits: no default server has its copy. Whether it was
+    /// completed (and so notified).
     async fn unresolved_server(&self, e: &mut Entity, service: &str) -> Result<bool> {
         let tier = if e.row.is4k { "4K " } else { "" };
-        if e.row.server_id.is_none_or(|id| id < 0) {
+        let service_request = matches!(e.row.slot(), Slot::Service(_));
+        if !service_request && e.row.server_id.is_none_or(|id| id < 0) {
             let section = if service == "Radarr" {
                 "/radarr"
             } else {
@@ -581,18 +724,11 @@ impl Lc {
         let Some(media) = self.state.db.media_by_ids(&[media_id], true).await?.pop() else {
             return Ok(false);
         };
-        let four = e.row.is4k;
         let tv = e.row.request_type == "tv";
         let available = if tv {
-            !e.row.seasons.is_empty()
-                && e.row.seasons.iter().all(|requested| {
-                    media.seasons.iter().any(|s| {
-                        s.season_number == requested.season_number
-                            && (if four { s.status4k } else { s.status }) == M_AVAILABLE
-                    })
-                })
+            seasons_available(&media, &e.row)
         } else {
-            status_of(&media, four) == M_AVAILABLE
+            copy_available(&media, &e.row)
         };
         if available {
             tracing::warn!("Media already exists, marking request as COMPLETED");
@@ -692,7 +828,7 @@ impl Lc {
             tracing::error!("Media data not found");
             return Ok(false);
         };
-        if status_of(&media, e.row.is4k) == M_AVAILABLE {
+        if copy_available(&media, &e.row) {
             tracing::warn!("Media already exists, marking request as COMPLETED");
             e.row.status = COMPLETED;
             self.save(e).await?;
@@ -759,8 +895,20 @@ impl Lc {
     }
 
     /// The `.then` of an add: the media row learns its server, id and slug.
+    /// For a service request that server's status row does, and the media
+    /// row, which describes another copy, stays as it is.
     async fn record_service(&self, e: &Entity, server: &Value, added: &Value) -> Result<()> {
         let media_id = e.row.media_id.context("Media data not found")?;
+        if let Slot::Service(id) = e.row.slot() {
+            let external = (
+                added.get("id").and_then(Value::as_i64),
+                added
+                    .get("titleSlug")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+            return await_copy(&self.state.db, &e.row, media_id, id, Some(external)).await;
+        }
         let suffix = if e.row.is4k { "4k" } else { "" };
         self.state
             .db
@@ -843,7 +991,7 @@ impl Lc {
             .as_ref()
             .is_some_and(|t| !t.is_empty())
             || !e.row.episodes.is_empty();
-        if status_of(&media, e.row.is4k) == M_AVAILABLE && !selection {
+        if copy_available(&media, &e.row) && !selection {
             tracing::warn!("Media already exists, marking request as COMPLETED");
             e.row.status = COMPLETED;
             for season in &mut e.row.seasons {
@@ -868,12 +1016,20 @@ impl Lc {
             tvdb_id
         } else {
             let found = self.tvdb_from_sonarr(e, media.tmdb_id).await;
+            // For a service request too: it names the title, whichever copy
+            // was asked for, and the scans find the series by it.
             if let Some(id) = found {
                 self.remember_tvdb_id(media_id, id).await;
             }
             found
         };
         let Some(tvdb_id) = tvdb_id else {
+            // The media row carries every copy's status and everyone's
+            // requests: where a labelled server is involved, only the
+            // request that can't be sent fails.
+            if self.beside_labelled(&e.row, &media).await? {
+                anyhow::bail!("TVDB ID not found");
+            }
             // Both removes run in the save's transaction in Node.
             let mut tx = Tx::begin(db).await?;
             tx.execute(
@@ -1103,19 +1259,73 @@ impl Lc {
                 .unwrap_or_else(|_| vec![number]);
             if season_left_out(&mapped, left_out) {
                 ids.push(season.id);
-                numbers.push(number.to_string());
+                numbers.push(number);
             }
         }
         if fail_season_rows(&self.state.db, &ids).await? == 0 {
             return Ok(());
         }
+        if let (Slot::Service(id), Some(media_id)) = (e.row.slot(), e.row.media_id) {
+            // The approval marked them processing; nothing will come.
+            let media = self.state.db.media_by_ids(&[media_id], false).await?.pop();
+            let row = media.as_ref().and_then(|m| m.service(id));
+            if let Some((sql, binds)) =
+                row.and_then(|row| serviceslot::release(media_id, row, Some(&numbers)))
+            {
+                self.state.db.execute(&sql, &binds).await?;
+            }
+        }
         tracing::warn!(
             "Season(s) {} of request {} have no episodes in the {order} episode order the series uses in Sonarr, so Sonarr can't download them; marked FAILED",
-            numbers.join(", "),
+            numbers
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
             e.row.id
         );
         Ok(())
     }
+}
+
+/// The status row of labelled server `server_id` starts waiting for what
+/// `row` requested there, with the title's id and slug on it (`external`)
+/// once that has it.
+///
+/// Only while the stored request is approved: declined, deleted or
+/// completed in the meantime, or its server deleted, nothing waits.
+async fn await_copy(
+    db: &Db,
+    row: &RequestRow,
+    media_id: i64,
+    server_id: i64,
+    external: Option<(Option<i64>, Option<String>)>,
+) -> Result<()> {
+    let mut tx = Tx::begin(db).await?;
+    let exec = &mut Exec::Tx(&mut tx);
+    mark_awaited(exec, row, media_id, server_id, external).await?;
+    tx.commit().await
+}
+
+/// [`await_copy`] in an open transaction.
+async fn mark_awaited(
+    exec: &mut Exec<'_>,
+    row: &RequestRow,
+    media_id: i64,
+    server_id: i64,
+    external: Option<(Option<i64>, Option<String>)>,
+) -> Result<()> {
+    let approved = exec
+        .scalar(
+            r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" = ?2"#,
+            &[Bind::Int(row.id), Bind::Int(APPROVED)],
+        )
+        .await?;
+    if approved == 0 {
+        return Ok(());
+    }
+    let seasons: Vec<i64> = row.seasons.iter().map(|s| s.season_number).collect();
+    serviceslot::mark_processing(exec, media_id, server_id, &seasons, external).await
 }
 
 /// Mark `FAILED` the season rows `ids` that are still `APPROVED`, in one
@@ -1217,18 +1427,35 @@ pub fn log_out_of_order(request_id: i64, order: &str, codes: &[String]) {
 }
 
 /// The writes of a save, in one transaction as `TypeORM`'s cascaded
-/// save runs them; whether the request row changed. Without
-/// `with_row` only the seasons and episodes are saved (their own
-/// repositories' `save`), leaving the request row as it is.
-async fn write_request(db: &Db, e: &mut Entity, with_row: bool) -> Result<bool> {
-    let Some(current) = db.request_by_id(e.row.id).await? else {
-        return Ok(false);
-    };
+/// save runs them, for requests decided together in the same one; which of
+/// the request rows changed. Without `with_row` only the seasons and
+/// episodes are saved (their own repositories' `save`), leaving the request
+/// rows as they are.
+async fn write_requests(db: &Db, group: &mut [Entity], with_row: bool) -> Result<Vec<bool>> {
+    let mut stored = Vec::with_capacity(group.len());
+    for e in &*group {
+        stored.push(db.request_by_id(e.row.id).await?);
+    }
+    let mut changed = Vec::with_capacity(group.len());
     let mut tx = Tx::begin(db).await?;
-    let row_changed = write_rows(&mut Exec::Tx(&mut tx), e, &current, with_row).await?;
+    for (e, current) in group.iter().zip(&stored) {
+        changed.push(match current {
+            Some(current) => write_rows(&mut Exec::Tx(&mut tx), e, current, with_row).await?,
+            None => false,
+        });
+    }
     tx.commit().await?;
-    reload_dates(db, e, with_row).await?;
-    Ok(row_changed)
+    for (e, current) in group.iter_mut().zip(&stored) {
+        if current.is_some() {
+            reload_dates(db, e, with_row).await?;
+        }
+    }
+    Ok(changed)
+}
+
+/// These entities to read only.
+fn as_shared<'a>(group: &'a [&mut Entity]) -> Vec<&'a Entity> {
+    group.iter().map(|e| &**e).collect()
 }
 
 /// The dates `TypeORM` reads back after a save.
@@ -1264,9 +1491,13 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
         tracing::error!("Media data not found");
         return Ok(());
     };
-    let four = e.row.is4k;
+    let slot = e.row.slot();
+    // The media row and its seasons describe the default and 4K copies; a
+    // service request only moves its own seasons and its server's row.
+    let shared = !matches!(slot, Slot::Service(_));
+    let four = slot == Slot::Uhd;
     let column = if four { "status4k" } else { "status" };
-    let current = status_of(&media, four);
+    let current = media.status_in(slot);
     let cascades = media.media_type == "tv" && matches!(e.row.status, DECLINED | APPROVED);
     let stored = if cascades {
         db.request_by_id(e.row.id).await?
@@ -1275,18 +1506,27 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
     };
     let mut tx = Tx::begin(db).await?;
     let exec = &mut Exec::Tx(&mut tx);
-    if e.row.status == APPROVED && !matches!(current, M_AVAILABLE | M_PARTIAL | M_PROCESSING) {
+    if let (Slot::Service(id), APPROVED) = (slot, e.row.status) {
+        mark_awaited(exec, &e.row, media_id, id, None).await?;
+    }
+    if shared
+        && e.row.status == APPROVED
+        && !matches!(current, M_AVAILABLE | M_PARTIAL | M_PROCESSING)
+    {
         set_media_status(exec, media_id, four, M_PROCESSING).await?;
     }
-    if media.media_type == "movie" && e.row.status == DECLINED && current != M_DELETED {
+    if shared && media.media_type == "movie" && e.row.status == DECLINED && current != M_DELETED {
         set_media_status(exec, media_id, four, M_UNKNOWN).await?;
     }
     if media.media_type == "tv" && e.row.status == DECLINED {
-        if current == M_PENDING {
+        if shared && current == M_PENDING {
             let others = exec
                 .scalar(
-                    r#"SELECT COUNT(*) FROM "media_request" WHERE "mediaId" = ?1 AND "status" = ?2 AND "is4k" = ?3 AND "id" != ?4"#,
-                    &[Bind::Int(media_id), Bind::Int(PENDING), Bind::Bool(four), Bind::Int(e.row.id)],
+                    &format!(
+                        r#"SELECT COUNT(*) FROM "media_request" r WHERE r."mediaId" = ?1 AND r."status" = ?2 AND {} AND r."id" != ?3"#,
+                        slot.sql("r")
+                    ),
+                    &[Bind::Int(media_id), Bind::Int(PENDING), Bind::Int(e.row.id)],
                 )
                 .await?;
             if others == 0 {
@@ -1299,12 +1539,15 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
                 .seasons
                 .iter()
                 .find(|s| s.season_number == season.season_number);
-            if let Some(actual) = actual {
-                if (if four { actual.status4k } else { actual.status }) == M_PENDING {
+            if let Some(actual) = actual.filter(|_| shared) {
+                if media.season_status_in(slot, season.season_number) == Some(M_PENDING) {
                     let others = exec
                         .scalar(
-                            r#"SELECT COUNT(DISTINCT r."id") FROM "media_request" r LEFT JOIN "season_request" s ON s."requestId" = r."id" WHERE r."mediaId" = ?1 AND r."id" != ?2 AND r."is4k" = ?3 AND r."status" NOT IN (3, 5) AND s."seasonNumber" = ?4"#,
-                            &[Bind::Int(media_id), Bind::Int(e.row.id), Bind::Bool(four), Bind::Int(season.season_number)],
+                            &format!(
+                                r#"SELECT COUNT(DISTINCT r."id") FROM "media_request" r LEFT JOIN "season_request" s ON s."requestId" = r."id" WHERE r."mediaId" = ?1 AND r."id" != ?2 AND {} AND r."status" NOT IN (3, 5) AND s."seasonNumber" = ?3"#,
+                                slot.sql("r")
+                            ),
+                            &[Bind::Int(media_id), Bind::Int(e.row.id), Bind::Int(season.season_number)],
                         )
                         .await?;
                     if others == 0 {
@@ -1344,7 +1587,9 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
 ///
 /// The media's status in that quality falls back when no active request
 /// is left (`DELETED` when one had completed), and seasons only this
-/// request asked for go back to `UNKNOWN`.
+/// request asked for go back to `UNKNOWN`. A service request leaves the
+/// media and its seasons as they are, and doesn't count for the others:
+/// only its server's status row stops waiting for what it asked for.
 ///
 /// Node runs the hook inside `remove`'s transaction, so this only reads
 /// (before that transaction opens, leaving out the requests the remove
@@ -1360,27 +1605,47 @@ pub async fn after_remove(
     removed: &[i64],
 ) -> Result<Vec<(String, Vec<Bind>)>> {
     let media_id = e.row.media_id.context("Media data not found")?;
+    let slot = e.row.slot();
     let media = db
         .media_by_ids(&[media_id], true)
         .await?
         .pop()
         .context("Media data not found")?;
-    let mut requests = db.requests_of_media(media_id).await?;
-    requests.retain(|r| r.id != e.row.id && !removed.contains(&r.id));
+    let (going, requests): (Vec<_>, Vec<_>) = db
+        .requests_of_media(media_id)
+        .await?
+        .into_iter()
+        .partition(|r| r.id == e.row.id || removed.contains(&r.id));
     let active = |r: &RequestRow| r.status != COMPLETED && r.status != DECLINED;
-    let fallback = |four_k: bool, current: i64| -> Option<i64> {
-        let has_active = requests.iter().any(|r| r.is4k == four_k && active(r));
+    if let Slot::Service(id) = slot {
+        // Requests deleted together each get this same statement: worked
+        // out one by one, the last would bring the others' seasons back.
+        let of_slot = |list: &[RequestRow], only_active: bool| -> Vec<RequestRow> {
+            list.iter()
+                .filter(|r| r.slot() == slot && (!only_active || active(r)))
+                .cloned()
+                .collect()
+        };
+        let left = of_slot(&requests, true);
+        let released = media
+            .service(id)
+            .and_then(|row| released_copy(&media, row, &of_slot(&going, false), &left));
+        return Ok(released.into_iter().collect());
+    }
+    let fallback = |slot: Slot| -> Option<i64> {
+        let current = media.status_in(slot);
+        let has_active = requests.iter().any(|r| r.slot() == slot && active(r));
         if has_active || current == M_AVAILABLE || current == M_PARTIAL {
             return None;
         }
         let had_completed = requests
             .iter()
-            .any(|r| r.is4k == four_k && r.status == COMPLETED);
-        Some(if had_completed { M_DELETED } else { M_UNKNOWN })
+            .any(|r| r.slot() == slot && r.status == COMPLETED);
+        Some(if had_completed { M_DELETED } else { M_UNKNOWN }).filter(|s| *s != current)
     };
     let mut writes = Vec::new();
-    let status = fallback(false, media.status).filter(|s| *s != media.status);
-    let status4k = fallback(true, media.status4k).filter(|s| *s != media.status4k);
+    let status = fallback(Slot::Standard);
+    let status4k = fallback(Slot::Uhd);
     if status.is_some() || status4k.is_some() {
         writes.push((
             String::from(
@@ -1390,7 +1655,7 @@ pub async fn after_remove(
         ));
     }
     if media.media_type == "tv" {
-        let four = e.row.is4k;
+        let four = slot == Slot::Uhd;
         let numbers: Vec<i64> = e
             .row
             .seasons
@@ -1400,7 +1665,7 @@ pub async fn after_remove(
             .collect();
         let still_active: Vec<i64> = requests
             .iter()
-            .filter(|r| r.is4k == four && active(r))
+            .filter(|r| r.slot() == slot && active(r))
             .flat_map(|r| {
                 r.seasons
                     .iter()
@@ -1423,6 +1688,32 @@ pub async fn after_remove(
         }
     }
     Ok(writes)
+}
+
+/// The statement that resets the status `row` of a labelled server's copy
+/// once the requests `going` are deleted, `left` being the active ones that
+/// stay: a movie nobody else asks for, and the seasons only they held.
+fn released_copy(
+    media: &MediaRow,
+    row: &ServiceStatusRow,
+    going: &[RequestRow],
+    left: &[RequestRow],
+) -> Option<(String, Vec<Bind>)> {
+    if media.media_type != "tv" {
+        return left
+            .is_empty()
+            .then(|| serviceslot::release(media.id, row, None))?;
+    }
+    let numbers = |requests: &[RequestRow]| -> Vec<i64> {
+        requests
+            .iter()
+            .flat_map(|r| r.seasons.iter().map(|s| s.season_number))
+            .collect()
+    };
+    let still = numbers(left);
+    let mut gone = numbers(going);
+    gone.retain(|n| !still.contains(n));
+    serviceslot::release(media.id, row, Some(&gone))
 }
 
 /// The statements of a request save against the row as stored
@@ -1527,6 +1818,15 @@ pub(crate) fn sanitize_display_name(name: &str) -> String {
         collapsed.push(c);
     }
     collapsed.trim_matches('-').to_owned()
+}
+
+/// An event's text, naming the copies its request is for:
+/// `Movie Request Approved (Dub)`.
+fn labelled_event(text: String, label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("{text} ({label})"),
+        None => text,
+    }
 }
 
 /// The subject, message and poster of a request notification.
@@ -1717,17 +2017,25 @@ fn requested_extra(row: &RequestRow) -> (String, String) {
 }
 
 /// The configured server for a request: the default for its quality, or
-/// the request's override when that is a server of the same quality.
+/// the request's override when that is a server of the same quality. A
+/// labelled server only takes the requests for its own copy, and those go
+/// nowhere else.
 /// The flag says whether the request's own root folder, profiles and tags
 /// apply: an override id that isn't a server of this quality falls back to
 /// the default server and its settings.
 fn pick_server(
     servers: &[Value],
     server_id: Option<i64>,
-    is4k: bool,
+    slot: Slot,
     request_id: i64,
 ) -> Option<(Value, bool)> {
-    let same_quality = |s: &Value| s.get("is4k").and_then(Value::as_bool) == Some(is4k);
+    if let Slot::Service(id) = slot {
+        return serviceslot::labelled(servers, id).map(|s| (s.clone(), true));
+    }
+    let is4k = slot == Slot::Uhd;
+    let same_quality = |s: &Value| {
+        s.get("is4k").and_then(Value::as_bool) == Some(is4k) && !serviceslot::opted_in(s)
+    };
     let default = servers
         .iter()
         .find(|s| truthy(s.get("isDefault")) && same_quality(s))
@@ -1752,6 +2060,9 @@ fn pick_server(
 }
 
 #[cfg(test)]
+mod servicetests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1766,27 +2077,60 @@ mod tests {
             picked.map(|(s, overrides)| (s.get("id").and_then(Value::as_i64), overrides))
         };
         assert_eq!(
-            id(pick_server(&servers, None, false, 1)),
+            id(pick_server(&servers, None, Slot::Standard, 1)),
             Some((Some(0), true))
         );
         assert_eq!(
-            id(pick_server(&servers, None, true, 1)),
+            id(pick_server(&servers, None, Slot::Uhd, 1)),
             Some((Some(2), true))
         );
         assert_eq!(
-            id(pick_server(&servers, Some(1), false, 1)),
+            id(pick_server(&servers, Some(1), Slot::Standard, 1)),
             Some((Some(1), true)),
             "an override of the same quality"
         );
         assert_eq!(
-            id(pick_server(&servers, Some(1), true, 1)),
+            id(pick_server(&servers, Some(1), Slot::Uhd, 1)),
             Some((Some(2), false)),
             "a non-4K server for a 4K request falls back without the overrides"
         );
         assert_eq!(
-            id(pick_server(&servers, Some(9), false, 1)),
+            id(pick_server(&servers, Some(9), Slot::Standard, 1)),
             Some((Some(0), false)),
             "an unknown server falls back without the overrides"
+        );
+    }
+
+    #[test]
+    fn labelled_servers_only_take_their_own_requests() {
+        let servers = vec![
+            serde_json::json!({"id": 0, "isDefault": true, "is4k": false}),
+            serde_json::json!({"id": 1, "isDefault": false, "is4k": false, "buttonLabel": "Dub"}),
+            serde_json::json!({"id": 2, "isDefault": false, "is4k": false}),
+        ];
+        let id = |server_id, slot| {
+            pick_server(&servers, server_id, slot, 1)
+                .map(|(s, overrides)| (s.get("id").and_then(Value::as_i64), overrides))
+        };
+        assert_eq!(
+            id(Some(1), Slot::Service(1)),
+            Some((Some(1), true)),
+            "a service request goes to its server"
+        );
+        assert_eq!(
+            id(Some(9), Slot::Service(9)),
+            None,
+            "a deleted server: nowhere, not the default"
+        );
+        assert_eq!(
+            id(Some(2), Slot::Service(2)),
+            None,
+            "nor to a server without a label"
+        );
+        assert_eq!(
+            id(Some(1), Slot::Standard),
+            Some((Some(0), false)),
+            "a standard request naming it goes to the default"
         );
     }
 
@@ -2126,14 +2470,17 @@ mod tests {
             season.status = APPROVED;
         }
         assert!(
-            write_request(db, &mut e, true).await.is_err(),
+            write_requests(db, std::slice::from_mut(&mut e), true)
+                .await
+                .is_err(),
             "the season update fails"
         );
         let status = r#"SELECT "status" FROM "media_request" WHERE "id" = 1"#;
         assert_eq!(ints(db, status).await?, [PENDING], "the row rolled back");
 
         scratch::run(db, &[r#"DROP TRIGGER "refuse_season""#]).await?;
-        assert!(write_request(db, &mut e, true).await?, "the row changed");
+        let changed = write_requests(db, std::slice::from_mut(&mut e), true).await?;
+        assert_eq!(changed, [true], "the row changed");
         assert_eq!(ints(db, status).await?, [APPROVED], "saved");
         let seasons = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
         assert_eq!(ints(db, seasons).await?, [APPROVED], "with its season");
@@ -2172,6 +2519,112 @@ mod tests {
         assert_eq!(ints(db, season).await?, [M_UNKNOWN], "season updated");
         let requested = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
         assert_eq!(ints(db, requested).await?, [DECLINED], "declined");
+        Ok(())
+    }
+
+    /// Every column of the media rows and their seasons.
+    async fn media_rows(db: &Db) -> Result<Vec<serde_json::Map<String, Value>>> {
+        let mut rows = db
+            .rows(r#"SELECT * FROM "media" ORDER BY "id""#, &[])
+            .await?;
+        rows.extend(
+            db.rows(r#"SELECT * FROM "season" ORDER BY "id""#, &[])
+                .await?,
+        );
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn a_service_request_never_moves_the_media_row() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-service").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId") VALUES (2, 'movie', 603)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (3, 1, 'movie', 2, 1, true, 1)"#,
+                // An old date, so any write to a row shows.
+                r#"UPDATE "media" SET "updatedAt" = '2020-01-01 00:00:00'"#,
+                r#"UPDATE "season" SET "updatedAt" = '2020-01-01 00:00:00'"#,
+            ],
+        )
+        .await?;
+        for status in M_UNKNOWN..=M_DELETED {
+            for sql in [
+                format!(r#"UPDATE "media" SET "status" = {status}, "status4k" = {status}"#),
+                format!(r#"UPDATE "season" SET "status" = {status}, "status4k" = {status}"#),
+            ] {
+                db.execute(&sql, &[]).await?;
+            }
+            let before = media_rows(db).await?;
+            for id in [2, 3] {
+                for decision in [APPROVED, DECLINED] {
+                    let mut e = Entity {
+                        row: db.request_by_id(id).await?.context("the request")?,
+                        media: None,
+                        requested_by: None,
+                        modified_by: None,
+                    };
+                    e.row.status = decision;
+                    update_parent_status(db, &mut e).await?;
+                    assert!(
+                        e.row.seasons.iter().all(|s| s.status == decision),
+                        "its own seasons follow the decision"
+                    );
+                    assert!(
+                        after_remove(db, &e, &[id]).await?.is_empty(),
+                        "deleting it writes nothing"
+                    );
+                }
+            }
+            assert_eq!(media_rows(db).await?, before, "untouched at {status}");
+        }
+        let seasons = r#"SELECT "status" FROM "season_request" ORDER BY "requestId""#;
+        assert_eq!(
+            ints(db, seasons).await?,
+            [PENDING, DECLINED],
+            "only the service request's season was saved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_service_request_doesnt_hold_the_default_status() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-service-open").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        // Declining the standard request: both COUNTs leave request 2 out.
+        let mut e = entity(db).await?;
+        e.row.status = DECLINED;
+        update_parent_status(db, &mut e).await?;
+        let statuses = r#"SELECT "status" FROM "media" UNION ALL SELECT "status" FROM "season""#;
+        assert_eq!(
+            ints(db, statuses).await?,
+            [M_UNKNOWN, M_UNKNOWN],
+            "the title and its season fall back"
+        );
+
+        // A completed service request isn't a copy the default server had.
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media" SET "status" = 2"#,
+                r#"UPDATE "season" SET "status" = 2"#,
+                r#"UPDATE "media_request" SET "status" = 5 WHERE "id" = 2"#,
+            ],
+        )
+        .await?;
+        for (sql, binds) in after_remove(db, &e, &[1]).await? {
+            db.execute(&sql, &binds).await?;
+        }
+        assert_eq!(
+            ints(db, statuses).await?,
+            [M_UNKNOWN, M_UNKNOWN],
+            "unknown, not deleted"
+        );
         Ok(())
     }
 }

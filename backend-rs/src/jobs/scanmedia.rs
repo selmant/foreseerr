@@ -16,6 +16,7 @@ use crate::clock::Utc;
 use crate::db::{Bind, Db, MediaRow, RequestRow, SeasonRow};
 use crate::lifecycle::{Lc, APPROVED, COMPLETED, DECLINED};
 use crate::routes::mediasave::{self, FreshSeason, MediaEdit};
+use crate::serviceslot::Slot;
 
 /// The status resets an *arr scan leaves for the end of its run, when it
 /// can answer for every server and not just the one it was scanning.
@@ -945,7 +946,8 @@ impl Scan<'_> {
     }
 
     /// The ids of the media's approved requests of one quality, as the
-    /// `requests` relation holds them when the title is loaded.
+    /// `requests` relation holds them when the title is loaded; not those
+    /// for a labelled server's copy.
     ///
     /// # Errors
     ///
@@ -956,8 +958,11 @@ impl Scan<'_> {
             .state
             .db
             .rows(
-                r#"SELECT CAST(r."id" AS BIGINT) AS "id" FROM "media_request" r WHERE r."mediaId" = ?1 AND r."is4k" = ?2 AND r."status" = ?3 ORDER BY r."id" ASC"#,
-                &[Bind::Int(media_id), Bind::Bool(four_k), Bind::Int(APPROVED)],
+                &format!(
+                    r#"SELECT CAST(r."id" AS BIGINT) AS "id" FROM "media_request" r WHERE r."mediaId" = ?1 AND {} AND r."status" = ?2 ORDER BY r."id" ASC"#,
+                    Slot::quality(four_k).sql("r")
+                ),
+                &[Bind::Int(media_id), Bind::Int(APPROVED)],
             )
             .await?;
         Ok(rows
@@ -1106,9 +1111,29 @@ impl Scan<'_> {
             .requests_of_media(media_id)
             .await?
             .into_iter()
-            .filter(|r| r.is4k == four_k && r.status == APPROVED)
+            .filter(|r| r.slot() == Slot::quality(four_k) && r.status == APPROVED)
             .collect();
         let plan = plan_season_resets(&requests, &gone, title_unknown);
+        self.trim_requests(media.tmdb_id, &plan).await?;
+        if reset {
+            save_existing(self, media, after.clone(), Vec::new()).await?;
+        }
+        self.decline_requests(
+            &after,
+            &plan.decline,
+            "after Sonarr stopped pursuing its requested seasons",
+        )
+        .await
+    }
+
+    /// Take the abandoned seasons out of the requests that keep others
+    /// ([`SeasonResetPlan::trim`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails on database errors.
+    pub async fn trim_requests(&self, tmdb_id: i64, plan: &SeasonResetPlan) -> Result<()> {
+        let db = &self.job.state.db;
         let lc = lc_of(self);
         for (request_id, removed, kept, completed) in &plan.trim {
             for season_request in removed {
@@ -1126,7 +1151,7 @@ impl Scan<'_> {
             self.info(&format!(
                 "Removed {} season(s) from series request {request_id} for {} after Sonarr stopped pursuing them.",
                 removed.len(),
-                media.tmdb_id
+                tmdb_id
             ));
             // Nothing else would complete it: the media row may not change.
             if *completed {
@@ -1136,15 +1161,7 @@ impl Scan<'_> {
                 }
             }
         }
-        if reset {
-            save_existing(self, media, after.clone(), Vec::new()).await?;
-        }
-        self.decline_requests(
-            &after,
-            &plan.decline,
-            "after Sonarr stopped pursuing its requested seasons",
-        )
-        .await
+        Ok(())
     }
 }
 
@@ -1681,6 +1698,73 @@ mod tests {
             garbled.plex_rating_keys, None,
             "anything else reads as NULL"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resets_leave_service_requests_alone() -> Result<()> {
+        let scratch = scratch::sqlite("scanmedia-service").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media" SET "status" = 3"#,
+                r#"UPDATE "season" SET "status" = 3"#,
+                r#"UPDATE "media_request" SET "status" = 2"#,
+                r#"UPDATE "season_request" SET "status" = 2"#,
+            ],
+        )
+        .await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-scanmedia-service-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let job = crate::jobs::JobCtx::new(
+            Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?),
+            Arc::new(crate::settings::Settings::from_file_value(
+                serde_json::json!({}),
+                None,
+            )?),
+        );
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            1399,
+            "en",
+            serde_json::json!({"name": "Show", "first_air_date": "2011-04-17"}),
+        );
+        let _alone = crate::jobs::scanbase::ARR_SCANS.lock().await;
+        let scan = Scan::start(&job, &crate::jobs::arrscan::SONARR);
+        assert_eq!(
+            scan.approved_requests(1, false).await?,
+            [1],
+            "the default copy's request"
+        );
+        assert!(scan.approved_requests(1, true).await?.is_empty(), "no 4K");
+
+        crate::sync::lock(&scan.resets)
+            .seasons
+            .insert((1, false), (BTreeSet::from([1]), Vec::new()));
+        scan.resolve_resets(&|_, _, _| true).await?;
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
+            [DECLINED, APPROVED],
+            "the default server gave up on its copy only"
+        );
+        assert_eq!(
+            scratch::ints(
+                db,
+                r#"SELECT "status" FROM "season_request" ORDER BY "requestId""#
+            )
+            .await?,
+            [DECLINED, APPROVED],
+            "and so on the season"
+        );
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

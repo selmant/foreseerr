@@ -748,4 +748,22 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         name: "AddMediaPlexRatingKeys1794666034616",
         queries: &["ALTER TABLE \"media\" ADD \"plexRatingKeys\" text"],
     },
+    Migration {
+        timestamp: 1_798_300_000_000,
+        name: "AddPerServiceRequests1798300000000",
+        queries: &[
+            "ALTER TABLE \"media_request\" ADD \"isServiceRequest\" boolean NOT NULL DEFAULT false",
+            "CREATE TABLE \"media_service_status\" (\"id\" SERIAL NOT NULL, \"serviceId\" integer NOT NULL, \"status\" integer NOT NULL DEFAULT 1, \"externalServiceId\" integer, \"externalServiceSlug\" character varying, \"seasonStatuses\" text, \"createdAt\" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), \"updatedAt\" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(), \"mediaId\" integer NOT NULL, CONSTRAINT \"PK_media_service_status\" PRIMARY KEY (\"id\"), CONSTRAINT \"FK_media_service_status_media\" FOREIGN KEY (\"mediaId\") REFERENCES \"media\"(\"id\") ON DELETE CASCADE)",
+            "CREATE UNIQUE INDEX \"UQ_media_service_status\" ON \"media_service_status\" (\"mediaId\", \"serviceId\")",
+        ],
+    },
+    Migration {
+        timestamp: 1_798_400_000_000,
+        name: "AddRequestTargets1798400000000",
+        queries: &[
+            "ALTER TABLE \"user\" ADD \"requestTargets\" text",
+            "ALTER TABLE \"media_request\" ADD \"requestGroup\" character varying",
+            "CREATE INDEX \"IDX_media_request_requestGroup\" ON \"media_request\" (\"requestGroup\")",
+        ],
+    },
 ];

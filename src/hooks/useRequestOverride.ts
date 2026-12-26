@@ -29,8 +29,12 @@ const useRequestOverride = (request: MediaRequest): OverrideStatus => {
     return {};
   }
 
-  const defaultServer = allServers.find(
-    (server) => server.is4k === request.is4k && server.isDefault
+  // A labelled server's request always goes there, so only its own defaults
+  // can be overridden.
+  const defaultServer = allServers.find((server) =>
+    request.isServiceRequest
+      ? server.id === request.serverId
+      : server.is4k === request.is4k && server.isDefault
   );
 
   const activeServer = allServers.find(

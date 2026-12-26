@@ -37,6 +37,27 @@ Users can override the [global display language](/using-seerr/settings/general#d
 
 Users can override the [global filter settings](/using-seerr/settings/general#discover-region-discover-language--streaming-region) to suit their own preferences.
 
+### Send Requests To
+
+Shown to users with the **Manage Users** permission once a Radarr or Sonarr server has a [version name](/using-seerr/settings/services#version-name-optional), separately for movies and series. Users cannot see or change it for themselves.
+
+Check **Override Default** and select the versions this user's requests are for. Without an override, the user follows [the default](/using-seerr/settings/users#send-requests-to). For example, with a server named `Dub`:
+
+| Selected         | The user's Request button                                           |
+| ---------------- | ------------------------------------------------------------------- |
+| Standard         | Works as without the server                                         |
+| Dub              | Asks for the dub only, and shows its status as the title's own      |
+| Standard and Dub | Asks for both, or for the one that is missing if the other is there |
+
+For a user with several versions, one press of the button:
+
+- counts once against the request limits.
+- is one entry in the request list. Approving, declining or editing it covers all of its versions, except that the server, quality profile and similar options are those of one version. Retrying and deleting are done per version.
+
+A user without the standard version can request whole seasons, but not single episodes or Watch Ahead. Watch links always open the standard version.
+
+These versions are also used for automatic requests from watchlists and for requests made on the user's behalf, unless a server is chosen in the request window. 4K requests are not affected.
+
 ### Movie Request Limit & Series Request Limit
 
 You can override the default settings and assign different request limits for specific users by checking the **Enable Override** box and selecting the desired request limit and time period.
