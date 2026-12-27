@@ -30,6 +30,9 @@ pub(super) async fn serve_path(
     }
     let segments = safe_segments(pathname)?;
     let file = segments.iter().fold(root.to_path_buf(), |p, s| p.join(s));
+    if !file.starts_with(root) {
+        return None;
+    }
     let meta = tokio::fs::metadata(&file).await.ok()?;
     if meta.is_dir() {
         if pathname.ends_with('/') {
@@ -110,7 +113,8 @@ fn error_json(parts: &Parts, status: u16, message: &str) -> Response<Body> {
 
 /// The decoded path segments send would join under the root, or `None`
 /// where it fails (malformed escapes, NUL, `..`) or ignores the file (a
-/// dotfile).
+/// dotfile). A segment with a colon is refused too: no built file has one,
+/// and joining one can replace the root on Windows.
 fn safe_segments(pathname: &str) -> Option<Vec<String>> {
     let decoded = percent_decode(pathname)?;
     if decoded.contains('\0') {
@@ -121,7 +125,7 @@ fn safe_segments(pathname: &str) -> Option<Vec<String>> {
         match segment {
             "" | "." => {}
             ".." => return None,
-            s if s.starts_with('.') => return None,
+            s if s.starts_with('.') || s.contains(':') => return None,
             s => out.push(s.to_owned()),
         }
     }
@@ -603,6 +607,9 @@ mod tests {
         assert_eq!(safe_segments("/a/%2e%2e/b"), None, "encoded traversal");
         assert_eq!(safe_segments("/.env"), None, "dotfile");
         assert_eq!(safe_segments("/%zz"), None, "malformed");
+        for path in ["/C:/a", "/c%3A/a", "/C:a", "/a/D:/b", "/C:%5Ca"] {
+            assert_eq!(safe_segments(path), None, "{path}");
+        }
         assert_eq!(
             safe_segments("/a/./b"),
             Some(vec![String::from("a"), String::from("b")]),
