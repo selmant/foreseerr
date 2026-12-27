@@ -300,6 +300,20 @@ fn expiry_column(expires_at: f64) -> Value {
 }
 
 impl TraktUser {
+    /// The columns of the pair this client holds now: reading the profile
+    /// may have refreshed the one the device code gave.
+    fn token_changes(&self) -> Changes {
+        let mut changes = Changes::default();
+        if let Some(token) = &self.access_token {
+            changes.set("traktAccessToken", Value::from(token.as_str()));
+        }
+        if let Some(token) = &self.refresh_token {
+            changes.set("traktRefreshToken", crate::tmdb::js_numbers(token.clone()));
+        }
+        changes.set("traktTokenExpiresAt", expiry_column(self.expires_at));
+        changes
+    }
+
     /// `refreshAccessToken()` without a `refreshTokens` hook.
     async fn refresh(&mut self, ctx: &Ready<'_>) -> Result<(), String> {
         if !truthy(self.refresh_token.as_ref()) {
@@ -672,16 +686,7 @@ async fn finish_trakt(
         Ok(None) => return Finish::Failed(String::from("User not found")),
         Err(e) => return Finish::Failed(format!("{e:#}")),
     };
-    let mut changes = Changes::default();
-    for (column, key) in [
-        ("traktAccessToken", "access_token"),
-        ("traktRefreshToken", "refresh_token"),
-    ] {
-        if let Some(value) = data.get(key) {
-            changes.set(column, crate::tmdb::js_numbers(value.clone()));
-        }
-    }
-    changes.set("traktTokenExpiresAt", expiry_column(expires_at));
+    let mut changes = user.token_changes();
     changes.set("traktUsername", username.clone());
     changes.set("traktUserId", Value::from(trakt_user_id));
     let saved = match changes.update_sql("user_settings", settings_id, false) {
@@ -1155,19 +1160,41 @@ mod tests {
     }
 
     #[test]
-    fn the_expiry_is_bound_as_an_integer() -> anyhow::Result<()> {
+    fn the_current_pair_is_saved_with_an_integer_expiry() -> anyhow::Result<()> {
         assert_eq!(expiry_column(1_798_329_600.0), json!(1_798_329_600));
         assert_eq!(expiry_column(f64::NAN), Value::Null, "unknown");
-        let mut changes = Changes::default();
-        changes.set("traktTokenExpiresAt", expiry_column(1_798_329_600.0));
-        let (_, binds) = changes
+        // The pair a refresh during the profile check left.
+        let user = TraktUser {
+            client_id: String::from("id"),
+            client_secret: String::new(),
+            access_token: Some(String::from("new-access")),
+            refresh_token: Some(json!("new-refresh")),
+            expires_at: 1_798_329_600.0,
+        };
+        let (sql, binds) = user
+            .token_changes()
             .update_sql("user_settings", 1, false)?
             .ok_or_else(|| anyhow::anyhow!("an update"))?;
+        for column in [
+            "traktAccessToken",
+            "traktRefreshToken",
+            "traktTokenExpiresAt",
+        ] {
+            assert!(sql.contains(column), "{column} in {sql}");
+        }
+        let texts: Vec<&str> = binds
+            .iter()
+            .filter_map(|b| match b {
+                Bind::Text(t) | Bind::OptText(Some(t)) => Some(t.as_str()),
+                Bind::Int(_) | Bind::OptInt(_) | Bind::OptText(None) | Bind::Bool(_) => None,
+            })
+            .collect();
+        assert_eq!(texts, ["new-access", "new-refresh"], "the current pair");
         assert!(
-            matches!(
-                binds.first(),
-                Some(Bind::Int(1_798_329_600) | Bind::OptInt(Some(1_798_329_600)))
-            ),
+            binds.iter().any(|b| matches!(
+                b,
+                Bind::Int(1_798_329_600) | Bind::OptInt(Some(1_798_329_600))
+            )),
             "Postgres refuses text for a bigint column: {binds:?}"
         );
         Ok(())
