@@ -417,14 +417,14 @@ struct Asked {
 
 /// One request for the copy the body names, when it names a server or asks
 /// for 4K; otherwise one per target of the user it is for.
-fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, Outcome> {
+fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, &'static str> {
     let as_sent = || Asked {
         bodies: vec![body.clone()],
         routed: false,
     };
     if !body.service {
         if names_labelled(&ctx.settings, body.section(), body.server_id) {
-            return Err(ctx.error(400, LABELLED_SERVER));
+            return Err(LABELLED_SERVER);
         }
         let servers = serviceslot::servers_in(ctx.settings.data(), body.section());
         if body.is4k || !servers.iter().any(serviceslot::opted_in) {
@@ -433,10 +433,10 @@ fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, Outc
     }
     if body.service {
         if body.episode_selection.is_some() {
-            return Err(ctx.error(400, SEASONS_ONLY));
+            return Err(SEASONS_ONLY);
         }
         if !names_labelled(&ctx.settings, body.section(), body.server_id) {
-            return Err(ctx.error(400, "serverId must be a server with a version name."));
+            return Err("serverId must be a server with a version name.");
         }
         return Ok(as_sent());
     }
@@ -457,7 +457,7 @@ fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, Outc
         return if targets.contains(&Slot::Standard) {
             Ok(as_sent())
         } else {
-            Err(ctx.error(400, SEASONS_ONLY))
+            Err(SEASONS_ONLY)
         };
     }
     Ok(Asked {
@@ -1182,7 +1182,7 @@ async fn look_up(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Loo
     let request_user = request_user(ctx, user, body, &actor).await?;
     // Refuses what no server takes before anyone is asked; `prepare` asks
     // again under the lock.
-    asked_for(ctx, body, &request_user)?;
+    asked_for(ctx, body, &request_user).map_err(|message| ctx.error(400, message))?;
     // A spent quota is refused without asking TMDB; `prepare` checks again
     // under the lock.
     checked_quota(ctx, user, body, &request_user).await?;
@@ -1219,7 +1219,8 @@ async fn prepare(
         resolved,
     } = found;
     let movie = body.media_type == "movie";
-    let Asked { bodies, routed } = asked_for(ctx, body, &request_user)?;
+    let Asked { bodies, routed } =
+        asked_for(ctx, body, &request_user).map_err(|message| ctx.error(400, message))?;
     let (quota, ignore_quota) = checked_quota(ctx, user, body, &request_user).await?;
     let anime = super::tv::is_anime(&details);
     let db = &ctx.state.db;
