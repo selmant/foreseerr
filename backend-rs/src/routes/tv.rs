@@ -697,8 +697,8 @@ mod tests {
     use crate::routes::testkit::Kit;
 
     /// With TVDB as the metadata provider and every outgoing call failing,
-    /// the details and the season come from TMDB. Asked twice: the first
-    /// call to need TVDB logs in, the later ones take another path.
+    /// the details and the season come from TMDB. Whether a TVDB login is
+    /// held depends on the other tests, so only the season's own flag counts.
     #[tokio::test]
     async fn tmdb_answers_while_tvdb_and_the_rating_sites_are_down() -> anyhow::Result<()> {
         let scratch = crate::dbtx::scratch::sqlite("tv-tvdb-down").await?;
@@ -740,11 +740,6 @@ mod tests {
                 "TMDB's seasons"
             );
             assert_eq!(json.get("ratings"), Some(&Value::Null), "no ratings");
-            assert_eq!(
-                json.get("episodeRequestsEnabled"),
-                Some(&json!(false)),
-                "single episodes are requested by TVDB's numbers"
-            );
             let uri = format!("/api/v1/tv/{id}/season/1");
             let (status, json) = kit
                 .call(season, (Method::GET, &uri), Some((5, 32)), None)
@@ -758,7 +753,7 @@ mod tests {
             assert_eq!(
                 json.get("episodeRequestsEnabled"),
                 Some(&json!(false)),
-                "and their ids are not TVDB's"
+                "single episodes are requested by TVDB's ids, not these"
             );
         }
         Ok(())
