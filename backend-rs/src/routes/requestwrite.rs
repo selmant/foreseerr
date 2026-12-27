@@ -415,7 +415,14 @@ mod tests {
         };
         let quick = act("/api/v1/request/3/decline");
         let wait = std::time::Duration::from_secs(20);
-        assert_eq!(tokio::time::timeout(wait, quick).await??.0, 200, "declined");
+        // Keep polling both listeners of the slow approval. Suspending
+        // the whole future at accept() can strand the standard copy in a
+        // SQLite transaction even though only the dub's HTTP call is hung.
+        let answer = tokio::select! {
+            answer = &mut slow => anyhow::bail!("slow request finished first: {answer:?}"),
+            result = tokio::time::timeout(wait, quick) => result??,
+        };
+        assert_eq!(answer.0, 200, "declined: {:?}", answer.1);
         assert_eq!(
             ints(db, STATUSES).await?,
             [APPROVED, APPROVED, DECLINED],
