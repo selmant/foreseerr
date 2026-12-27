@@ -849,6 +849,7 @@ mod tests {
             },
         });
         let h = harness("jellyfin-libraries", settings, &[ADMIN]).await?;
+        let _alone = crate::fakejellyfin::SCANS.lock().await;
         run_full(&h.job).await?;
         let found = r#"SELECT "status" FROM "media" WHERE "tmdbId" = 7001"#;
         assert_eq!(
