@@ -61,7 +61,11 @@ const M_BLOCKLISTED: i64 = 6;
 const M_DELETED: i64 = 7;
 
 /// `requestLock` and `mediaLock`: one request created or edited at a time.
-pub(super) static REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+///
+/// Held from reading the quotas and the title's requests to the commit, so
+/// two of them can't both claim the same title, season or quota. Never held
+/// while another server is asked: that would make everyone wait for it.
+pub static REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// This module's routes.
 pub(super) const ROUTES: &Table = &[("/api/v1/request", Method::POST, create)];
@@ -117,10 +121,6 @@ struct Body {
     seasons: Option<Seasons>,
     /// `is4k ?? false`.
     is4k: bool,
-    /// Whether `is4k` was sent: an undefined one matches no request in
-    /// Node's `request.is4k = :is4k` queries and `=== requestBody.is4k`
-    /// filters.
-    is4k_given: bool,
     server_id: Option<i64>,
     profile_id: Option<i64>,
     root_folder: Option<String>,
@@ -173,8 +173,8 @@ fn parse_body(body: &Map<String, Value>) -> Result<Body, super::Fallback> {
         Some(_) => return Err(String::from("ignoreQuota isn't a boolean").into()),
     };
     let is4k = match body.get("is4k") {
-        None => None,
-        Some(Value::Bool(b)) => Some(*b),
+        None => false,
+        Some(Value::Bool(b)) => *b,
         Some(_) => {
             return Err(String::from("is4k isn't a boolean; the validator's to check").into())
         }
@@ -185,8 +185,7 @@ fn parse_body(body: &Map<String, Value>) -> Result<Body, super::Fallback> {
             .ok_or_else(|| super::Fallback::status(400, "mediaId is required."))?,
         tvdb_id: body_int(body, "tvdbId")?,
         seasons,
-        is4k: is4k.unwrap_or(false),
-        is4k_given: is4k.is_some(),
+        is4k,
         server_id: body_int(body, "serverId")?,
         profile_id: body_int(body, "profileId")?,
         root_folder: opt_text(body, "rootFolder")?,
@@ -207,7 +206,6 @@ fn create<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let user = forward_on_err!(ctx.authenticated(0));
         let raw = forward_on_err!(body_object(ctx));
         let body = forward_on_err!(parse_body(raw));
-        let _guard = REQUEST_LOCK.lock().await;
         create_request(ctx, user, &body).await
     })
 }
@@ -219,7 +217,6 @@ pub(super) async fn create_auto_request(ctx: &Ready<'_>, raw: &Map<String, Value
     let user = forward_on_err!(ctx.authenticated(0));
     let mut body = forward_on_err!(parse_body(raw));
     body.is_auto_request = true;
-    let _guard = REQUEST_LOCK.lock().await;
     create_request(ctx, user, &body).await
 }
 
@@ -519,10 +516,6 @@ async fn same_title(
     tmdb_id: i64,
     body: &Body,
 ) -> Result<Vec<Map<String, Value>>, String> {
-    if !body.is4k_given {
-        // `request.is4k = NULL` matches nothing.
-        return Ok(Vec::new());
-    }
     ctx.state
         .db
         .rows(
@@ -542,11 +535,14 @@ async fn same_title(
 fn duplicate(rows: &[Map<String, Value>], body: &Body, user_id: i64) -> Option<&'static str> {
     let int = |r: &Map<String, Value>, k: &str| r.get(k).and_then(Value::as_i64);
     if body.media_type == "movie" {
-        if let Some(first) = rows.first() {
-            if !matches!(int(first, "status"), Some(DECLINED | COMPLETED)) {
-                tracing::warn!("Duplicate request for media blocked");
-                return Some("Request for this media already exists.");
-            }
+        // Any of them: an older finished request says nothing about a newer
+        // open one.
+        if rows
+            .iter()
+            .any(|r| !matches!(int(r, "status"), Some(DECLINED | COMPLETED)))
+        {
+            tracing::warn!("Duplicate request for media blocked");
+            return Some("Request for this media already exists.");
         }
     }
     let media_key = if body.is4k { "media4k" } else { "media" };
@@ -713,6 +709,16 @@ macro_rules! answer_on_err {
     };
 }
 
+/// What a request needs from other servers, fetched before the lock is
+/// taken. Nothing a request writes changes it.
+struct LookedUp {
+    actor: UserRel,
+    request_user: UserRel,
+    details: Value,
+    /// The episodes an `episodeSelection` stands for.
+    resolved: Option<Resolved>,
+}
+
 /// Everything `createRequest` decides before it writes.
 struct Prepared {
     actor: UserRel,
@@ -747,13 +753,14 @@ fn refused(ctx: &Ready<'_>, refused: Refused) -> Outcome {
 }
 
 /// The checks of an `episodeSelection` once TMDB answered, and the
-/// selection resolved unless it is a watch-ahead (that waits for the media
-/// row).
-async fn early_selection(
+/// selection resolved: a watch-ahead past what the requester played of the
+/// series in Jellyfin.
+async fn resolved_selection(
     ctx: &Ready<'_>,
     body: &Body,
     details: &Value,
-) -> Result<Option<(Selection, Option<Resolved>)>, Outcome> {
+    request_user: i64,
+) -> Result<Option<Resolved>, Outcome> {
     let Some(raw) = &body.episode_selection else {
         return Ok(None);
     };
@@ -770,15 +777,34 @@ async fn early_selection(
         ));
     }
     let selection = episodeselect::parse(raw).map_err(|r| refused(ctx, r))?;
-    if let Selection::WatchAhead(_) = selection {
-        return Ok(Some((selection, None)));
-    }
     let catalog = episodeselect::catalog(ctx, body.media_id)
         .await
         .map_err(|r| refused(ctx, r))?;
-    let resolved = episodeselect::resolve(selection, &catalog, specials(ctx), &HashSet::new())
-        .map_err(|r| refused(ctx, r))?;
-    Ok(Some((selection, Some(resolved))))
+    let played = if let Selection::WatchAhead(_) = selection {
+        let media = answer_on_err!(existing_media(ctx, body).await);
+        let series = media.as_ref().and_then(|m| {
+            if body.is4k {
+                m.jellyfin_media_id4k.as_deref()
+            } else {
+                m.jellyfin_media_id.as_deref()
+            }
+        });
+        episodeselect::played(ctx, request_user, series, &catalog).await
+    } else {
+        HashSet::new()
+    };
+    episodeselect::resolve(selection, &catalog, specials(ctx), &played)
+        .map(Some)
+        .map_err(|r| refused(ctx, r))
+}
+
+/// The media row of the requested title.
+async fn existing_media(ctx: &Ready<'_>, body: &Body) -> Result<Option<MediaRow>, String> {
+    ctx.state
+        .db
+        .media_by_tmdb(body.media_id, body.media_type)
+        .await
+        .map_err(|e| format!("database: {e:#}"))
 }
 
 /// `settings.main.enableSpecialEpisodes`.
@@ -796,7 +822,7 @@ fn episode_plan(
     resolved: Resolved,
 ) -> Result<EpisodePlan, Box<Outcome>> {
     let (plan, media_requests, tv_quota, ignore_quota) = p;
-    let active = episodeselect::active(media_requests, body.is4k_given.then_some(body.is4k));
+    let active = episodeselect::active(media_requests, body.is4k);
     let rolling = matches!(resolved.kind, "after" | "watchAhead");
     let existing_rolling = active.iter().find(|r| {
         matches!(
@@ -902,14 +928,32 @@ fn quota_checks(user: &CurrentUser, body: &Body, quota: Quota) -> Result<bool, &
     Ok(ignore_quota)
 }
 
-/// `createRequest` up to `persistPlan`: every check and decision.
-async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Prepared, Outcome> {
+/// The quota this request counts against, and whether it ignores it.
+async fn checked_quota(
+    ctx: &Ready<'_>,
+    user: &CurrentUser,
+    body: &Body,
+    request_user: &UserRel,
+) -> Result<(Quota, bool), Outcome> {
+    let (movie_quota, tv_quota) = answer_on_err!(quotas(ctx, request_user).await);
+    let quota = if body.media_type == "movie" {
+        movie_quota
+    } else {
+        tv_quota
+    };
+    let ignore_quota = quota_checks(user, body, quota).map_err(|m| ctx.error(403, m))?;
+    Ok((quota, ignore_quota))
+}
+
+/// The part of `createRequest` before the lock: who requests, and what
+/// TMDB, TVDB and Jellyfin say about the title.
+async fn look_up(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<LookedUp, Outcome> {
     let actor = answer_on_err!(current_user(ctx, user.id).await);
     let request_user = request_user(ctx, user, body, &actor).await?;
+    // A spent quota is refused without asking TMDB; `prepare` checks again
+    // under the lock.
+    checked_quota(ctx, user, body, &request_user).await?;
     let movie = body.media_type == "movie";
-    let (movie_quota, tv_quota) = answer_on_err!(quotas(ctx, &request_user).await);
-    let ignore_quota = quota_checks(user, body, if movie { movie_quota } else { tv_quota })
-        .map_err(|m| ctx.error(403, m))?;
     let locale = main_locale(ctx);
     let details = if movie {
         ctx.state.tmdb.movie(body.media_id, &locale).await
@@ -917,21 +961,36 @@ async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Pre
         ctx.state.tmdb.tv(body.media_id, &locale).await
     };
     let details = details.map_err(|e| episodeselect::tmdb_failed(ctx, movie, &e))?;
+    let resolved = resolved_selection(ctx, body, &details, request_user.0.id).await?;
+    Ok(LookedUp {
+        actor,
+        request_user,
+        details,
+        resolved,
+    })
+}
+
+/// `createRequest` up to `persistPlan`: every check and decision that reads
+/// what other requests hold. Runs under [`REQUEST_LOCK`], on the database
+/// alone.
+async fn prepare(
+    ctx: &Ready<'_>,
+    user: &CurrentUser,
+    body: &Body,
+    found: LookedUp,
+) -> Result<Prepared, Outcome> {
+    let LookedUp {
+        actor,
+        request_user,
+        details,
+        resolved,
+    } = found;
+    let movie = body.media_type == "movie";
+    let (quota, ignore_quota) = checked_quota(ctx, user, body, &request_user).await?;
     let anime = super::tv::is_anime(&details);
-    let early = early_selection(ctx, body, &details).await?;
     let db = &ctx.state.db;
-    let existing = answer_on_err!(db
-        .media_by_tmdb(body.media_id, body.media_type)
-        .await
-        .map_err(|e| format!("database: {e:#}")));
+    let existing = answer_on_err!(existing_media(ctx, body).await);
     let plan = media_plan(existing, body, &details).map_err(|m| ctx.error(403, m))?;
-    let resolved = match early {
-        Some((_, Some(resolved))) => Some(resolved),
-        Some((selection, None)) => {
-            Some(watch_ahead(ctx, body, &plan, selection, request_user.0.id).await?)
-        }
-        None => None,
-    };
     let rows = answer_on_err!(same_title(ctx, plan.tmdb_id, body).await);
     if let Some(message) = duplicate(&rows, body, request_user.0.id) {
         return Err(ctx.error(409, message));
@@ -964,7 +1023,7 @@ async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Pre
                 ctx,
                 (user, request_user.0.id),
                 body,
-                (&plan, &media_requests, tv_quota, ignore_quota),
+                (&plan, &media_requests, quota, ignore_quota),
                 resolved,
             )
             .map_err(|answer| *answer)?,
@@ -972,18 +1031,17 @@ async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Pre
         Vec::new()
     } else {
         let requested = answer_on_err!(requested_seasons(ctx, body, &details));
-        // `request.is4k === undefined` holds for no loaded request.
-        let compared: &[RequestRow] = if body.is4k_given {
-            &media_requests
-        } else {
-            &[]
-        };
-        let seasons = plan_seasons(&requested, plan.existing.as_ref(), compared, body.is4k);
+        let seasons = plan_seasons(
+            &requested,
+            plan.existing.as_ref(),
+            &media_requests,
+            body.is4k,
+        );
         if seasons.is_empty() {
             return Err(ctx.error(202, "No seasons available to request"));
         }
         let units = i64::try_from(seasons.len()).unwrap_or(i64::MAX);
-        if !ignore_quota && tv_quota.limit != 0 && units > tv_quota.remaining.unwrap_or(0) {
+        if !ignore_quota && quota.limit != 0 && units > quota.remaining.unwrap_or(0) {
             return Err(ctx.error(403, "Series Quota exceeded."));
         }
         seasons
@@ -1001,33 +1059,15 @@ async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Pre
     })
 }
 
-/// A watch-ahead selection resolved once the media row is known: past
-/// what the requester played of the series in Jellyfin.
-async fn watch_ahead(
-    ctx: &Ready<'_>,
-    body: &Body,
-    plan: &MediaPlan,
-    selection: Selection,
-    request_user: i64,
-) -> Result<Resolved, Outcome> {
-    let catalog = episodeselect::catalog(ctx, body.media_id)
-        .await
-        .map_err(|r| refused(ctx, r))?;
-    let series = plan.existing.as_ref().and_then(|m| {
-        if body.is4k {
-            m.jellyfin_media_id4k.as_deref()
-        } else {
-            m.jellyfin_media_id.as_deref()
-        }
-    });
-    let played = episodeselect::played(ctx, request_user, series, &catalog).await;
-    episodeselect::resolve(selection, &catalog, specials(ctx), &played).map_err(|r| refused(ctx, r))
-}
-
 /// `MediaRequest.createRequest`: the checks, the writes, the insert hooks
 /// and the entity as Node answers with it.
 async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Outcome {
-    let p = match prepare(ctx, user, body).await {
+    let found = match look_up(ctx, user, body).await {
+        Ok(found) => found,
+        Err(answer) => return answer,
+    };
+    let guard = REQUEST_LOCK.lock().await;
+    let p = match prepare(ctx, user, body, found).await {
         Ok(p) => p,
         Err(answer) => return answer,
     };
@@ -1047,7 +1087,7 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
         if let Some(old) = &plan.replace {
             // The requester's JSON is built before any write.
             let people = (requested_by, modified_by);
-            return replace_request(ctx, user, &p, plan, old, media_head, people).await;
+            return replace_request(ctx, user, &p, (plan, old), media_head, people, guard).await;
         }
         if let Some(key) = &plan.key {
             // Node's insert breaks the unique index and its transaction
@@ -1098,6 +1138,11 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
     entity.requested_by = Some(p.request_user.clone());
     entity.modified_by = p.approved.then(|| p.actor.clone());
     let episode_rows = entity.row.episodes.clone();
+    // The request is committed, so the next one counts it. The hooks may
+    // wait for Radarr or Sonarr, and make no claim of their own: they move
+    // on the statuses of this request, unless it is replaced meanwhile, and
+    // of its title.
+    drop(guard);
     lc.after_insert(&mut entity).await;
     let mut draft = Draft::default();
     draft.put("type", Value::from(body.media_type));
@@ -1120,15 +1165,15 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
 /// selection (its routing where the new one has a value, the requester,
 /// the status unless already approved), its episodes are replaced, and
 /// the update hooks run when the row changed. `people` is the
-/// `requestedBy` and `modifiedBy` JSON.
+/// `requestedBy` and `modifiedBy` JSON; `guard` is let go before the hooks.
 async fn replace_request(
     ctx: &Ready<'_>,
     user: &CurrentUser,
     p: &Prepared,
-    plan: &EpisodePlan,
-    old: &RequestRow,
+    (plan, old): (&EpisodePlan, &RequestRow),
     media_head: Option<Map<String, Value>>,
     (requested_by, modified_by): (Value, Option<Value>),
+    guard: tokio::sync::MutexGuard<'static, ()>,
 ) -> Outcome {
     let assigned = if p.approved { APPROVED } else { PENDING };
     let status = if old.status == APPROVED {
@@ -1198,6 +1243,10 @@ async fn replace_request(
         tracing::error!("replacing request {} failed: {e:#}", old.id);
         return ctx.error(500, &crate::db::failure_message(&e));
     }
+    if !sets.is_empty() {
+        // The update hooks below send the new selection.
+        ctx.shared.sends.supersede(old.id);
+    }
     let media_id = old.media_id.unwrap_or_default();
     let media_now = fail_on_err!(ctx, media_row(ctx, media_id).await);
     let media_json = after_save_media_json(ctx, media_head, &media_now);
@@ -1211,6 +1260,7 @@ async fn replace_request(
         Err(e) => return ctx.error(500, &format!("loading the request failed: {e:#}")),
     };
     let fresh = entity.row.clone();
+    drop(guard);
     if !sets.is_empty() {
         // The update hooks see the routing as assigned in memory.
         let routing = &p.routing;
@@ -1332,13 +1382,7 @@ async fn replace_writes(
     let mut tx = Tx::begin(&ctx.state.db).await?;
     let db = &mut tx;
     if let Some(m) = &p.plan.existing {
-        if (m.status, m.status4k) != p.plan.status {
-            db.execute(
-                r#"UPDATE "media" SET "status" = ?1, "status4k" = ?2, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?3"#,
-                &[Bind::Int(p.plan.status.0), Bind::Int(p.plan.status.1), Bind::Int(m.id)],
-            )
-            .await?;
-        }
+        update_media(db, m, &p.plan).await?;
     }
     db.execute(
         r#"DELETE FROM "episode_request" WHERE "requestId" = ?1"#,
@@ -1375,7 +1419,7 @@ async fn replace_writes(
 }
 
 /// The media as the response prints it after the save: the loaded JSON
-/// with the saved statuses, or the inserted row's.
+/// with the saved TVDB id and statuses, or the inserted row's.
 fn after_save_media_json(
     ctx: &Ready<'_>,
     head: Option<Map<String, Value>>,
@@ -1390,6 +1434,10 @@ fn after_save_media_json(
             )
         },
         |mut head| {
+            head.insert(
+                String::from("tvdbId"),
+                media_now.tvdb_id.map_or(Value::Null, Value::from),
+            );
             head.insert(String::from("status"), Value::from(media_now.status));
             head.insert(String::from("status4k"), Value::from(media_now.status4k));
             head.insert(
@@ -1540,6 +1588,40 @@ async fn existing_media_json(
     Ok(Some(out))
 }
 
+/// What the plan changes on a stored media row. Only the changed status is
+/// written: the hooks of a request in the other quality may be saving
+/// theirs. A series stored without a TVDB id gets the request's (the one
+/// picked there, or TMDB's) as a new row does, since Sonarr is sent the
+/// request by it; not one another row already has.
+async fn update_media(db: &mut Tx, media: &MediaRow, plan: &MediaPlan) -> anyhow::Result<()> {
+    for (column, before, after) in [
+        ("status", media.status, plan.status.0),
+        ("status4k", media.status4k, plan.status.1),
+    ] {
+        if before != after {
+            db.execute(
+                &format!(
+                    r#"UPDATE "media" SET "{column}" = ?1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2"#
+                ),
+                &[Bind::Int(after), Bind::Int(media.id)],
+            )
+            .await?;
+        }
+    }
+    if media.media_type != "tv" || media.tvdb_id.is_some() {
+        return Ok(());
+    }
+    let free = crate::dbtx::free_tvdb_id(&mut Exec::Tx(db), media.tmdb_id, plan.tvdb_id).await?;
+    if let Some(id) = free {
+        db.execute(
+            r#"UPDATE "media" SET "tvdbId" = ?1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2"#,
+            &[Bind::Int(id), Bind::Int(media.id)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// `persistPlan`: the media row (inserted, or its status saved), the
 /// request and its seasons. Returns the request and media ids.
 async fn write(
@@ -1564,13 +1646,7 @@ async fn write(
             .await?
         }
         Some(m) => {
-            if (m.status, m.status4k) != plan.status {
-                db.execute(
-                    r#"UPDATE "media" SET "status" = ?1, "status4k" = ?2, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?3"#,
-                    &[Bind::Int(plan.status.0), Bind::Int(plan.status.1), Bind::Int(m.id)],
-                )
-                .await?;
-            }
+            update_media(db, m, plan).await?;
             m.id
         }
     };
@@ -1633,8 +1709,20 @@ async fn write(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     use super::*;
+    use anyhow::Context;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::dbtx::scratch;
+    use crate::routes::testkit::Kit;
+
+    /// Far longer than an answer that waits for nobody takes.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
     fn routed_body(value: &Value) -> Result<Body, String> {
         value
@@ -1802,9 +1890,381 @@ mod tests {
             return;
         };
         assert_eq!(
-            parse_body(&no_4k).ok().map(|b| (b.is4k, b.is4k_given)),
-            Some((false, false)),
-            "an undefined is4k"
+            parse_body(&no_4k).ok().map(|b| b.is4k),
+            Some(false),
+            "without is4k it isn't 4K"
         );
+    }
+
+    /// Three users: 2 is auto-approved, 3 and 4 only request; 4 may request
+    /// one movie.
+    const USERS: [&str; 3] = [
+        r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (2, 'two@example.test', '', 160)"#,
+        r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (3, 'three@example.test', '', 32)"#,
+        r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "movieQuotaLimit") VALUES (4, 'four@example.test', '', 32, 1)"#,
+    ];
+    const AUTO_APPROVED: (i64, i64) = (2, 160);
+    const PLAIN: (i64, i64) = (3, 32);
+    const ONE_MOVIE: (i64, i64) = (4, 32);
+
+    async fn kit(tag: &str, settings: Value) -> anyhow::Result<(scratch::Scratch, Kit)> {
+        let scratch = scratch::sqlite(tag).await?;
+        scratch::run(&scratch.db, &USERS).await?;
+        let kit = Kit::new(tag, scratch.db.clone(), settings)?;
+        Ok((scratch, kit))
+    }
+
+    /// TMDB's answer for a title without a TVDB id.
+    fn on_tmdb(kind: &str, id: i64) {
+        crate::tmdb::remember_title_for_tests(
+            kind,
+            id,
+            "en",
+            json!({
+                "id": id, "title": "T", "name": "T", "genres": [], "original_language": "en",
+                "keywords": {"keywords": [], "results": []}, "external_ids": {"tvdb_id": null},
+            }),
+        );
+    }
+
+    async fn post(kit: &Kit, user: (i64, i64), body: Value) -> anyhow::Result<(u16, Value)> {
+        kit.call(
+            create,
+            (Method::POST, "/api/v1/request"),
+            Some(user),
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_open_request_behind_a_finished_one_is_a_duplicate() -> anyhow::Result<()> {
+        let (scratch, kit) = kit("create-duplicate", json!({})).await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 9300001, 2)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById") VALUES (1, 5, 'movie', 1, 2)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById") VALUES (2, 1, 'movie', 1, 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (2, 'tv', 9300002, 2)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById") VALUES (3, 1, 'tv', 2, 2)"#,
+                r#"INSERT INTO "season_request" ("seasonNumber", "status", "requestId") VALUES (1, 1, 3)"#,
+            ],
+        )
+        .await?;
+        on_tmdb("movie", 9_300_001);
+        on_tmdb("tv", 9_300_002);
+        let movie = json!({"mediaType": "movie", "mediaId": 9_300_001, "is4k": false});
+        assert_eq!(post(&kit, PLAIN, movie).await?.0, 409, "the newer one");
+        let unsaid = json!({"mediaType": "movie", "mediaId": 9_300_001});
+        assert_eq!(post(&kit, PLAIN, unsaid).await?.0, 409, "without is4k");
+        let season = json!({"mediaType": "tv", "mediaId": 9_300_002, "seasons": [1]});
+        assert_eq!(
+            post(&kit, PLAIN, season).await?.0,
+            202,
+            "a requested season without is4k"
+        );
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "status" = 3 WHERE "id" = 2"#],
+        )
+        .await?;
+        let again = json!({"mediaType": "movie", "mediaId": 9_300_001});
+        assert_eq!(post(&kit, PLAIN, again).await?.0, 201, "none is open");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_picked_series_is_kept_on_a_known_title() -> anyhow::Result<()> {
+        let (scratch, kit) = kit("create-tvdb", json!({})).await?;
+        let db = &scratch.db;
+        // Titles known from a watchlist, and another show with TVDB id 71.
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'tv', 9300011, 1)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (2, 'tv', 9300012, 1)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "tvdbId", "status") VALUES (3, 'tv', 9300013, 71, 5)"#,
+            ],
+        )
+        .await?;
+        for (tmdb_id, picked) in [(9_300_011, 70), (9_300_012, 71), (9_300_013, 72)] {
+            on_tmdb("tv", tmdb_id);
+            let body =
+                json!({"mediaType": "tv", "mediaId": tmdb_id, "tvdbId": picked, "seasons": [1]});
+            let (status, answer) = post(&kit, PLAIN, body).await?;
+            assert_eq!(status, 201, "requested: {answer}");
+            if picked == 70 {
+                assert_eq!(
+                    answer.pointer("/media/tvdbId"),
+                    Some(&json!(70)),
+                    "in the answer"
+                );
+            }
+        }
+        assert_eq!(
+            scratch::ints(
+                db,
+                r#"SELECT COALESCE("tvdbId", 0) FROM "media" ORDER BY "id""#
+            )
+            .await?,
+            [70, 0, 71],
+            "saved, left out as another show has it, and never replaced"
+        );
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "status" FROM "media" ORDER BY "id""#).await?,
+            [M_PENDING, M_PENDING, M_AVAILABLE],
+            "with the statuses"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hanging_radarr_holds_up_only_its_own_request() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (_scratch, kit) = kit(
+            "create-hanging",
+            json!({"radarr": [{
+                "id": 0, "name": "Radarr", "hostname": "127.0.0.1", "port": port, "apiKey": "k",
+                "isDefault": true, "is4k": false, "tagRequests": true,
+            }]}),
+        )
+        .await?;
+        on_tmdb("movie", 9_300_021);
+        on_tmdb("movie", 9_300_022);
+        let slow = post(
+            &kit,
+            AUTO_APPROVED,
+            json!({"mediaType": "movie", "mediaId": 9_300_021}),
+        );
+        tokio::pin!(slow);
+        // Radarr takes the connection and never answers.
+        let _connection = tokio::select! {
+            answer = &mut slow => anyhow::bail!("answered without Radarr: {answer:?}"),
+            connection = listener.accept() => connection?,
+        };
+        let quick = post(
+            &kit,
+            PLAIN,
+            json!({"mediaType": "movie", "mediaId": 9_300_022}),
+        );
+        let (status, _) = tokio::time::timeout(PATIENCE, quick).await??;
+        assert_eq!(status, 201, "another user's request goes through");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_title_is_looked_up_before_the_lock() -> anyhow::Result<()> {
+        let (_scratch, kit) = kit("create-lookup", json!({})).await?;
+        on_tmdb("tv", 9_300_031);
+        let _held = REQUEST_LOCK.lock().await;
+        let body = json!({
+            "mediaType": "tv", "mediaId": 9_300_031,
+            "episodeSelection": {"type": "single", "episodeTvdbId": 1},
+        });
+        let (status, _) = tokio::time::timeout(PATIENCE, post(&kit, PLAIN, body)).await??;
+        assert_eq!(status, 409, "TMDB's answer is judged while others request");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_at_once_share_neither_title_nor_quota() -> anyhow::Result<()> {
+        let (scratch, kit) = kit("create-race", json!({})).await?;
+        for id in [9_300_041, 9_300_042, 9_300_043] {
+            on_tmdb("movie", id);
+        }
+        let movie = |id: i64| json!({"mediaType": "movie", "mediaId": id, "is4k": false});
+        let (one, two) = tokio::join!(
+            post(&kit, AUTO_APPROVED, movie(9_300_041)),
+            post(&kit, PLAIN, movie(9_300_041)),
+        );
+        let mut statuses = [one?.0, two?.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [201, 409], "one title");
+        let (one, two) = tokio::join!(
+            post(&kit, ONE_MOVIE, movie(9_300_042)),
+            post(&kit, ONE_MOVIE, movie(9_300_043)),
+        );
+        let mut statuses = [one?.0, two?.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [201, 403], "a quota of one");
+        assert_eq!(
+            scratch::ints(&scratch.db, r#"SELECT COUNT(*) FROM "media_request""#).await?,
+            [2],
+            "one request each"
+        );
+        Ok(())
+    }
+
+    /// A Sonarr that knows series 7 and holds the first request for
+    /// `hangs` back: its port, that request's connection, the paths asked
+    /// for and whether it answers everything with a 500.
+    async fn slow_sonarr(hangs: &'static str) -> anyhow::Result<SlowSonarr> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (hand_over, held) = tokio::sync::oneshot::channel();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let broken = Arc::new(AtomicBool::new(false));
+        let (log, is_broken) = (Arc::clone(&asked), Arc::clone(&broken));
+        tokio::spawn(async move {
+            let mut hand_over = Some(hand_over);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                let target = request.split(' ').nth(1).unwrap_or_default();
+                let path = target.split('?').next().unwrap_or_default();
+                let path = path.trim_start_matches("/api/v3").to_owned();
+                crate::sync::lock(&log).push(path.clone());
+                if path == hangs {
+                    if let Some(hand_over) = hand_over.take() {
+                        hand_over.send(stream).ok();
+                        continue;
+                    }
+                }
+                let body = match path.as_str() {
+                    "/api" => json!({"current": "v3"}),
+                    "/tag" => json!([{"id": 9, "label": "2-two"}]),
+                    "/series/lookup" => json!([{"id": 7, "tvdbId": 9400}]),
+                    "/episode" => json!([
+                        {"id": 1, "tvdbId": 9401, "seasonNumber": 1, "monitored": true},
+                        {"id": 2, "tvdbId": 9402, "seasonNumber": 1, "monitored": true},
+                    ]),
+                    _ => json!({"id": 7, "tvdbId": 9400, "titleSlug": "t", "seasons": []}),
+                };
+                let status = if is_broken.load(Ordering::SeqCst) {
+                    500
+                } else {
+                    200
+                };
+                reply(&mut stream, status, &body).await;
+            }
+        });
+        Ok(SlowSonarr {
+            port,
+            held,
+            asked,
+            broken,
+        })
+    }
+
+    struct SlowSonarr {
+        port: u16,
+        held: tokio::sync::oneshot::Receiver<TcpStream>,
+        asked: Arc<Mutex<Vec<String>>>,
+        broken: Arc<AtomicBool>,
+    }
+
+    async fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
+        let body = body.to_string();
+        let answer = format!(
+            "HTTP/1.1 {status} S\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.ok();
+    }
+
+    /// Waits until the only value `sql` reads is `wanted`.
+    async fn becomes(db: &crate::db::Db, sql: &str, wanted: i64) -> anyhow::Result<()> {
+        let reached = async {
+            while scratch::ints(db, sql).await? != [wanted] {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(PATIENCE, reached)
+            .await
+            .with_context(|| format!("{sql} never gave {wanted}"))?
+    }
+
+    #[tokio::test]
+    async fn a_slow_send_leaves_the_newer_selection_alone() -> anyhow::Result<()> {
+        const STATUS: &str = r#"SELECT "status" FROM "media_request""#;
+        const SENT: &str = r#"SELECT COALESCE("externalServiceId", 0) FROM "media""#;
+        for language in ["en", "eng"] {
+            crate::tmdb::remember_title_for_tests(
+                "tv",
+                9_300_051,
+                language,
+                json!({
+                    "id": 9_300_051, "name": "T", "genres": [], "original_language": "en",
+                    "keywords": {"results": []}, "external_ids": {"tvdb_id": 9400},
+                }),
+            );
+        }
+        crate::tvdb::remember_for_tests(
+            "/series/9400/extended?meta=episodes&short=true",
+            json!({"data": {"seasons": [{"number": 1, "type": {"type": "official"}}]}}),
+        );
+        crate::tvdb::remember_for_tests(
+            "/series/9400/episodes/default/eng?page=0",
+            json!({"data": {"episodes": [
+                {"id": 9401, "seasonNumber": 1, "number": 1, "name": "One", "aired": "2020-01-01"},
+                {"id": 9402, "seasonNumber": 1, "number": 2, "name": "Two", "aired": "2020-01-08"},
+            ]}}),
+        );
+        let after = |id: i64| {
+            json!({
+                "mediaType": "tv", "mediaId": 9_300_051,
+                "episodeSelection": {"type": "after", "startEpisodeTvdbId": id},
+            })
+        };
+        // Before the add, in it, and before it with a late answer.
+        for (hangs, late) in [("/tag", 500), ("/series/lookup", 500), ("/tag", 200)] {
+            let sonarr = slow_sonarr(hangs).await?;
+            let (scratch, kit) = kit(
+                "create-superseded",
+                json!({
+                    "main": {"partialRequestsEnabled": true},
+                    "metadataSettings": {"tv": "tvdb", "anime": "tvdb"},
+                    "sonarr": [{
+                        "id": 0, "name": "Sonarr", "hostname": "127.0.0.1", "port": sonarr.port,
+                        "apiKey": "k", "isDefault": true, "is4k": false, "tagRequests": true,
+                        "preventSearch": true,
+                    }],
+                }),
+            )
+            .await?;
+            let db = &scratch.db;
+            let kit = Arc::new(kit);
+            let older = tokio::spawn({
+                let (kit, body) = (Arc::clone(&kit), after(9401));
+                async move { post(&kit, AUTO_APPROVED, body).await }
+            });
+            let mut held = tokio::time::timeout(PATIENCE, sonarr.held).await??;
+            let newer = post(&kit, AUTO_APPROVED, after(9402));
+            let (status, answer) = tokio::time::timeout(PATIENCE, newer).await??;
+            assert_eq!(status, 201, "replaced: {answer}");
+            if hangs == "/tag" {
+                becomes(db, SENT, 7).await?;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(scratch::ints(db, SENT).await?, [0], "it waits its turn");
+            }
+            reply(&mut held, late, &json!([{"id": 9, "label": "2-two"}])).await;
+            drop(held);
+            assert_eq!(older.await??.0, 201, "the older one is answered");
+            becomes(db, SENT, 7).await?;
+            // Time for a wrong send or status to show.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(
+                scratch::ints(db, STATUS).await?,
+                [APPROVED],
+                "{hangs} answering {late} says nothing about the newer one"
+            );
+            let lookups = crate::sync::lock(&sonarr.asked)
+                .iter()
+                .filter(|path| *path == "/series/lookup")
+                .count();
+            let wanted = if hangs == "/tag" { 1 } else { 2 };
+            assert_eq!(lookups, wanted, "the older one isn't sent after the newer");
+
+            sonarr.broken.store(true, Ordering::SeqCst);
+            assert_eq!(post(&kit, AUTO_APPROVED, after(9401)).await?.0, 201);
+            becomes(db, STATUS, crate::lifecycle::FAILED).await?;
+        }
+        Ok(())
     }
 }
