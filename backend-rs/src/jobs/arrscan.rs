@@ -6,7 +6,7 @@
 //! approved requests declined — only when every server of that quality was
 //! scanned and none came back empty.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -17,7 +17,7 @@ use super::scanbase::{array_of, js_truthy, str_of, uniq_with, Kind, Scan, PROCES
 use super::scanmedia::{MovieOpts, ProcessableSeason, ShowOpts};
 use super::scantmdb::{provider_show, seasons_of, tv_for_scan, tvdb_show_id};
 use super::JobCtx;
-use crate::db::{Bind, MediaRow};
+use crate::db::{Bind, Db, MediaRow};
 use crate::media::js_string;
 use crate::servarr::api_timeout;
 use crate::sync::lock;
@@ -28,6 +28,8 @@ pub static RADARR: Kind = Kind::server("radarr-scan", "Radarr Scan");
 /// `sonarrScanner`.
 pub static SONARR: Kind = Kind::server("sonarr-scan", "Sonarr Scan");
 
+/// `MediaRequestStatus.APPROVED`.
+const APPROVED: i64 = 2;
 /// The *arr scanners' bundle size.
 const BUNDLE: usize = 50;
 
@@ -413,7 +415,13 @@ impl ArrRun<'_> {
         } else {
             array_of(series, "seasons")
         };
-        let seasons = sonarr_seasons(&seasons_of(&show, specials), sonarr, four_k);
+        // Only Sonarr 5 says how many episodes of a season are monitored.
+        let requested = if sonarr.iter().any(lacks_monitored_count) {
+            requested_episode_seasons(&job.state.db, tmdb_id, four_k).await?
+        } else {
+            BTreeSet::new()
+        };
+        let seasons = sonarr_seasons(&seasons_of(&show, specials), sonarr, four_k, &requested);
         {
             let mut pursued = lock(&self.pursued);
             for season in seasons.iter().filter(|s| s.processing) {
@@ -637,6 +645,21 @@ where
     Ok(show)
 }
 
+/// The seasons with episodes that approved requests of one quality still
+/// wait for, without those Watch Ahead found unmonitored in Sonarr.
+async fn requested_episode_seasons(db: &Db, tmdb_id: i64, four_k: bool) -> Result<BTreeSet<i64>> {
+    let rows = db
+        .rows(
+            r#"SELECT DISTINCT CAST(e."seasonNumber" AS BIGINT) AS "season" FROM "episode_request" e INNER JOIN "media_request" r ON r."id" = e."requestId" INNER JOIN "media" m ON m."id" = r."mediaId" WHERE m."mediaType" = 'tv' AND m."tmdbId" = ?1 AND r."is4k" = ?2 AND r."status" = ?3 AND e."status" = ?3 AND e."unmonitoredAt" IS NULL"#,
+            &[Bind::Int(tmdb_id), Bind::Bool(four_k), Bind::Int(APPROVED)],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get("season").and_then(Value::as_i64))
+        .collect())
+}
+
 /// The `tmdbId` Sonarr knows a series by; Sonarr sends 0 for none, and
 /// older Sonarrs nothing.
 fn sonarr_tmdb_id(series: &Value) -> Option<i64> {
@@ -646,14 +669,24 @@ fn sonarr_tmdb_id(series: &Value) -> Option<i64> {
         .filter(|id| *id > 0)
 }
 
+/// Whether Sonarr lists this season without `monitoredEpisodeCount`
+/// (Sonarr 4 and older).
+fn lacks_monitored_count(season: &Value) -> bool {
+    season
+        .pointer("/statistics/monitoredEpisodeCount")
+        .is_none()
+}
+
 /// The seasons `processSonarrSeries` builds from the provider's seasons and
 /// Sonarr's (seasons Sonarr doesn't list count as unmonitored and empty).
 /// A season without files is processing while it is monitored, or, on
-/// Sonarr 5, while any of its episodes is.
+/// Sonarr 5, while any of its episodes is. Sonarr 4 doesn't count those, so
+/// there a season with open episode requests (`requested`) is wanted.
 fn sonarr_seasons(
     provider: &[(i64, i64)],
     sonarr: &[Value],
     four_k: bool,
+    requested: &BTreeSet<i64>,
 ) -> Vec<ProcessableSeason> {
     provider
         .iter()
@@ -673,7 +706,9 @@ fn sonarr_seasons(
                 // season whose own flag is off (Watch Ahead monitors
                 // single episodes) is still wanted when one is.
                 (
-                    js_truthy(s.get("monitored")) || n("monitoredEpisodeCount") > 0,
+                    js_truthy(s.get("monitored"))
+                        || n("monitoredEpisodeCount") > 0
+                        || (lacks_monitored_count(s) && requested.contains(&number)),
                     n("episodeFileCount"),
                     n("totalEpisodeCount"),
                 )
@@ -908,7 +943,7 @@ mod tests {
             json!({"id": 4, "tvdbId": 22, "seasonNumber": 1, "episodeNumber": 4, "hasFile": false, "monitored": true}),
         ];
         let aired = crate::episodeorder::aired_seasons(&catalog, &dvd);
-        let seasons = sonarr_seasons(&[(1, 2), (2, 2)], &aired, false);
+        let seasons = sonarr_seasons(&[(1, 2), (2, 2)], &aired, false, &BTreeSet::new());
         assert_eq!(
             seasons,
             vec![
@@ -936,7 +971,7 @@ mod tests {
             "monitored": true,
             "statistics": { "episodeFileCount": 0, "totalEpisodeCount": 8 }
         })];
-        let seasons = sonarr_seasons(&[(1, 10), (2, 6)], &sonarr, false);
+        let seasons = sonarr_seasons(&[(1, 10), (2, 6)], &sonarr, false, &BTreeSet::new());
         assert_eq!(
             seasons,
             vec![
@@ -956,6 +991,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn seasons_waiting_for_requested_episodes() -> Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("arrscan-episodes").await?;
+        let db = &scratch.db;
+        crate::dbtx::scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'tv', 1399, 3)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "is4k", "mediaId", "requestedById", "episodeSelectionType") VALUES (1, 2, 'tv', 0, 1, 1, 'watchAhead'), (2, 3, 'tv', 0, 1, 1, 'range'), (3, 2, 'tv', 1, 1, 1, 'range')"#,
+                r#"INSERT INTO "episode_request" ("tvdbId", "seasonNumber", "episodeNumber", "status", "requestId") VALUES (1, 1, 1, 5, 1), (2, 2, 1, 2, 1), (3, 2, 2, 2, 1), (4, 3, 1, 2, 2), (5, 4, 1, 2, 3)"#,
+                r#"INSERT INTO "episode_request" ("tvdbId", "seasonNumber", "episodeNumber", "status", "requestId", "unmonitoredAt") VALUES (6, 5, 1, 2, 1, '2026-12-01 00:00:00')"#,
+            ],
+        )
+        .await?;
+        assert_eq!(
+            requested_episode_seasons(db, 1399, false).await?,
+            BTreeSet::from([2]),
+            "not a finished or unmonitored episode, a declined request or the 4K one"
+        );
+        assert_eq!(
+            requested_episode_seasons(db, 1399, true).await?,
+            BTreeSet::from([4]),
+            "the 4K request"
+        );
+        Ok(())
+    }
+
     #[test]
     fn sonarr5_monitored_episodes_make_a_season_processing() {
         let sonarr = [
@@ -972,14 +1035,22 @@ mod tests {
                 "statistics": { "episodeFileCount": 0, "totalEpisodeCount": 4 }
             }),
         ];
-        let processing: Vec<bool> = sonarr_seasons(&[(1, 8), (2, 6), (3, 4)], &sonarr, false)
-            .iter()
-            .map(|s| s.processing)
-            .collect();
+        let processing = |requested: &[i64]| -> Vec<bool> {
+            let requested = requested.iter().copied().collect();
+            sonarr_seasons(&[(1, 8), (2, 6), (3, 4)], &sonarr, false, &requested)
+                .iter()
+                .map(|s| s.processing)
+                .collect()
+        };
         assert_eq!(
-            processing,
+            processing(&[]),
             vec![true, false, false],
             "a Watch Ahead season is wanted; Sonarr 4 (no count) keeps the season flag"
+        );
+        assert_eq!(
+            processing(&[2, 3]),
+            vec![true, false, true],
+            "open episode requests count only where Sonarr sends no count"
         );
     }
 }
