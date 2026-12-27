@@ -32,7 +32,7 @@ For advanced users, it's possible to back up the database without stopping the a
 sqlite3 db/db.sqlite3 ".backup '/tmp/seerr_db.sqlite3.bak'"
 ```  
 
-Then, copy the `/tmp/seerr_dump.sqlite3.bak` file to your desired backup location.
+Then, copy the `/tmp/seerr_db.sqlite3.bak` file to your desired backup location.
 
 ### PostgreSQL
 
