@@ -193,7 +193,13 @@ pub async fn complete(
             prompt.instructions
         )
     });
+    let mut misshapen = false;
     for mode in json_modes {
+        // An endpoint that answers but ignores the format gets one more
+        // try, with the schema in writing; every answer is billed.
+        if misshapen && !matches!(mode, JsonMode::Prompt) {
+            continue;
+        }
         let instructions = match (mode, described.as_deref()) {
             (JsonMode::Object | JsonMode::Prompt, Some(text)) => text,
             (JsonMode::Schema | JsonMode::Object | JsonMode::Prompt, _) => prompt.instructions,
@@ -249,8 +255,12 @@ pub async fn complete(
                     .unwrap_or(0)
             };
             super::note_tokens(used("prompt_tokens"), used("completion_tokens"));
-            validate_answer(text, prompt.schema.map(|(_, schema)| schema))?;
-            return Ok(text.to_owned());
+            match validate_answer(text, prompt.schema.map(|(_, schema)| schema)) {
+                Ok(()) => return Ok(text.to_owned()),
+                Err(e) => last = e,
+            }
+            misshapen = true;
+            continue;
         }
         last = failure(status, &body);
         // Only a rejected request shape is worth retrying in a looser mode.
@@ -261,9 +271,11 @@ pub async fn complete(
     Err(last)
 }
 
+/// Whether the answer holds the JSON asked for, read as the callers read
+/// it: a code fence or text around the object is fine.
 fn validate_answer(text: &str, schema: Option<&Value>) -> Result<(), AiError> {
     let Some(schema) = schema else { return Ok(()) };
-    let valid = serde_json::from_str::<Value>(text)
+    let valid = super::recs::prompts::parse_json::<Value>(text)
         .is_ok_and(|value| crate::openapi::matches_schema(schema, &value));
     if valid {
         Ok(())
@@ -281,12 +293,19 @@ mod tests {
     #[test]
     fn validates_generated_json_without_coercion() {
         let schema = json!({"type":"object","additionalProperties":false,"required":["card"],"properties":{"card":{"type":"string"}}});
-        assert!(validate_answer(r#"{"card":"Quiet sci-fi"}"#, Some(&schema)).is_ok());
+        for valid in [
+            r#"{"card":"Quiet sci-fi"}"#,
+            "```json\n{\"card\":\"Quiet sci-fi\"}\n```",
+            "Here it is: {\"card\":\"Quiet sci-fi\"} Enjoy!",
+        ] {
+            assert!(validate_answer(valid, Some(&schema)).is_ok(), "{valid}");
+        }
         for invalid in [
             "plain text",
             "{}",
             r#"{"card":7}"#,
             r#"{"card":"yes","extra":true}"#,
+            "```json\n{\"card\":7}\n```",
         ] {
             assert!(
                 validate_answer(invalid, Some(&schema)).is_err(),
@@ -395,6 +414,80 @@ mod completion_review_tests {
             result.is_err(),
             "invalid enum must be rejected through complete, including fallback modes"
         );
+        Ok(())
+    }
+
+    /// Complete against an endpoint whose text depends on the requested
+    /// `response_format`; also returns the requests it got.
+    async fn completed(
+        answer: fn(Option<&str>) -> &'static str,
+    ) -> anyhow::Result<(Result<String, AiError>, Vec<Value>)> {
+        crate::install_tls_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let text = answer(
+                        body.pointer("/response_format/type")
+                            .and_then(Value::as_str),
+                    );
+                    drop(tx.send(body));
+                    axum::Json(json!({"choices":[{"message":{"content":text}}]}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let schema = crate::ai::recs::prompts::taste_schema();
+        let result = complete(
+            &reqwest::Client::new(),
+            &url,
+            None,
+            "test",
+            &Prompt {
+                instructions: "taste",
+                input: "test",
+                schema: Some(("taste_card", &schema)),
+            },
+        )
+        .await;
+        server.abort();
+        let mut sent = Vec::new();
+        while let Ok(body) = rx.try_recv() {
+            sent.push(body);
+        }
+        Ok((result, sent))
+    }
+
+    #[tokio::test]
+    async fn an_ignored_response_format_falls_back_once_to_a_written_schema() -> anyhow::Result<()>
+    {
+        let (result, sent) = completed(|format| {
+            if format.is_some() {
+                "I like quiet films."
+            } else {
+                "```json\n{\"card\":\"Quiet films\"}\n```"
+            }
+        })
+        .await?;
+        let card: crate::ai::recs::prompts::TasteUpdate =
+            crate::ai::recs::prompts::parse_json(&result.map_err(|e| anyhow::anyhow!("{e}"))?)?;
+        assert_eq!(card.card, "Quiet films");
+        assert_eq!(sent.len(), 2, "the schema mode, then the plain prompt");
+        assert!(
+            sent.last().is_some_and(|b| b
+                .pointer("/messages/0/content")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("JSON Schema"))),
+            "the plain prompt spells the schema out"
+        );
+
+        let (result, sent) = completed(|_| "no JSON").await?;
+        assert!(result.is_err(), "still no JSON");
+        assert_eq!(sent.len(), 2, "only one more try");
         Ok(())
     }
 }

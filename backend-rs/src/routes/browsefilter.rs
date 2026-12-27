@@ -202,8 +202,9 @@ pub(super) fn matches_browse_filters(
             return false;
         }
     }
-    if let Some(language) = &f.language {
-        if item.original_language.map(str::to_lowercase) != Some(language.to_lowercase()) {
+    if f.languages().next().is_some() {
+        let own = item.original_language.unwrap_or("");
+        if !f.languages().any(|l| l.eq_ignore_ascii_case(own)) {
             return false;
         }
     }
@@ -365,6 +366,28 @@ mod tests {
             4,
             "runtime and status are TMDB's to apply upstream"
         );
+    }
+
+    #[test]
+    fn several_original_languages() {
+        let results = vec![
+            json!({"id": 1, "mediaType": "movie", "originalLanguage": "en"}),
+            json!({"id": 2, "mediaType": "movie", "originalLanguage": "ko"}),
+            json!({"id": 3, "mediaType": "movie", "originalLanguage": "fr"}),
+            json!({"id": 4, "mediaType": "movie"}),
+        ];
+        for (language, kept) in [
+            ("en|ko", vec![1, 2]),
+            ("KO", vec![2]),
+            ("all", vec![1, 2, 3, 4]),
+        ] {
+            let ids: Vec<i64> =
+                filter_discover_results(results.clone(), &query(&json!({"language": language})))
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(Value::as_i64))
+                    .collect();
+            assert_eq!(ids, kept, "{language}");
+        }
     }
 
     #[test]

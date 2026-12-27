@@ -1,4 +1,5 @@
 import type {
+  CalendarItem,
   CalendarMediaType,
   CalendarScope,
   CalendarSource,
@@ -60,6 +61,16 @@ export const toLocalDate = (value: string, allDay = false) => {
     return new Date(`${value}T12:00:00`);
   }
   return new Date(value);
+};
+
+/**
+ * Entries by local day. The API sorts by moment, which puts an all-day entry
+ * (UTC midnight) before the evening of the day before in zones west of UTC.
+ */
+export const sortByLocalDay = (items: CalendarItem[]) => {
+  const day = (item: CalendarItem) =>
+    startOfDay(toLocalDate(item.startsAt, item.allDay)).getTime();
+  return [...items].sort((left, right) => day(left) - day(right));
 };
 
 export const sameDay = (left: Date, right: Date) =>

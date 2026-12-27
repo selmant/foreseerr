@@ -18,6 +18,8 @@ use super::syncutil::{http_status, int, js_number_text, mutate_settings, text, T
 use super::JobCtx;
 use crate::db::Bind;
 
+/// `main.blocklistedTagsLimit`'s default.
+const DEFAULT_PAGE_LIMIT: i64 = 50;
 const TMDB_API_DELAY: Duration = Duration::from_millis(250);
 /// `MediaStatus.BLOCKLISTED`.
 const BLOCKLISTED: i64 = 6;
@@ -117,15 +119,21 @@ pub async fn run(job: &JobCtx) -> Result<()> {
     }
 }
 
+/// The pages to read per keyword and sort order. An unreadable setting is
+/// the default: as 0 it would fetch nothing and empty the tag blocklist.
+fn page_limit(setting: Option<&Value>) -> i64 {
+    setting
+        .and_then(Value::as_i64)
+        .filter(|limit| *limit >= 0)
+        .unwrap_or(DEFAULT_PAGE_LIMIT)
+}
+
 /// `Ok(None)` when the run was cancelled.
 async fn collect_and_write(job: &JobCtx, counters: &mut Counters) -> Result<Option<()>> {
     let settings = &job.settings;
     let tags_setting = settings.str("/main/blocklistedTags").to_owned();
     let tags: Vec<String> = tags_setting.split(',').map(str::to_owned).collect();
-    let page_limit = settings
-        .get("/main/blocklistedTagsLimit")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    let page_limit = page_limit(settings.get("/main/blocklistedTagsLimit"));
     let mut hits: Vec<Hit> = Vec::new();
     let mut invalid: Vec<String> = Vec::new();
     let mut incomplete: Vec<String> = Vec::new();
@@ -488,6 +496,17 @@ fn js_int(n: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_page_limit_is_the_default() {
+        use serde_json::json;
+        assert_eq!(page_limit(Some(&json!(100))), 100, "a number");
+        assert_eq!(page_limit(Some(&json!(0))), 0, "none on purpose");
+        for unreadable in [json!("x"), json!(null), json!(-1)] {
+            assert_eq!(page_limit(Some(&unreadable)), 50, "{unreadable}");
+        }
+        assert_eq!(page_limit(None), 50, "missing");
+    }
     use serde_json::json;
 
     #[test]

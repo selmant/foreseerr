@@ -196,12 +196,14 @@ const Season = ({
   const [fallbackSelection, setFallbackSelection] = useState<
     EpisodeSelection | undefined
   >();
+  // The season's episodes can be TMDB's while the series page has TVDB's.
+  const hasTvdbEpisodes = data?.episodeRequestsEnabled !== false;
   const requestStateByEpisode = useMemo(() => {
     const states = [...episodeRequestStates, ...localRequestStates].sort(
       (a, b) => a.requestId - b.requestId
     );
     const explicitStates = new Map(
-      states.map((state) => [state.tvdbId, state])
+      hasTvdbEpisodes ? states.map((state) => [state.tvdbId, state]) : []
     );
 
     if (!seasonRequestState || !data) {
@@ -220,7 +222,13 @@ const Season = ({
         ];
       })
     );
-  }, [data, episodeRequestStates, localRequestStates, seasonRequestState]);
+  }, [
+    data,
+    hasTvdbEpisodes,
+    episodeRequestStates,
+    localRequestStates,
+    seasonRequestState,
+  ]);
   const episodeActionsEnabled = Boolean(capabilities?.episode.watched);
   const watchStatusKey = episodeActionsEnabled
     ? seasonWatchStatusKey(tvId, seasonNumber)
@@ -233,6 +241,7 @@ const Season = ({
   );
   const canRequest =
     episodeRequestsEnabled &&
+    hasTvdbEpisodes &&
     hasPermission([Permission.REQUEST, Permission.REQUEST_TV], { type: 'or' });
 
   useEffect(() => {

@@ -91,9 +91,14 @@ card, so turning **Use my watch history** off takes them out of every request
 right away. You can read, edit or clear
 it in **Profile → Discover → AI recommendations**, and forget all your ratings there too.
 
-Titles you've already watched on your media server or linked trackers are
+Titles you've already watched on Jellyfin or linked trackers are
 skipped even when **Use my watch history** is off. That check happens on the
-server; nothing about your history is sent to the model.
+server; nothing about your history is sent to the model. A service that takes
+too long to answer is left out of the check for that request.
+
+Blocklisted titles are never suggested. When the admin hides available or
+requested media, those titles are left out too; a request for library titles only
+still suggests available ones.
 
 ### Discover rows
 
@@ -211,8 +216,9 @@ provider and plan.
 
 Each person decides whether their watch history is used, in **Profile → Discover → AI recommendations →
 Use my watch history**. It is off by default. When it's on, a short summary of
-what they watched, rated and saved (from the media server and the trackers
-they linked) goes with their requests to the connection they use. When it's
+what they watched and rated on Jellyfin, Trakt, AniList and Simkl, and of their
+watchlist, goes with their requests to the connection they use. Plex and Emby
+history isn't read. When it's
 off, their prompt, taste card and feedback can still be sent to the AI provider. With web search enabled, searches based on their request and taste are sent through SearXNG.
 
 ## How keys are protected

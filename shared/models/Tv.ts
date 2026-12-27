@@ -40,6 +40,8 @@ interface Season {
 export interface SeasonWithEpisodes extends Omit<Season, 'episodeCount'> {
   episodes: Episode[];
   externalIds: ExternalIds;
+  /** False when the episode ids are TMDB's, not TVDB's. */
+  episodeRequestsEnabled?: boolean;
 }
 
 interface SpokenLanguage {

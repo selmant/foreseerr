@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use base64::prelude::*;
+use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 
 use super::{has_type, issue_type_name, request_status, Env, Kind, Payload, Person};
@@ -86,18 +87,35 @@ fn system_wants(agent: &Value, kind: Kind, payload: &Payload) -> bool {
         )
 }
 
+/// The headers of a post: `custom` ones replace the defaults of the same
+/// name, as in axios. Sent twice, strict receivers refuse the post.
+fn post_headers(custom: &[(String, String)]) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    for (name, value) in custom {
+        headers.insert(
+            HeaderName::try_from(name.as_str()).context("header name")?,
+            HeaderValue::try_from(value.as_str()).context("header value")?,
+        );
+    }
+    Ok(headers)
+}
+
 /// `axios.post(url, body, { headers })`.
 async fn post(env: &Env, url: &str, body: &Value, headers: &[(String, String)]) -> Result<()> {
-    let mut request = env
+    let request = env
         .state
         .outbound
         .post(url)
-        .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .headers(post_headers(headers)?)
         .body(body.to_string());
-    for (name, value) in headers {
-        request = request.header(name.as_str(), value.as_str());
-    }
     // Webhook paths and queries carry tokens (Telegram's bot token,
     // Gotify's `?token=`), so errors name the host only.
     let origin = reqwest::Url::parse(url).map_or_else(
@@ -147,7 +165,37 @@ fn insert_some(out: &mut Map<String, Value>, key: &str, value: Option<Value>) {
     }
 }
 
+/// `text` cut to `max`, its characters measured by `size`, with an ellipsis
+/// for what is left out.
+fn clip(text: &str, max: usize, size: fn(char) -> usize) -> String {
+    if text.chars().map(size).sum::<usize>() <= max {
+        return text.to_owned();
+    }
+    let mut used = size('…');
+    let mut out: String = text
+        .chars()
+        .take_while(|c| {
+            used += size(*c);
+            used <= max
+        })
+        .collect();
+    if max > 0 {
+        out.truncate(out.trim_end().len());
+        out.push('…');
+    }
+    out
+}
+
 // ---------------------------------------------------------------- Discord
+
+/// Discord's limits for an embed, in code points. It refuses the whole
+/// message when one is passed.
+const DISCORD_NAME_MAX: usize = 256;
+/// A field's value.
+pub const DISCORD_VALUE_MAX: usize = 1024;
+const DISCORD_DESCRIPTION_MAX: usize = 4096;
+/// Title, description, and field names and values together.
+const DISCORD_EMBED_MAX: usize = 6000;
 
 /// `EmbedColors`.
 const DARK_PURPLE: i64 = 7_419_530;
@@ -177,8 +225,14 @@ fn discord_embed(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>)
     let mut fields = Vec::new();
     let field = |name: String, value: String, inline: bool| {
         let mut f = Map::new();
-        f.insert(String::from("name"), Value::from(name));
-        f.insert(String::from("value"), Value::from(value));
+        f.insert(
+            String::from("name"),
+            Value::from(clip(&name, DISCORD_NAME_MAX, |_| 1)),
+        );
+        f.insert(
+            String::from("value"),
+            Value::from(clip(&value, DISCORD_VALUE_MAX, |_| 1)),
+        );
         f.insert(String::from("inline"), Value::Bool(inline));
         Value::Object(f)
     };
@@ -276,19 +330,29 @@ fn discord_embed(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>)
             payload.link(application_url)
         }
     });
-    let mut embed = Map::new();
-    embed.insert(
-        String::from("title"),
-        Value::from(payload.event.as_ref().map_or_else(
-            || payload.subject.clone(),
-            |event| format!("{event}: {}", payload.subject),
-        )),
+    let title = payload.event.as_ref().map_or_else(
+        || payload.subject.clone(),
+        |event| format!("{event}: {}", payload.subject),
     );
+    let title = clip(&title, DISCORD_NAME_MAX, |_| 1);
+    let used = title.chars().count()
+        + fields
+            .iter()
+            .flat_map(|f| [f.get("name"), f.get("value")])
+            .filter_map(|t| t.and_then(Value::as_str))
+            .map(|t| t.chars().count())
+            .sum::<usize>();
+    let description_max = DISCORD_DESCRIPTION_MAX.min(DISCORD_EMBED_MAX.saturating_sub(used));
+    let mut embed = Map::new();
+    embed.insert(String::from("title"), Value::from(title));
     insert_some(&mut embed, "url", url.map(Value::from));
     insert_some(
         &mut embed,
         "description",
-        payload.message.clone().map(Value::from),
+        payload
+            .message
+            .as_deref()
+            .map(|m| Value::from(clip(m, description_max, |_| 1))),
     );
     embed.insert(String::from("color"), Value::from(color));
     embed.insert(
@@ -497,9 +561,10 @@ async fn slack(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
     let mut header = block("header");
     header.insert(String::from("text"), plain(&payload.subject));
     blocks.push(Value::Object(header));
-    if let Some(message) = &payload.message {
+    // Slack refuses a message with an empty text block.
+    if let Some(message) = payload.filled_message() {
         let mut b = block("section");
-        b.insert(String::from("text"), mrkdwn(message.clone()));
+        b.insert(String::from("text"), mrkdwn(message.to_owned()));
         if let (true, Some(image)) = (embed_poster, &payload.image) {
             let mut accessory = Map::new();
             accessory.insert(String::from("type"), Value::from("image"));
@@ -576,25 +641,93 @@ fn telegram_escape_chars(text: &str, reserved: &str) -> String {
     out
 }
 
+/// Telegram's limits for a message and for a photo's caption.
+const TELEGRAM_TEXT_MAX: usize = 4096;
+const TELEGRAM_CAPTION_MAX: usize = 1024;
+
+/// How long Telegram finds a [`telegram_message`]: in UTF-16 units, without
+/// the markup, escapes and link addresses.
+fn telegram_len(markdown: &str) -> usize {
+    let mut len = 0;
+    let mut in_url = false;
+    let mut chars = markdown.chars();
+    while let Some(c) = chars.next() {
+        let shown = match c {
+            '\\' => chars.next(),
+            ')' if in_url => {
+                in_url = false;
+                None
+            }
+            ']' => {
+                in_url = true;
+                None
+            }
+            '*' | '[' => None,
+            other => Some(other),
+        };
+        if !in_url {
+            len += shown.map_or(0, char::len_utf16);
+        }
+    }
+    len
+}
+
+/// `payload` with `over` UTF-16 units less text: from the overview or issue
+/// description first, then the comment, the extra fields and the subject.
+fn telegram_shortened(payload: &Payload, mut over: usize) -> Payload {
+    let mut short = payload.clone();
+    let texts = short
+        .message
+        .iter_mut()
+        .chain(short.comment.iter_mut().map(|c| &mut c.message))
+        .chain(short.extra.iter_mut().map(|(_, value)| value))
+        .chain(std::iter::once(&mut short.subject));
+    for text in texts {
+        let len = text.encode_utf16().count();
+        *text = clip(text, len.saturating_sub(over), char::len_utf16);
+        over = over.saturating_sub(len - text.encode_utf16().count());
+    }
+    short
+}
+
 fn telegram_payload(
     env: &Env,
     kind: Kind,
     payload: &Payload,
     locale: Option<&str>,
 ) -> Map<String, Value> {
-    let intl = env.intl(locale);
-    let application_url = env.settings.str("/main/applicationUrl");
-    let title = env.settings.str("/main/applicationTitle");
     let embed_poster = truthy(
         env.settings
             .get("/notifications/agents/telegram/embedPoster"),
     );
+    let photo = payload.image.as_ref().filter(|_| embed_poster);
+    let (key, max) = if photo.is_some() {
+        ("caption", TELEGRAM_CAPTION_MAX)
+    } else {
+        ("text", TELEGRAM_TEXT_MAX)
+    };
+    let mut message = telegram_message(env, kind, payload, locale);
+    let over = telegram_len(&message).saturating_sub(max);
+    if over > 0 {
+        message = telegram_message(env, kind, &telegram_shortened(payload, over), locale);
+    }
+    let mut out = Map::new();
+    insert_some(&mut out, "photo", photo.map(|p| Value::from(p.as_str())));
+    out.insert(key.to_owned(), Value::from(message));
+    out.insert(String::from("parse_mode"), Value::from("MarkdownV2"));
+    out
+}
+
+fn telegram_message(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>) -> String {
+    let intl = env.intl(locale);
+    let application_url = env.settings.str("/main/applicationUrl");
+    let title = env.settings.str("/main/applicationTitle");
     let headline = payload.event.as_ref().map_or_else(
         || payload.subject.clone(),
         |e| format!("{e} - {}", payload.subject),
     );
     let mut message = format!("*{}*", telegram_escape(&headline));
-    if let Some(m) = &payload.message {
+    if let Some(m) = payload.filled_message() {
         push(&mut message, format_args!("\n{}", telegram_escape(m)));
     }
     if let Some(request) = &payload.request {
@@ -668,18 +801,7 @@ fn telegram_payload(
             ),
         );
     }
-    let mut out = Map::new();
-    match (embed_poster, &payload.image) {
-        (true, Some(image)) => {
-            out.insert(String::from("photo"), Value::from(image.as_str()));
-            out.insert(String::from("caption"), Value::from(message));
-        }
-        _ => {
-            out.insert(String::from("text"), Value::from(message));
-        }
-    }
-    out.insert(String::from("parse_mode"), Value::from("MarkdownV2"));
-    out
+    message
 }
 
 async fn telegram(env: Env, kind: Kind, payload: Arc<Payload>, gated: bool) -> Result<()> {
@@ -940,7 +1062,7 @@ async fn pushover_payload(
         String::new()
     };
     let mut priority = 0;
-    if let Some(m) = &payload.message {
+    if let Some(m) = payload.filled_message() {
         let sep = if message.is_empty() { "" } else { "\n" };
         push(&mut message, format_args!("<small>{sep}{m}</small>"));
     }
@@ -1036,7 +1158,7 @@ async fn pushover_payload(
         {
             let content_type = response
                 .headers()
-                .get(reqwest::header::CONTENT_TYPE)
+                .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             if let (Ok(bytes), Some(content_type)) = (response.bytes().await, content_type) {
@@ -1150,8 +1272,7 @@ async fn gotify(env: Env, kind: Kind, payload: Arc<Payload>, gated: bool) -> Res
         |e| format!("{e} - {}", payload.subject),
     );
     let mut message = payload
-        .message
-        .as_ref()
+        .filled_message()
         .map_or_else(String::new, |m| format!("{m}  \n\n"));
     if let Some(request) = &payload.request {
         push(
@@ -1748,6 +1869,269 @@ async fn webhook(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dbtx::scratch;
+    use crate::notify::{CommentInfo, IssueInfo, RequestInfo};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// Posts a receiver got: headers and body.
+    type Seen = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+
+    /// A receiver on this machine that takes every post; its URL and what
+    /// it got.
+    async fn receiver() -> Result<(String, Seen)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let seen = Seen::default();
+        let log = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |headers: HeaderMap, body: String| {
+            let body = serde_json::from_str(&body).unwrap_or(Value::Null);
+            crate::sync::lock(&log).push((headers, body));
+            std::future::ready("{}")
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok((url, seen))
+    }
+
+    /// The one post `seen` holds.
+    fn only(seen: &Seen) -> Result<(HeaderMap, Value)> {
+        let mut posts = std::mem::take(&mut *crate::sync::lock(seen));
+        let post = posts.pop().context("nothing was posted")?;
+        anyhow::ensure!(posts.is_empty(), "posted more than once");
+        Ok(post)
+    }
+
+    fn env(scratch: &scratch::Scratch, agents: &Value) -> Result<Env> {
+        let state = crate::state::AppState::for_tests(scratch.db.clone(), &std::env::temp_dir())?;
+        let settings = json!({
+            "main": {"applicationUrl": "https://seerr.example.com/a_(b)"},
+            "notifications": {"agents": agents},
+        });
+        Ok(Env {
+            state: Arc::new(state),
+            settings: Arc::new(crate::settings::Settings::from_file_value(settings, None)?),
+        })
+    }
+
+    /// A pending request for a title with this overview.
+    fn pending(overview: &str) -> Payload {
+        Payload {
+            event: Some(String::from("New Series Request")),
+            subject: String::from("Show (2011)"),
+            message: Some(overview.to_owned()),
+            image: Some(String::from("https://image.example.com/p.jpg")),
+            notify_system: true,
+            request: Some(RequestInfo {
+                requested_by: Person {
+                    display_name: String::from("ann.b"),
+                    ..Person::default()
+                },
+                ..RequestInfo::default()
+            }),
+            media: Some(crate::db::MediaRow {
+                media_type: String::from("tv"),
+                tmdb_id: 1399,
+                ..crate::db::MediaRow::default()
+            }),
+            ..Payload::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_webhook_headers_replace_the_defaults() -> Result<()> {
+        let scratch = scratch::sqlite("notify-webhook-headers").await?;
+        let (url, seen) = receiver().await?;
+        let template = Value::from(r#"{"title":"{{subject}}"}"#).to_string();
+        let env = env(
+            &scratch,
+            &json!({"webhook": {"enabled": true, "types": 2, "options": {
+                "webhookUrl": url,
+                "jsonPayload": BASE64_STANDARD.encode(template),
+                "customHeaders": [
+                    {"key": "content-type", "value": "application/cloudevents+json"},
+                    {"key": "X-Source", "value": "seerr"},
+                ],
+            }}}),
+        )?;
+        webhook(env, Kind::MediaPending, Arc::new(pending("Plot"))).await?;
+        let (headers, body) = only(&seen)?;
+        let all = |name: &str| -> Vec<&[u8]> {
+            headers
+                .get_all(name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect()
+        };
+        assert_eq!(
+            all("content-type"),
+            [b"application/cloudevents+json"],
+            "the configured one alone"
+        );
+        assert_eq!(
+            all("accept"),
+            [b"application/json, text/plain, */*"],
+            "the default when none is configured"
+        );
+        assert_eq!(all("x-source"), [b"seerr"], "added");
+        assert_eq!(body, json!({"title": "Show (2011)"}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn titles_without_an_overview_leave_the_message_out() -> Result<()> {
+        let scratch = scratch::sqlite("notify-no-overview").await?;
+        let (url, seen) = receiver().await?;
+        let env = env(
+            &scratch,
+            &json!({
+                "slack": {"enabled": true, "types": 2, "embedPoster": true,
+                    "options": {"webhookUrl": url}},
+                "gotify": {"enabled": true, "types": 2,
+                    "options": {"url": url, "token": "t", "priority": 1}},
+            }),
+        )?;
+        let kind = Kind::MediaPending;
+        let blocks = |body: &Value| -> Vec<String> {
+            body.get("blocks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|b| js_string(b.get("type")).into_owned())
+                .collect()
+        };
+        slack(env.clone(), kind, Arc::new(pending(""))).await?;
+        assert_eq!(
+            blocks(&only(&seen)?.1),
+            ["context", "header", "section", "actions"],
+            "the fields alone, no empty text"
+        );
+        slack(env.clone(), kind, Arc::new(pending("Plot"))).await?;
+        assert_eq!(
+            blocks(&only(&seen)?.1),
+            ["context", "header", "section", "section", "actions"],
+            "with the overview"
+        );
+        gotify(env.clone(), kind, Arc::new(pending("")), true).await?;
+        let (_, body) = only(&seen)?;
+        let message = js_string(body.get("message")).into_owned();
+        assert!(message.starts_with("\n**Requested By:**"), "{message:?}");
+
+        let message = telegram_message(&env, kind, &pending(""), None);
+        assert!(
+            message.starts_with("*New Series Request \\- Show \\(2011\\)*\n\n*Requested By:*"),
+            "no blank line: {message:?}"
+        );
+        let body = pushover_payload(&env, kind, &pending(""), None).await;
+        let message = js_string(body.get("message")).into_owned();
+        assert!(
+            message.starts_with("<b>Show (2011)</b><small>\n\n<b>Requested By:"),
+            "no empty element: {message:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discord_embeds_stay_within_the_limits() -> Result<()> {
+        let scratch = scratch::sqlite("notify-discord-limits").await?;
+        let env = env(&scratch, &json!({}))?;
+        let comment = |text: String, description: String| Payload {
+            issue: Some(IssueInfo::default()),
+            comment: Some(CommentInfo {
+                message: text,
+                user: Person::default(),
+            }),
+            request: None,
+            extra: vec![(String::from("Affected Season"), "9".repeat(1500))],
+            ..pending(&description)
+        };
+        let embed = |payload: &Payload| discord_embed(&env, Kind::IssueComment, payload, None);
+        let size = |embed: &Value, pointer: &str| js_string(embed.pointer(pointer)).chars().count();
+        let texts = [
+            "/title",
+            "/description",
+            "/fields/0/name",
+            "/fields/0/value",
+            "/fields/1/name",
+            "/fields/1/value",
+        ];
+
+        let long = embed(&comment("😀".repeat(3000), "word ".repeat(1200)));
+        assert_eq!(size(&long, "/fields/0/value"), 1024, "a long comment");
+        assert_eq!(size(&long, "/fields/1/value"), 1024, "a long extra field");
+        assert!(size(&long, "/description") <= 4096, "a long description");
+        assert!(
+            texts.iter().map(|t| size(&long, t)).sum::<usize>() <= 6000,
+            "all of it together"
+        );
+        assert!(
+            js_string(long.pointer("/description")).ends_with('…'),
+            "says that more was written"
+        );
+
+        let full = "😀".repeat(1024);
+        let fits = embed(&comment(full.clone(), String::from("Broken")));
+        assert_eq!(
+            fits.pointer("/fields/0/value"),
+            Some(&Value::from(full)),
+            "an emoji counts once"
+        );
+        assert_eq!(fits.pointer("/description"), Some(&Value::from("Broken")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn telegram_captions_stay_within_the_limit() -> Result<()> {
+        let scratch = scratch::sqlite("notify-telegram-limits").await?;
+        let sent = |poster: bool, payload: &Payload| -> Result<(usize, String)> {
+            let env = env(&scratch, &json!({"telegram": {"embedPoster": poster}}))?;
+            let body = telegram_payload(&env, Kind::MediaPending, payload, None);
+            let key = if poster { "caption" } else { "text" };
+            let text = js_string(body.get(key)).into_owned();
+            Ok((telegram_len(&text), text))
+        };
+        assert_eq!(
+            telegram_len("*a\\.b* 😀\n[c\\]](https://x/(\\)y)!"),
+            10,
+            "what is shown, in UTF-16 units"
+        );
+
+        let request = |overview: &str, episodes: usize| Payload {
+            extra: vec![(
+                String::from("Requested Episodes"),
+                vec!["S01E01"; episodes].join(", "),
+            )],
+            ..pending(overview)
+        };
+        let overview = "A plot. ".repeat(62);
+        let (len, text) = sent(true, &request(&overview, 90))?;
+        assert!((1000..=1024).contains(&len), "just fits: {len}");
+        assert!(text.contains("…\n"), "the overview is cut: {text}");
+        assert!(
+            text.contains(&vec!["S01E01"; 90].join(", ")),
+            "the overview gives way to the episodes: {text}"
+        );
+        assert!(
+            text.ends_with("(https://seerr.example.com/a_(b\\)/tv/1399)"),
+            "the link stays whole: {text}"
+        );
+        assert_eq!(
+            sent(false, &request(&overview, 90))?.1,
+            telegram_message(
+                &env(&scratch, &json!({}))?,
+                Kind::MediaPending,
+                &request(&overview, 90),
+                None
+            ),
+            "a message without a poster has room for it all"
+        );
+
+        let (len, text) = sent(true, &request(&overview, 128))?;
+        assert!(len <= 1024, "episodes cut as well: {len}");
+        assert!(!text.contains("plot"), "after the overview: {text}");
+        let (len, _) = sent(false, &pending(&"😀.".repeat(3000)))?;
+        assert!((4090..=4096).contains(&len), "a long message: {len}");
+        Ok(())
+    }
 
     #[test]
     fn replace_like_javascript() {

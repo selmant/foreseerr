@@ -218,14 +218,14 @@ pub async fn run(
             continue;
         };
         summary.people += 1;
-        let watched = tokio::time::timeout(
+        let watched = crate::mappinglayer::watched::load_within(
+            &state,
+            &settings,
+            user_id,
             Duration::from_secs(20),
-            crate::mappinglayer::watched::load_combined(&state, &settings, user_id),
         )
-        .await
-        .ok()
-        .and_then(Result::ok);
-        if let Err(e) = signals::sync(&state, &settings, user_id, watched.as_ref(), true).await {
+        .await;
+        if let Err(e) = signals::sync(&state, &settings, user_id, Some(&watched), true).await {
             tracing::info!("finding what user {user_id} did with their picks failed: {e:#}");
         }
         if !policy.auto_picks {
