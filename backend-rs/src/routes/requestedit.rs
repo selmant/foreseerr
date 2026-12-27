@@ -879,7 +879,14 @@ fn edited_json(
 /// request managers any. The media and its seasons fall back afterwards.
 fn remove<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
-        forward_on_err!(ctx.no_query());
+        let withdraw = match ctx.req.uri.query() {
+            Some("pendingGroup=true") => true,
+            Some("pendingGroup=false") => false,
+            _ => {
+                forward_on_err!(ctx.no_query());
+                false
+            }
+        };
         let user = forward_on_err!(ctx.authenticated(0));
         let id = forward_on_err!(super::params::path_int(ctx, 0));
         let lc = lc(ctx);
@@ -890,6 +897,34 @@ fn remove<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(None) => return ctx.error(404, "Request not found."),
             Err(err) => return Outcome::forward(format!("loading request {id} failed: {err:#}")),
         };
+        if withdraw {
+            let manager = user.has_permission(MANAGE_REQUESTS);
+            if !manager && e.row.requested_by_id != Some(user.id) {
+                return ctx.error(403, "You cannot withdraw this request.");
+            }
+            if e.row.status != PENDING {
+                return ctx.error(409, "Only pending requests can be withdrawn.");
+            }
+            let mut group = match super::requestwrite::others_pending(ctx, &lc, &e).await {
+                Ok(rows) => rows,
+                Err(err) => return Outcome::forward(format!("loading pending group: {err:#}")),
+            };
+            if !manager
+                && group
+                    .iter()
+                    .any(|other| other.row.requested_by_id != Some(user.id))
+            {
+                return ctx.error(403, "You cannot withdraw this group.");
+            }
+            group.push(e);
+            return match remove_group(&ctx.state.db, &group).await {
+                Ok(()) => Ready::no_content(),
+                Err(err) => {
+                    tracing::error!("Withdrawing pending requests failed: {err:#}");
+                    ctx.error(500, "Unable to withdraw requests.")
+                }
+            };
+        }
         if !user.has_permission(MANAGE_REQUESTS) {
             match e.row.requested_by_id {
                 Some(owner) if owner == user.id && e.row.status == PENDING => {}
@@ -914,17 +949,31 @@ fn remove<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 
 /// The statements that delete a request, `afterRemove`'s writes after it.
 async fn removal(db: &Db, e: &Entity) -> anyhow::Result<Vec<(String, Vec<Bind>)>> {
+    removal_for(db, e, &[e.row.id]).await
+}
+
+async fn removal_for(db: &Db, e: &Entity, ids: &[i64]) -> anyhow::Result<Vec<(String, Vec<Bind>)>> {
     let mut statements = vec![(
         String::from(r#"DELETE FROM "media_request" WHERE "id" = ?1"#),
         vec![Bind::Int(e.row.id)],
     )];
-    statements.extend(crate::lifecycle::after_remove(db, e, &[e.row.id]).await?);
+    statements.extend(crate::lifecycle::after_remove(db, e, ids).await?);
     Ok(statements)
 }
 
 /// Those of [`removal`], in one transaction.
 async fn remove_with_hook(db: &Db, e: &Entity) -> anyhow::Result<()> {
-    let statements = removal(db, e).await?;
+    remove_group(db, std::slice::from_ref(e)).await
+}
+
+// Called under REQUEST_LOCK. Compute the status after all members have
+// gone, then commit the deletes and their lifecycle writes together.
+async fn remove_group(db: &Db, group: &[Entity]) -> anyhow::Result<()> {
+    let ids: Vec<_> = group.iter().map(|e| e.row.id).collect();
+    let mut statements = Vec::new();
+    for e in group {
+        statements.extend(removal_for(db, e, &ids).await?);
+    }
     let mut tx = Tx::begin(db).await?;
     for (sql, binds) in &statements {
         tx.execute(sql, binds).await?;
@@ -1225,6 +1274,35 @@ mod tests {
         )
         .await?;
         Ok((scratch, kit))
+    }
+
+    #[tokio::test]
+    async fn pending_withdrawal_is_atomic_and_cannot_delete_an_approval() -> anyhow::Result<()> {
+        let (scratch, kit) = limited_kit("withdraw-group", 4).await?;
+        let db = &scratch.db;
+        let withdraw = |user| {
+            kit.call(
+                remove,
+                (Method::DELETE, "/api/v1/request/1?pendingGroup=true"),
+                Some(user),
+                None,
+            )
+        };
+        let ids = r#"SELECT "id" FROM "media_request" ORDER BY "id""#;
+        assert_eq!(withdraw((2, 32)).await?.0, 403);
+        db.execute(r#"CREATE TRIGGER stop_delete BEFORE DELETE ON "media_request" WHEN OLD."id" = 1 BEGIN SELECT RAISE(ABORT,'busy'); END"#,&[]).await?;
+        assert_eq!(withdraw((1, 32)).await?.0, 500);
+        assert_eq!(ints(db, ids).await?, [1, 2, 3, 4]);
+        db.execute("DROP TRIGGER stop_delete", &[]).await?;
+        db.execute(r#"UPDATE "media_request" SET "status"=2 WHERE "id"=1"#, &[])
+            .await?;
+        assert_eq!(withdraw((1, MANAGE_REQUESTS)).await?.0, 409);
+        assert_eq!(ints(db, ids).await?, [1, 2, 3, 4]);
+        db.execute(r#"UPDATE "media_request" SET "status"=1 WHERE "id"=1"#, &[])
+            .await?;
+        assert_eq!(withdraw((1, 32)).await?.0, 204);
+        assert_eq!(ints(db, ids).await?, [3, 4]);
+        Ok(())
     }
 
     #[tokio::test]

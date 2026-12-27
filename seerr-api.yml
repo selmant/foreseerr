@@ -12069,9 +12069,17 @@ paths:
           example: '1'
           schema:
             type: string
+        - in: query
+          name: pendingGroup
+          description: Withdraw all pending versions together. The selected request must still be pending. Non-managers must own every pending member.
+          schema:
+            type: boolean
+            default: false
       responses:
         '204':
-          description: Succesfully removed request
+          description: Successfully removed request
+        '409':
+          description: The selected request is no longer pending
   /request/{requestId}/retry:
     post:
       summary: Retry failed request
