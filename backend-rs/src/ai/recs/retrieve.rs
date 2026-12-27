@@ -297,8 +297,28 @@ fn results(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The TMDB match for a title (and year): an exact title match in the
-/// right year first, then any exact match, then the top result.
+/// A title as compared: letters and digits only, so `WALL-E` finds `WALL·E`.
+fn plain(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether a TMDB title goes by this name, translated or original.
+#[must_use]
+pub fn is_named(v: &Value, title: &str) -> bool {
+    let wanted = plain(title);
+    !wanted.is_empty()
+        && ["title", "name", "original_title", "original_name"]
+            .iter()
+            .filter_map(|k| v.get(*k).and_then(Value::as_str))
+            .any(|t| plain(t) == wanted)
+}
+
+/// The TMDB match for a title (and year): the exact title match closest to
+/// that year, else the top result.
 pub async fn search_title(
     state: &AppState,
     language: &str,
@@ -318,6 +338,9 @@ pub async fn search_title(
     if year.is_some() {
         attempts.push(None);
     }
+    // The model may have the year wrong, so a loose match in that year only
+    // counts once the search without the year has no exact one either.
+    let mut top = None;
     for y in attempts {
         let mut params: Vec<(&str, String)> = vec![
             ("query", title.to_owned()),
@@ -332,23 +355,21 @@ pub async fn search_title(
             continue;
         };
         let found = results(&answer);
-        let wanted = title.trim().to_lowercase();
-        let named = |r: &&Value| {
-            ["title", "name", "original_title", "original_name"]
+        let exact =
+            found
                 .iter()
-                .filter_map(|k| r.get(*k).and_then(Value::as_str))
-                .any(|t| t.trim().to_lowercase() == wanted)
-        };
-        let best = found
-            .iter()
-            .find(|r| named(r) && (year.is_none() || year_of(r) == year))
-            .or_else(|| found.iter().find(named))
-            .or_else(|| found.first());
-        if let Some(c) = best.and_then(|r| candidate(r, media_type, source)) {
+                .filter(|r| is_named(r, title))
+                .min_by_key(|r| match (year, year_of(r)) {
+                    (Some(wanted), Some(y)) => wanted.abs_diff(y),
+                    (Some(_), None) => u64::MAX,
+                    (None, _) => 0,
+                });
+        if let Some(c) = exact.and_then(|r| candidate(r, media_type, source)) {
             return Some(c);
         }
+        top = top.or_else(|| found.first().and_then(|r| candidate(r, media_type, source)));
     }
-    None
+    top
 }
 
 async fn title_list(
@@ -712,11 +733,45 @@ const LIBRARY_SAMPLE: i64 = 60;
 /// Fails on database errors, so a library filter never runs on a guess.
 async fn library_keys(state: &AppState, wanted_too: bool) -> anyhow::Result<HashSet<Key>> {
     let statuses = if wanted_too { "2, 3, 4, 5" } else { "4, 5" };
+    media_keys(
+        state,
+        &format!(r#""status" IN ({statuses}) OR "status4k" IN ({statuses})"#),
+    )
+    .await
+}
+
+/// Titles never worth a pick for this request: blocklisted ones, and
+/// available or requested ones when the admin hides those. A library-only
+/// request asked for the available ones.
+///
+/// # Errors
+///
+/// Fails on database errors.
+pub async fn hidden_keys(
+    state: &AppState,
+    settings: &Settings,
+    availability: Option<&str>,
+) -> anyhow::Result<HashSet<Key>> {
+    let on = |pointer: &str| crate::settings::public::truthy(settings.get(pointer));
+    let mut hidden = String::from(r#""status" = 6"#);
+    if on("/main/hideAvailable") && availability != Some("library") {
+        hidden.push_str(r#" OR "status" IN (4, 5) OR "status4k" IN (4, 5)"#);
+    }
+    if on("/main/hideRequested") {
+        hidden.push_str(
+            r#" OR "id" IN (SELECT r."mediaId" FROM "media_request" r WHERE r."status" IN (1, 2))"#,
+        );
+    }
+    media_keys(state, &hidden).await
+}
+
+/// The titles of the media rows this condition matches.
+async fn media_keys(state: &AppState, filter: &str) -> anyhow::Result<HashSet<Key>> {
     Ok(state
         .db
         .rows(
             &format!(
-                r#"SELECT "mediaType", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE "status" IN ({statuses}) OR "status4k" IN ({statuses})"#
+                r#"SELECT "mediaType", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE {filter}"#
             ),
             &[],
         )
@@ -1164,5 +1219,72 @@ mod tests {
             vec![28],
             "movie genre"
         );
+    }
+
+    #[tokio::test]
+    async fn hides_what_the_server_hides() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-hidden").await?;
+        let db = &scratch.db;
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar") VALUES (1, 'hidden@example.test', 0, 1, '')"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "status4k") VALUES (1, 'movie', 1, 6, 6), (2, 'movie', 2, 5, 1), (3, 'tv', 3, 1, 4), (4, 'movie', 4, 2, 1), (5, 'movie', 5, 1, 1)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById") VALUES (1, 'movie', 4, 1), (3, 'movie', 5, 1)"#, &[]).await?;
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        let on = json!({"hideAvailable": true, "hideRequested": true});
+        for (main, availability, expected) in [
+            (json!({}), None, vec![("movie", 1)]),
+            (
+                on.clone(),
+                None,
+                vec![("movie", 1), ("movie", 2), ("movie", 4), ("tv", 3)],
+            ),
+            (on, Some("library"), vec![("movie", 1), ("movie", 4)]),
+        ] {
+            let settings = Settings::from_file_value(json!({"main": main}), None)?;
+            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, availability)
+                .await?
+                .into_iter()
+                .collect();
+            hidden.sort_unstable();
+            assert_eq!(hidden, expected, "{availability:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wrong_year_still_finds_the_title() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-title-year").await?;
+        let state = AppState::for_tests(scratch.db.clone(), &std::env::temp_dir())?;
+        let remember = |query: &str, year: Option<&str>, results: Value| {
+            let mut params = vec![
+                ("query", query),
+                ("page", "1"),
+                ("include_adult", "false"),
+                ("language", "en"),
+            ];
+            params.extend(year.map(|y| ("primary_release_year", y)));
+            crate::tmdb::remember_for_tests("/search/movie", &params, json!({"results": results}));
+        };
+        let making_of = json!({"id": 955_101, "title": "Making of Wrong-Year Fixture", "release_date": "2017-01-01"});
+        remember("Wrong Year Fixture", Some("2017"), json!([making_of]));
+        remember(
+            "Wrong Year Fixture",
+            None,
+            json!([
+                {"id": 955_102, "title": "Wrong-Year Fixture", "release_date": "1977-01-01"},
+                {"id": 955_103, "title": "Wrong-Year Fixture", "release_date": "2018-01-01"},
+            ]),
+        );
+        remember("Year Fixture Lost", Some("2017"), json!([making_of]));
+        remember("Year Fixture Lost", None, json!([]));
+        for (title, expected) in [
+            ("Wrong Year Fixture", 955_103),
+            ("Year Fixture Lost", 955_101),
+        ] {
+            let found = search_title(&state, "en", title, Some(2017), "movie", "idea", false).await;
+            assert_eq!(found.map(|c| c.tmdb_id), Some(expected), "{title}");
+        }
+        assert!(!is_named(&making_of, "Wrong Year Fixture"));
+        assert!(!is_named(&json!({"title": "?"}), "!"), "nothing to compare");
+        Ok(())
     }
 }

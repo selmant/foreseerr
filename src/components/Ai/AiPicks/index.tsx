@@ -279,6 +279,14 @@ const AiPicks = () => {
 
   const working = starting || isWorking(run);
   const saveFeedback = useAiFeedback(run, mutateRun);
+  const picks = visibleAiPicks(
+    run?.result?.picks ?? [],
+    settings.currentSettings,
+    hasPermission([Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST], {
+      type: 'or',
+    }),
+    run?.request.availability
+  );
 
   const start = async (request: AiRecommendRequest) => {
     setStarting(true);
@@ -678,7 +686,7 @@ const AiPicks = () => {
               <p className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-gray-500">
                 <span>
                   {intl.formatMessage(messages.pickedFrom, {
-                    picks: run.result.picks.length,
+                    picks: picks.length,
                     candidates: run.result.candidates,
                   })}
                 </span>
@@ -734,15 +742,7 @@ const AiPicks = () => {
             {intl.formatMessage(messages.feedbackHint)}
           </p>
           <ul className="cards-vertical">
-            {visibleAiPicks(
-              run.result.picks,
-              settings.currentSettings,
-              hasPermission(
-                [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
-                { type: 'or' }
-              ),
-              run.request.availability
-            ).map((pick) => (
+            {picks.map((pick) => (
               <li key={`${pick.mediaType}-${pick.tmdbId}`}>
                 <AiPickCard pick={pick} onFeedback={onFeedback} canExpand />
               </li>

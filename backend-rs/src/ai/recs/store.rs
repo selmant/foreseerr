@@ -270,8 +270,9 @@ pub async fn add_tokens(db: &Db, run_id: i64, tokens: crate::ai::Tokens) -> Resu
 
 /// What a deleted run keeps: no prompt, answer or picks, only the counts
 /// the daily limit and monthly budget read (so deleting history doesn't
-/// reset them). [`prune_runs`] removes these rows once they're past both.
-const SCRUB: &str = r#""stage" = 'deleted', "request" = '{}', "result" = NULL, "error" = NULL, "updatedAt" = CURRENT_TIMESTAMP"#;
+/// reset them), and an empty error when it failed, so [`last_weekly_at`]
+/// can tell. [`prune_runs`] removes these rows once they're past all of them.
+const SCRUB: &str = r#""stage" = 'deleted', "request" = '{}', "result" = NULL, "error" = CASE WHEN "stage" = 'failed' THEN '{}' END, "updatedAt" = CURRENT_TIMESTAMP"#;
 
 /// Scrubbed rows are dropped when they are this old (past any month).
 pub const DELETED_KEEP_DAYS: i64 = 40;
@@ -376,7 +377,9 @@ pub async fn latest_weekly(db: &Db, user_id: i64) -> Result<Option<Run>> {
         .and_then(run_of))
 }
 
-/// When this user's last weekly picks started (ISO), finished or not.
+/// When this user's last weekly picks started (ISO), finished or not, and
+/// also when they were deleted since: clearing or expiring the history
+/// doesn't make new ones due. Failed ones don't count.
 ///
 /// # Errors
 ///
@@ -386,7 +389,7 @@ pub async fn last_weekly_at(db: &Db, user_id: i64) -> Result<Option<String>> {
     Ok(db
         .rows(
             &format!(
-                r#"SELECT {created} AS "at" FROM "ai_run" WHERE "userId" = ?1 AND "origin" = 'weekly' AND "stage" NOT IN ('failed', 'deleted') ORDER BY "id" DESC LIMIT 1"#
+                r#"SELECT {created} AS "at" FROM "ai_run" WHERE "userId" = ?1 AND "origin" = 'weekly' AND "stage" <> 'failed' AND "error" IS NULL ORDER BY "id" DESC LIMIT 1"#
             ),
             &[Bind::Int(user_id)],
         )
@@ -1418,6 +1421,41 @@ mod review_tests {
                 .collect::<Vec<_>>(),
             [own]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_weekly_picks_still_count_but_failed_ones_do_not() -> Result<()> {
+        let scratch = database("weekly-due").await?;
+        let db = &scratch.db;
+        let two_days_ago = super::super::iso_since(Some(2 * 24 * 60));
+        let weekly = |failed: bool| {
+            let two_days_ago = two_days_ago.clone();
+            async move {
+                let id = create_run(db, 1, &json!({}), "own", None).await?;
+                if failed {
+                    fail(db, id, &json!({"message": "no"})).await?;
+                } else {
+                    finish(db, id, &json!({"picks": []})).await?;
+                }
+                db.execute(
+                    r#"UPDATE "ai_run" SET "origin" = 'weekly', "createdAt" = ?2 WHERE "id" = ?1"#,
+                    &[Bind::Int(id), Bind::Text(two_days_ago)],
+                )
+                .await
+            }
+        };
+        let yesterday = super::super::iso_since(Some(24 * 60));
+
+        weekly(true).await?;
+        assert_eq!(last_weekly_at(db, 1).await?, None, "failed");
+        assert_eq!(prune_runs(db, Some(&yesterday)).await?, 1);
+        assert_eq!(last_weekly_at(db, 1).await?, None, "failed, then expired");
+
+        weekly(false).await?;
+        assert_eq!(prune_runs(db, Some(&yesterday)).await?, 1);
+        assert!(latest_weekly(db, 1).await?.is_none(), "picks are gone");
+        assert_eq!(last_weekly_at(db, 1).await?, Some(two_days_ago.clone()));
         Ok(())
     }
 }

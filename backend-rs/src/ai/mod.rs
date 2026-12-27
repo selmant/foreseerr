@@ -842,7 +842,7 @@ async fn complete_inner(
 }
 
 /// Check a connection end to end: list models, then (when a model is
-/// chosen) send a tiny prompt.
+/// chosen) send a tiny prompt that asks for JSON, as every real request does.
 ///
 /// # Errors
 ///
@@ -865,20 +865,34 @@ pub async fn test(
     };
     let mut out = json!({"ok": true, "models": listed});
     if let Some(model) = model {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["reply"],
+            "properties": {"reply": {"type": "string"}},
+        });
         let answer = complete(
             state,
             conn,
             Some(model),
             &Prompt {
-                instructions: "You are a connectivity check. Reply with exactly: OK",
+                instructions:
+                    "You are a connectivity check. Answer with JSON only: {\"reply\": \"OK\"}",
                 input: "Reply with OK.",
-                schema: None,
+                schema: Some(("connection_test", &schema)),
             },
         )
         .await?;
+        let answer: Value = recs::prompts::parse_json(&answer).map_err(|_| {
+            AiError::upstream("The model's answer couldn't be read. Pick another model.")
+        })?;
+        let reply = answer
+            .get("reply")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if let Some(obj) = out.as_object_mut() {
             obj.insert(String::from("model"), Value::from(model));
-            obj.insert(String::from("reply"), Value::from(clip(answer.trim(), 40)));
+            obj.insert(String::from("reply"), Value::from(clip(reply.trim(), 40)));
         }
     }
     Ok(out)

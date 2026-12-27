@@ -3,7 +3,7 @@
 //!
 //! Like `/ai/me`, every route acts on the signed-in user only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,12 +15,20 @@ use super::movie::{map_movie_result, RelatedTitles};
 use super::ratingsenrich::enrich_results_with_ratings;
 use super::tv::map_tv_result;
 use super::{params, Outcome, Ready, Table};
-use crate::ai::recs::retrieve::kind_of;
+use crate::ai::recs::retrieve::{kind_of, Key};
 use crate::ai::recs::store::{self, Origin, Verdict};
 use crate::ai::recs::{self, prompts::TASTE_MAX_CHARS, Request};
 use crate::ai::{AiError, Policy};
 use crate::auth::CurrentUser;
 use crate::db::Bind;
+use crate::settings::public::truthy;
+
+/// `Permission.ADMIN`, `MANAGE_BLOCKLIST` and `VIEW_BLOCKLIST`.
+const ADMIN: i64 = 2;
+const MANAGE_BLOCKLIST: i64 = 268_435_456;
+const VIEW_BLOCKLIST: i64 = 1_073_741_824;
+/// `MediaStatus.BLOCKLISTED`.
+const BLOCKLISTED: i64 = 6;
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
 
@@ -297,6 +305,41 @@ async fn run_outcomes(ctx: &Ready<'_>, user_id: i64) -> Result<HashMap<i64, (i64
     Ok(out)
 }
 
+/// Picks of these runs that are blocklisted now and hidden from this
+/// person, by the rule the picks page applies.
+async fn hidden_picks(
+    ctx: &Ready<'_>,
+    user: &CurrentUser,
+    runs: &[store::Run],
+) -> Result<HashSet<Key>, AiError> {
+    let sees_blocklist = user.permissions & (ADMIN | MANAGE_BLOCKLIST | VIEW_BLOCKLIST) != 0;
+    if sees_blocklist && !truthy(ctx.settings.get("/main/hideBlocklisted")) {
+        return Ok(HashSet::new());
+    }
+    let mut hidden = HashSet::new();
+    for kind in ["movie", "tv"] {
+        let ids: Vec<i64> = runs
+            .iter()
+            .filter_map(|r| r.result.as_ref()?.get("picks")?.as_array())
+            .flatten()
+            .filter(|p| p.get("mediaType").and_then(Value::as_str) == Some(kind))
+            .filter_map(|p| p.get("tmdbId")?.as_i64())
+            .collect();
+        let rows = ctx
+            .state
+            .db
+            .related_media(&ids, kind, None)
+            .await
+            .map_err(|e| db_err(&e))?;
+        hidden.extend(
+            rows.iter()
+                .filter(|r| r.media.status == BLOCKLISTED)
+                .map(|r| (kind, r.media.tmdb_id)),
+        );
+    }
+    Ok(hidden)
+}
+
 /// `GET /ai/runs`: recent requests of their own (not Discover rows or
 /// weekly picks), with what they asked, a few posters and how they went.
 fn runs<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
@@ -307,17 +350,29 @@ fn runs<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             .await
             .map_err(|e| db_err(&e))?;
         let outcomes = run_outcomes(ctx, user.id).await?;
+        let hidden = hidden_picks(ctx, user, &list).await?;
+        let shows = |p: &Value| {
+            let key = (
+                p.get("mediaType").and_then(Value::as_str).map(kind_of),
+                p.get("tmdbId").and_then(Value::as_i64),
+            );
+            (user.show_adult || !p.get("tmdb").is_some_and(super::adultfilter::is_adult))
+                && !matches!(key, (Some(kind), Some(id)) if hidden.contains(&(kind, id)))
+        };
         let items: Vec<Value> = list
             .iter()
             .map(|r| {
-                let picks = r
+                let picks: Vec<&Value> = r
                     .result
                     .as_ref()
                     .and_then(|x| x.get("picks"))
-                    .and_then(Value::as_array);
-                let posters: Vec<Value> = picks
+                    .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
+                    .filter(|p| shows(p))
+                    .collect();
+                let posters: Vec<Value> = picks
+                    .iter()
                     .filter_map(|p| p.pointer("/tmdb/poster_path").cloned())
                     .filter(Value::is_string)
                     .take(4)
@@ -339,7 +394,7 @@ fn runs<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                     "availability": r.request.get("availability").cloned(),
                     "refinements": r.request.get("refinements").cloned(),
                     "headline": r.result.as_ref().and_then(|x| x.get("headline")).cloned(),
-                    "pickCount": picks.map_or(0, Vec::len),
+                    "pickCount": picks.len(),
                     "posters": posters,
                     "requested": requested,
                     "liked": liked,
@@ -718,6 +773,44 @@ mod tests {
             .await?;
         assert_eq!(status, 403);
         assert_eq!(store::server_runs_since(&scratch.db, 1, "2000").await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_runs_leave_out_adult_and_blocklisted_posters() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("ai-recent-posters").await?;
+        let db = &scratch.db;
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar") VALUES (1, 'recent@example.test', 0, 1, '')"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 11, 6)"#, &[]).await?;
+        let id = store::create_run(db, 1, &Request::default().to_json(None), "own", None).await?;
+        let pick = |id: i64, adult: bool| json!({"mediaType": "movie", "tmdbId": id, "tmdb": {"id": id, "title": "A pick", "adult": adult, "poster_path": format!("/{id}.jpg")}});
+        store::finish(
+            db,
+            id,
+            &json!({"picks": [pick(10, true), pick(11, false), pick(12, false)]}),
+        )
+        .await?;
+        for (hide, permissions, expected) in [
+            (false, 0, json!(["/12.jpg"])),
+            (false, VIEW_BLOCKLIST, json!(["/11.jpg", "/12.jpg"])),
+            (true, VIEW_BLOCKLIST, json!(["/12.jpg"])),
+        ] {
+            let kit = Kit::new(
+                "ai-recent-posters",
+                db.clone(),
+                json!({"ai": {"enabled": true}, "main": {"hideBlocklisted": hide}}),
+            )?;
+            let (status, body) = kit
+                .call(
+                    runs,
+                    (Method::GET, "/api/v1/ai/runs"),
+                    Some((1, permissions)),
+                    None,
+                )
+                .await?;
+            assert_eq!(status, 200);
+            assert_eq!(body.pointer("/0/posters"), Some(&expected));
+        }
         Ok(())
     }
 }

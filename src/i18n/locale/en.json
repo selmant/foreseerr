@@ -3360,7 +3360,7 @@
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.history": "Use my watch history",
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.historyData": "Request history",
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.historyDataHint": "Your AI requests, Discover row picks and weekly picks. Feedback and your taste card stay; reset them below.",
-  "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.historyHint": "Include a summary of what you have watched, rated and saved from your media server and linked trackers. Your prompt, taste card and feedback can still be sent to your AI provider when this is off. With web search enabled, searches based on your request and taste are sent through SearXNG.",
+  "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.historyHint": "Include a summary of what you have watched and rated on Jellyfin, Trakt, AniList and Simkl, and of your watchlist. Plex and Emby history isn’t included. Your prompt, taste card and feedback can still be sent to your AI provider when this is off. With web search enabled, searches based on your request and taste are sent through SearXNG.",
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.historySince": "On since {date}.",
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.learnHint": "Foreseerr also notices when you request a pick, and (with watch history on) when you watch or rate one, and learns from it.",
   "components.UserProfile.UserSettings.UserDiscoverSettings.AiPreferences.loadFailed": "Unable to load your AI preferences.",
