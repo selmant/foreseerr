@@ -551,7 +551,8 @@ fn bulk_update<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     })
 }
 
-/// `PUT /user/{id}`: username and permissions.
+/// `PUT /user/{id}`: username and permissions. The body may be a whole
+/// `User`; its other fields are ignored.
 fn update<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
@@ -559,9 +560,6 @@ fn update<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         // A failed lookup lands in the catch-all 404.
         let id = try_forward!(super::params::path_int(ctx, 0));
         let body = try_forward!(body_object(ctx));
-        if body.keys().any(|k| k != "username" && k != "permissions") {
-            return Outcome::forward(String::from("other User fields are the validator's"));
-        }
         try_forward!(check_fields(body, &[("username", &[Kind::Text])]));
         let permissions = try_forward!(permissions_field(body));
         let (mut user, _) = match try_forward!(load_user(ctx, id).await) {
@@ -1255,5 +1253,43 @@ mod tests {
             check_fields(&body, &[("z", &[Kind::Int])]).is_ok(),
             "absent is fine"
         );
+    }
+
+    #[tokio::test]
+    async fn an_update_reads_only_username_and_permissions() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+        use serde_json::json;
+
+        let scratch = scratch::sqlite("userwrite-keys").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (5, 'five@example.test', '', 0)"#,
+            ],
+        )
+        .await?;
+        let kit = crate::routes::testkit::Kit::new("user-keys", db.clone(), json!({}))?;
+        let put = |permissions: i64| {
+            kit.call(
+                update,
+                (Method::PUT, "/api/v1/user/5"),
+                Some((3, MANAGE_USERS)),
+                Some(json!({
+                    "permissions": permissions, "movieQuotaLimit": 5,
+                    "email": "other@example.test", "userType": 2,
+                })),
+            )
+        };
+        assert_eq!(put(32).await?.0, 200, "updated");
+        assert_eq!(put(ADMIN).await?.0, 403, "still can't make an admin");
+        let stored = r#"SELECT COUNT(*) FROM "user" WHERE "id" = 5 AND "permissions" = 32 AND "movieQuotaLimit" IS NULL AND "email" = 'five@example.test' AND "userType" = 1"#;
+        assert_eq!(
+            scratch::ints(db, stored).await?,
+            [1],
+            "only the permissions changed"
+        );
+        Ok(())
     }
 }

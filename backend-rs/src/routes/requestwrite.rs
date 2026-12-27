@@ -56,6 +56,10 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             state: std::sync::Arc::clone(&ctx.shared),
             settings: std::sync::Arc::clone(&ctx.settings),
         };
+        // A replacement of the request must not come between reading and
+        // saving it: the status would go to a selection nobody judged, and
+        // the send would be taken for an outdated one.
+        let guard = super::requestcreate::REQUEST_LOCK.lock().await;
         let mut entity = match lc.load(id).await {
             Ok(Some(entity)) => entity,
             Ok(None) => return ctx.error(404, "Request not found."),
@@ -84,15 +88,22 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         entity.row.status = to;
         entity.row.modified_by_id = Some(viewer);
         entity.modified_by = Some(viewer_record);
-        if let Err(e) = lc.save(&mut entity).await {
-            tracing::error!("Error processing request update: {e:#}");
-            if crate::db::is_unique_violation(&e) {
-                return ctx.error(
-                    409,
-                    "An ongoing episode request already exists for this series.",
-                );
+        let saved = lc.write(&mut entity, true).await;
+        // The hooks ask other servers: nobody else may wait for those.
+        drop(guard);
+        match saved {
+            Ok(true) => lc.after_update(&mut entity).await,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::error!("Error processing request update: {e:#}");
+                if crate::db::is_unique_violation(&e) {
+                    return ctx.error(
+                        409,
+                        "An ongoing episode request already exists for this series.",
+                    );
+                }
+                return ctx.error(404, "Request not found.");
             }
-            return ctx.error(404, "Request not found.");
         }
         ctx.json(&fail_on_err!(ctx, entity_json(ctx, &entity, &downloads)))
     })
@@ -129,4 +140,46 @@ fn entity_json(ctx: &Ready<'_>, e: &Entity, downloads: &Downloads) -> Result<Val
     out.insert(String::from("episodes"), episodes_json(&e.row.episodes));
     out.insert(String::from("seasonCount"), count_of(&e.row.seasons));
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::json;
+
+    use super::*;
+    use crate::dbtx::scratch;
+    use crate::routes::requestcreate::REQUEST_LOCK;
+    use crate::routes::testkit::Kit;
+
+    #[tokio::test]
+    async fn a_request_is_judged_as_it_is_after_a_change() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestwrite-lock").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        let kit = Kit::new("requestwrite-lock", db.clone(), json!({}))?;
+        let held = REQUEST_LOCK.lock().await;
+        let change = async {
+            // Time to read the request, were it not to wait.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            scratch::run(db, &[r#"UPDATE "media_request" SET "status" = 3"#]).await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let approve = kit.call(
+            status,
+            (Method::POST, "/api/v1/request/1/approve"),
+            Some((1, 2)),
+            None,
+        );
+        let (answer, changed) = tokio::join!(approve, change);
+        changed?;
+        assert_eq!(answer?.0, 409, "no longer pending");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "status" FROM "media_request""#).await?,
+            [DECLINED],
+            "left as it is"
+        );
+        Ok(())
+    }
 }
