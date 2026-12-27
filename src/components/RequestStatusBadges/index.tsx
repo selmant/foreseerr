@@ -1,3 +1,12 @@
+import useRequestTargets from '@app/hooks/useRequestTargets';
+import { useVersionName } from '@app/hooks/useLabelledServices';
+import {
+  additionalTargets,
+  versionStatus,
+  requestedSeasons,
+  slotDownloads,
+} from '@app/utils/serviceRequestStatus';
+import { useIntl } from 'react-intl';
 import Badge from '@app/components/Common/Badge';
 import StatusBadge from '@app/components/StatusBadge';
 import useDeepLinks from '@app/hooks/useDeepLinks';
@@ -95,28 +104,82 @@ const RequestStatusBadge = ({
   );
 };
 
-/** The status of each request in an entry of the request list. */
 const RequestStatusBadges = ({
   requests,
+  titleRequests,
   ...props
 }: Pick<RequestStatusBadgeProps, 'title' | 'linked'> & {
   requests: RequestStatusBadgeProps['request'][];
-}) =>
-  requests.length > 1 ? (
-    <div className="flex flex-wrap gap-1">
-      {requests.map((request) => (
-        <RequestStatusBadge
-          key={request.id}
-          request={request}
-          named
-          {...props}
-        />
-      ))}
+  titleRequests?: MediaRequest[];
+}) => {
+  const first = requests[0];
+  const targets = useRequestTargets(first?.type ?? 'movie');
+  const extra = additionalTargets(requests, targets);
+  const versionName = useVersionName(extra.length ? first.type : undefined);
+  const intl = useIntl();
+  const named = requests.length + extra.length > 1;
+  const badges = requests.map((request) => (
+    <RequestStatusBadge
+      key={request.id}
+      request={request}
+      named={named}
+      {...props}
+    />
+  ));
+  if (!named) return badges;
+  const media = { ...first.media, requests: titleRequests };
+  const seasons = requestedSeasons(requests);
+  const numbers = [
+    ...new Set(
+      [...seasons, ...(first.episodes ?? [])].map((item) => item.seasonNumber)
+    ),
+  ];
+  return (
+    <div className="flex min-w-0 flex-wrap gap-1">
+      {badges}
+      {extra.map((target) => {
+        const label = versionName(target);
+        if (!label) return null;
+        const downloads = getRequestDownloadStatus(
+          target === 'standard'
+            ? media.downloadStatus
+            : slotDownloads(media, target),
+          first.type === 'tv'
+            ? { type: 'tv', seasons, episodes: first.episodes ?? [] }
+            : { type: 'movie' }
+        );
+        const status = versionStatus(media, target, numbers);
+        if (
+          !downloads.length &&
+          (status === MediaStatus.UNKNOWN || status === MediaStatus.PROCESSING)
+        ) {
+          return (
+            <Badge key={'copy-' + target}>
+              {intl.formatMessage(globalMessages.labelledstatus, {
+                label,
+                status: intl.formatMessage(
+                  status === MediaStatus.UNKNOWN
+                    ? globalMessages.unavailable
+                    : globalMessages.waitingForDownload
+                ),
+              })}
+            </Badge>
+          );
+        }
+        return (
+          <StatusBadge
+            key={'copy-' + target}
+            label={label}
+            status={downloads.length ? MediaStatus.PROCESSING : status}
+            downloadItem={downloads}
+            inProgress={downloads.length > 0}
+            title={props.title}
+            mediaType={first.type}
+          />
+        );
+      })}
     </div>
-  ) : (
-    requests.map((request) => (
-      <RequestStatusBadge key={request.id} request={request} {...props} />
-    ))
   );
+};
 
 export default RequestStatusBadges;

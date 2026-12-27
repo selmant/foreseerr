@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   changedTargets,
+  additionalTargets,
+  versionStatus,
   coveredSeasons,
   editedRequests,
   entryRequests,
@@ -478,5 +480,49 @@ it('submits only edited target lists, including explicit resets to inherited rou
   });
   assert.deepEqual(changedTargets(before, { movie: ['standard'], tv: [3] }), {
     movie: ['standard'],
+  });
+});
+
+describe('additional status badges', () => {
+  const standard = request({ isServiceRequest: false }, [1]);
+  it('adds only missing configured copies, without changing request membership', () => {
+    const group = [standard];
+    assert.deepEqual(additionalTargets(group, ['standard', DUB]), [DUB]);
+    assert.deepEqual(group, [standard]);
+    assert.deepEqual(additionalTargets([request()], ['standard', DUB]), [
+      'standard',
+    ]);
+    assert.deepEqual(
+      additionalTargets([standard, request()], ['standard', DUB]),
+      []
+    );
+    assert.deepEqual(additionalTargets(group, ['standard']), []);
+    assert.deepEqual(
+      additionalTargets([request({ is4k: true })], ['standard', DUB]),
+      []
+    );
+  });
+  it('does not treat a later available season as a download for the requested season', () => {
+    const title = media({
+      serviceStatuses: stored(MediaStatus.PARTIALLY_AVAILABLE, {
+        1: MediaStatus.PROCESSING,
+        2: MediaStatus.AVAILABLE,
+      }),
+    });
+    assert.equal(versionStatus(title, DUB, [1]), MediaStatus.PROCESSING);
+    assert.equal(versionStatus(title, DUB, [2]), MediaStatus.AVAILABLE);
+    assert.equal(
+      versionStatus(title, DUB, [1, 2]),
+      MediaStatus.PARTIALLY_AVAILABLE
+    );
+    assert.equal(versionStatus(title, DUB, [3]), MediaStatus.UNKNOWN);
+    assert.equal(versionStatus(title, 'standard', [1]), MediaStatus.AVAILABLE);
+  });
+  it('includes earlier pending requests and movie status', () => {
+    assert.equal(
+      versionStatus(media({ requests: [request()] }), DUB, []),
+      MediaStatus.PENDING
+    );
+    assert.equal(versionStatus(media(), DUB, []), MediaStatus.UNKNOWN);
   });
 });

@@ -377,3 +377,39 @@ export const requestedCopy = (
         jellyfinItemId: media.jellyfinMediaId,
       };
 };
+
+/** Display only. Other configured copies never become members of this request group. */
+export const additionalTargets = (
+  requests: Pick<MediaRequest, 'is4k' | 'serverId' | 'isServiceRequest'>[],
+  targets: RequestTarget[]
+) =>
+  !requests.length || requests.some((r) => r.is4k) || targets.length < 2
+    ? []
+    : targets.filter(
+        (target) => !requests.some((r) => requestTarget(r) === target)
+      );
+
+/** A later season may be available while the one in this row is still missing. */
+export const versionStatus = (
+  media: SlotMedia,
+  target: RequestTarget,
+  seasons: number[]
+): SlotStatus => {
+  if (!seasons.length) return slotStatus(media, target);
+  const states = seasons.map((n) => slotStatus(media, target, n));
+  if (states.every((s) => s === MediaStatus.AVAILABLE))
+    return MediaStatus.AVAILABLE;
+  if (
+    states.some(
+      (s) =>
+        s === MediaStatus.AVAILABLE || s === MediaStatus.PARTIALLY_AVAILABLE
+    )
+  )
+    return MediaStatus.PARTIALLY_AVAILABLE;
+  if (states.includes('failed')) return 'failed';
+  if (states.includes(MediaStatus.PROCESSING)) return MediaStatus.PROCESSING;
+  if (states.includes(MediaStatus.PENDING)) return MediaStatus.PENDING;
+  return states.every((s) => s === MediaStatus.DELETED)
+    ? MediaStatus.DELETED
+    : MediaStatus.UNKNOWN;
+};

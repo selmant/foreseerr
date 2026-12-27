@@ -544,6 +544,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
               <RequestStatusBadges
                 requests={requests}
                 title={isMovie(title) ? title.title : title.name}
+                titleRequests={title.mediaInfo?.requests}
               />
               <WatchAheadInactiveBadge request={requestData} className="ml-2" />
             </div>
