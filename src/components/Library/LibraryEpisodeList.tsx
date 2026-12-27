@@ -1,5 +1,7 @@
 import Button from '@app/components/Common/Button';
 import LibraryEpisodeWatchToggle from '@app/components/Library/LibraryEpisodeWatchToggle';
+import { playFirst } from '@app/components/Library/libraryPlayAction';
+import PlayVersions from '@app/components/Library/PlayVersions';
 import defineMessages from '@app/utils/defineMessages';
 import {
   MagnifyingGlassIcon,
@@ -127,7 +129,12 @@ const LibraryEpisodeList = ({
         >
           {visibleEpisodes.map((episode) => {
             const watched = isWatched(episode);
-            const upNext = !watched && episode.jellyfinItemId === playItemId;
+            // Jellyfin goes on in the version of the episode before it.
+            const upNext =
+              !watched &&
+              [episode, ...(episode.versions ?? [])].some(
+                (version) => version.jellyfinItemId === playItemId
+              );
             const progress = Math.max(
               0,
               Math.min(100, episode.progressPercent ?? 0)
@@ -215,21 +222,33 @@ const LibraryEpisodeList = ({
                   />
                 ) : null}
                 {episode.mediaUrl ? (
-                  <Button
-                    as="a"
-                    href={episode.mediaUrl}
-                    buttonType="primary"
-                    buttonSize="sm"
-                    className="min-h-11 shrink-0"
-                    aria-label={intl.formatMessage(messages.playEpisode, {
-                      action,
-                      episode: label,
-                    })}
-                    onClick={(event) => onPlay(event, episode)}
+                  <PlayVersions
+                    versions={episode.versions}
+                    title={label}
+                    className="shrink-0"
                   >
-                    <PlayIcon />
-                    <span>{action}</span>
-                  </Button>
+                    <Button
+                      as="a"
+                      href={
+                        playFirst(
+                          episode.versions,
+                          episode.jellyfinItemId,
+                          episode.mediaUrl
+                        ).url
+                      }
+                      buttonType="primary"
+                      buttonSize="sm"
+                      className="min-h-11 shrink-0"
+                      aria-label={intl.formatMessage(messages.playEpisode, {
+                        action,
+                        episode: label,
+                      })}
+                      onClick={(event) => onPlay(event, episode)}
+                    >
+                      <PlayIcon />
+                      <span>{action}</span>
+                    </Button>
+                  </PlayVersions>
                 ) : null}
               </li>
             );

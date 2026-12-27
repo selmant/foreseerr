@@ -145,6 +145,8 @@ documents it. With the version name `Dub`:
 - The label has to be the whole version name. Upper and lower case and extra
   spaces don't matter. `Dub 1080p` is another label.
 - Movies are compared with the Radarr names and series with the Sonarr names.
+- When a title has several versions, each user can choose
+  [which one plays first](/using-seerr/users/editing-users#version-to-play-first).
 - When you change the version name, rename the files too. Until then they count
   as the standard version.
 - Titles that an earlier scan already marked as available because of a named

@@ -9,6 +9,7 @@ use super::nodestate::{
     Field, NativeFut, Ty,
 };
 use super::{Outcome, Ready, Table};
+use crate::libraryversions::rename_play_version;
 use crate::requesttargets;
 use crate::servarr::api_timeout;
 use crate::serviceslot::{self, button_label, reads_as};
@@ -284,6 +285,17 @@ fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> 
     ))
 }
 
+/// Whether a server of either kind still has this version name. Users choose
+/// one name for the films and the series.
+fn names_a_server(doc: &Value, label: &str) -> bool {
+    ["/radarr", "/sonarr"].iter().any(|section| {
+        serviceslot::servers_in(doc, section)
+            .iter()
+            .filter_map(button_label)
+            .any(|other| reads_as(other) == reads_as(label))
+    })
+}
+
 /// `settings.<kind>.findIndex((r) => r.id === Number(req.params.id))`.
 /// `list.findIndex((r) => r.id === Number(req.params.id))`.
 fn find_index(list: &[Value], id: i64) -> Option<usize> {
@@ -441,12 +453,14 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(id) => id,
         Err(why) => return Outcome::forward(why),
     };
+    let mut renamed = None;
     let updated = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
             return Err(Box::new(not_found(ctx)));
         };
         settle_label(&mut body, list.get(index)).map_err(|why| Box::new(ctx.error(400, why)))?;
+        let old = list.get(index).and_then(button_label).map(str::to_owned);
         clear_defaults(list, &body);
         body.insert(String::from("id"), Value::from(id));
         let updated = Value::Object(body);
@@ -459,13 +473,24 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
             ))));
         };
         *slot = updated.clone();
+        renamed = old
+            .zip(button_label(&updated).map(str::to_owned))
+            .filter(|(old, new)| old != new && !names_a_server(doc, old));
         Ok(updated)
     })
     .await;
-    match updated {
-        Ok(updated) => ctx.json(&updated),
-        Err(outcome) => outcome,
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(outcome) => return outcome,
+    };
+    if let Some((old, new)) = renamed {
+        // The settings are saved by now. A user this fails for plays what
+        // the library puts first, as when the server is deleted.
+        if let Err(e) = rename_play_version(&ctx.state.db, &old, &new).await {
+            tracing::error!("Renaming the version \"{old}\" users play first failed: {e:#}");
+        }
     }
+    ctx.json(&updated)
 }
 
 /// `DELETE /settings/<kind>/{id}`: the removed server. A labelled one
@@ -1275,6 +1300,58 @@ mod tests {
             requesttargets::effective(&settings, None, "movie"),
             [serviceslot::Slot::Standard],
             "for everybody"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_renamed_version_still_plays_first() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("arrsettings-rename").await?;
+        let db = &scratch.db;
+        let kit = Kit::new("arrsettings-rename", db.clone(), json!({}))?;
+        assert_eq!(add(&kit, server(&json!({}))).await?.0, 201, "the default");
+        let named =
+            |label: &str| dub(&json!({"hostname": "dub", "apiKey": "dub", "buttonLabel": label}));
+        assert_eq!(id_of(&add(&kit, named("Dub")).await?), (201, Some(1)));
+        let sonarr = json!({"sonarr": [{"id": 7, "buttonLabel": "dub"}]});
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, sonarr))
+            .await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar") VALUES (1, 'a', ''), (2, 'b', ''), (3, 'c', '')"#,
+                r#"INSERT INTO "user_settings" ("userId", "playVersion") VALUES (1, 'DUB'), (2, 'standard'), (3, NULL)"#,
+            ],
+        )
+        .await?;
+        let stored = || async {
+            let rows = r#"SELECT "playVersion" AS "v" FROM "user_settings" ORDER BY "userId""#;
+            let rows = db.rows(rows, &[]).await?;
+            anyhow::Ok(
+                rows.iter()
+                    .map(|r| r.get("v").cloned().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(put(&kit, 1, named("Türkçe")).await?.0, 200, "renamed");
+        assert_eq!(
+            stored().await?,
+            [json!("DUB"), json!("standard"), Value::Null],
+            "Sonarr still has it"
+        );
+        let none = json!({"sonarr": Value::Null});
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, none))
+            .await?;
+        assert_eq!(put(&kit, 1, named("Dub")).await?.0, 200, "back");
+        assert_eq!(put(&kit, 1, named("Turkish")).await?.0, 200, "renamed");
+        assert_eq!(
+            stored().await?,
+            [json!("Turkish"), json!("standard"), Value::Null],
+            "whoever played it first still does"
         );
         Ok(())
     }

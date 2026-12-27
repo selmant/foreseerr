@@ -258,7 +258,14 @@ async fn adds_service_requests_to_existing_requests() -> Result<()> {
     assert_eq!(ran, ["AddPerServiceRequests1798300000000"], "only it ran");
     // The rows are read with the latest columns.
     let rest = run(&db, &all).await?;
-    assert_eq!(rest, ["AddRequestTargets1798400000000"], "one more");
+    assert_eq!(
+        rest,
+        [
+            "AddRequestTargets1798400000000",
+            "AddPlayVersion1798500000000"
+        ],
+        "the later ones"
+    );
     let request = db.request_by_id(3).await?.context("the request")?;
     assert!(!request.is_service_request, "not a service request");
     assert_eq!(request.request_group, None, "nor made with another");

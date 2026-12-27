@@ -24,10 +24,11 @@ use super::{assert_supported_schema, migrations, run, Migration};
 use crate::db::{Bind, Db};
 use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
+use crate::libraryversions::rename_play_version;
 use crate::serviceslot::{self, ServiceStatusRow, Slot};
 
 /// Where an upgrade starts: the last migration timestamp the source shipped.
-const SOURCES: [(&str, i64); 6] = [
+const SOURCES: [(&str, i64); 7] = [
     // Upstream Seerr at bd491c7e7ecf7d249da532f8fe9b82456ed6e42e, the
     // merge-base this fork's migration history continues from.
     ("seerr-baseline", 1_781_732_098_511),
@@ -36,6 +37,8 @@ const SOURCES: [(&str, i64); 6] = [
     ("foreseerr-v0.7.0", 1_787_440_000_000),
     ("foreseerr-v0.18.2", 1_794_666_034_616),
     (NAMED_SERVERS_FIRST, 1_794_666_034_616),
+    // The same preview on top of v0.18.3.
+    ("named-servers-v0.18.3", 1_798_400_000_000),
 ];
 
 /// A preview of the servers with a version name on top of v0.18.2, which
@@ -118,6 +121,11 @@ async fn upgrade(db: &Db, source: &str, cutoff: i64) -> Result<()> {
             .with_context(|| format!("seeding the {source} schema"))?;
     }
 
+    if db.is_postgres() && cutoff >= 1_798_200_000_000 {
+        // The setup of these versions does this for the ids it names.
+        db.execute(super::postgres::ADVANCE_USER_IDS, &[]).await?;
+    }
+
     let mut left = all.len() - shipped.len();
     if source == NAMED_SERVERS_FIRST {
         let early: Vec<&'static Migration> = all
@@ -191,7 +199,7 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
         r#"SELECT s."discoverRegion", s."watchlistSyncMovies", s."traktAccessToken",
                   s."traktUserId", s."autoCompleteSkippedEpisodeEndings",
                   s."autoCompleteSkippedEpisodeThreshold", s."watchAheadEpisodeCount",
-                  s."discoverFilterDefaults"
+                  s."discoverFilterDefaults", s."playVersion"
            FROM "user_settings" s JOIN "user" u ON u."id" = s."userId"
            WHERE u."email" = 'legacy-friend@seerr.dev'"#,
     )
@@ -209,6 +217,7 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
         "autoCompleteSkippedEpisodeEndings",
         "autoCompleteSkippedEpisodeThreshold",
         "watchAheadEpisodeCount",
+        "playVersion",
     ] {
         assert!(
             col(&settings, unset).is_null(),
@@ -274,6 +283,7 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
         Some(Slot::Standard),
         "{source}: still for the default copy"
     );
+    check_play_version(db, source).await?;
     check_groups(db, source, movie.id).await?;
     check_service_status(db, source, movie.id).await?;
     assert!(db.user(1).await?.is_some(), "{source}");
@@ -287,6 +297,24 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
         .await
         .context("adding a user after the upgrade")?;
     assert_eq!(added, 3, "{source}: the next free user id");
+    Ok(())
+}
+
+/// The version a user plays first, stored, renamed and read back.
+async fn check_play_version(db: &Db, source: &str) -> Result<()> {
+    for name in ["standard", "Türkçe Dublaj"] {
+        db.execute(
+            r#"UPDATE "user_settings" SET "playVersion" = ?1"#,
+            &[Bind::Text(String::from(name))],
+        )
+        .await?;
+        rename_play_version(db, "türkçe dublaj", "Turkish").await?;
+    }
+    let settings = db.user_record(2).await?.and_then(|(_, settings)| settings);
+    let name = settings.and_then(|s| s.play_version);
+    assert_eq!(name.as_deref(), Some("Turkish"), "{source}: played first");
+    db.execute(r#"UPDATE "user_settings" SET "playVersion" = NULL"#, &[])
+        .await?;
     Ok(())
 }
 

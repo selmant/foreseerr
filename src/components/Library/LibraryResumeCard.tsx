@@ -1,5 +1,7 @@
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
+import { playFirst } from '@app/components/Library/libraryPlayAction';
+import PlayVersions from '@app/components/Library/PlayVersions';
 import useLibraryPlay from '@app/components/Library/useLibraryPlay';
 import defineMessages from '@app/utils/defineMessages';
 import { PlayIcon } from '@heroicons/react/24/solid';
@@ -24,6 +26,7 @@ interface LibraryResumeCardProps {
 const LibraryResumeCard = ({ item, onOpen }: LibraryResumeCardProps) => {
   const intl = useIntl();
   const { playItem } = useLibraryPlay();
+  const playUrl = playFirst(item.versions, item.playItemId, item.mediaUrl).url;
   const progress = item.progressPercent ?? 0;
   const artwork = item.backdropUrl || item.posterUrl;
   const remainingMinutes =
@@ -85,34 +88,36 @@ const LibraryResumeCard = ({ item, onOpen }: LibraryResumeCardProps) => {
           </button>
         </h3>
         <div className="flex items-center justify-between gap-2">
-          <Button
-            as="a"
-            href={item.mediaUrl}
-            buttonType="primary"
-            buttonSize="sm"
-            className="min-h-11"
-            data-testid="library-resume-play"
-            aria-label={intl.formatMessage(
-              progress > 0 ? messages.resumeTitle : messages.playTitle,
-              {
-                title: item.title,
-                episode: item.subtitle ? ` · ${item.subtitle}` : '',
-              }
-            )}
-            onClick={(event) => {
-              if (!item.mediaUrl) {
-                event.preventDefault();
-              }
-              void playItem(event, item, onOpen);
-            }}
-          >
-            <PlayIcon />
-            <span>
-              {intl.formatMessage(
-                progress > 0 ? messages.resume : messages.play
+          <PlayVersions versions={item.versions} title={item.title}>
+            <Button
+              as="a"
+              href={playUrl}
+              buttonType="primary"
+              buttonSize="sm"
+              className="min-h-11"
+              data-testid="library-resume-play"
+              aria-label={intl.formatMessage(
+                progress > 0 ? messages.resumeTitle : messages.playTitle,
+                {
+                  title: item.title,
+                  episode: item.subtitle ? ` · ${item.subtitle}` : '',
+                }
               )}
-            </span>
-          </Button>
+              onClick={(event) => {
+                if (!playUrl) {
+                  event.preventDefault();
+                }
+                void playItem(event, item, onOpen);
+              }}
+            >
+              <PlayIcon />
+              <span>
+                {intl.formatMessage(
+                  progress > 0 ? messages.resume : messages.play
+                )}
+              </span>
+            </Button>
+          </PlayVersions>
           {progress > 0 ? (
             <span className="min-w-0 text-right text-xs leading-5 text-gray-400">
               {remainingMinutes && (

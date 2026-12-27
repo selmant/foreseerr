@@ -79,7 +79,10 @@ const DropdownItems = ({
       leaveFrom="opacity-100 scale-100"
       leaveTo="opacity-0 scale-95"
     >
+      {/* The menu is part of the page: a phone must be able to scroll to the
+          rows below the screen or under the bottom bar. */}
       <MenuItems
+        modal={false}
         className={[
           'absolute right-0 z-40 -mr-1 mt-2 w-56 origin-top-right rounded-md p-1 shadow-lg',
           dropdownType === 'ghost'

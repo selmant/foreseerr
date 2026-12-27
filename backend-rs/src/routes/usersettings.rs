@@ -8,8 +8,11 @@ use serde_json::{Map, Value};
 use super::{Outcome, Ready};
 use crate::auth::CurrentUser;
 use crate::db::{UserRecord, UserSettingsRecord};
+use crate::libraryversions::play_version;
 use crate::requesttargets;
+use crate::serviceslot::any_labelled;
 use crate::settings::public::truthy;
+use crate::settings::Settings;
 use crate::user::{discover_filter_defaults, notification_types};
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -165,6 +168,10 @@ pub(super) fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 s.is_some_and(|s| s.public.show_adult_content == Some(true)),
             )),
         );
+        put(
+            "playVersion",
+            play_version_json(&ctx.settings, s.and_then(|s| s.play_version.as_deref())),
+        );
         // Only for those who may send it back: the others are refused with
         // it, and /auth/me tells them where their requests go.
         if ctx.authenticated(MANAGE_USERS).is_ok() {
@@ -174,6 +181,17 @@ pub(super) fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             );
         }
         ctx.json(&Value::Object(out))
+    })
+}
+
+/// `playVersion` of a user's settings: null while they play what the library
+/// puts first, which is also what the name of a server that is gone does.
+/// `None` when no server has a version name, so that nobody is asked.
+pub(super) fn play_version_json(settings: &Settings, stored: Option<&str>) -> Option<Value> {
+    any_labelled(settings).then(|| {
+        stored
+            .and_then(|name| play_version(settings, name))
+            .map_or(Value::Null, Value::from)
     })
 }
 

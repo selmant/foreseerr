@@ -39,6 +39,8 @@ Foreseerr as usual; the app keeps you signed in.
 
 - Press Play on a title in Foreseerr. The app plays it from where you left
   off.
+- An episode played in another version than the one Jellyfin lists it by plays
+  alone: the next button and autoplay don't go on to the next episode.
 - The first time you play, the app signs its player in to Jellyfin as you,
   using your linked Jellyfin account. There is no separate Jellyfin sign-in.
   Foreseerr hands the player a single-use ticket for this, valid for a short

@@ -354,6 +354,14 @@ fn whole(body: &Map<String, Value>) -> Result<Vec<Item>, JfError> {
     items_or_empty(body)
 }
 
+/// The answer of `getEpisodes`, where a missing `Items` throws.
+fn listed_episodes(body: &Map<String, Value>, season_id: &str) -> Result<Vec<Item>, JfError> {
+    match body.get("Items") {
+        None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
+        Some(_) => Ok(of_season(items_or_empty(body)?, season_id)),
+    }
+}
+
 /// The episodes of season `id` that have files.
 fn of_season(items: Vec<Item>, id: &str) -> Vec<Item> {
     // Some servers answer with other seasons' episodes as well.
@@ -511,7 +519,7 @@ impl JellyfinClient {
                 &path,
                 &[
                     ("Limit", limit.to_string()),
-                    ("Fields", String::from("ProviderIds,Overview")),
+                    ("Fields", String::from("ProviderIds,Overview,MediaSources")),
                     ("IncludeItemTypes", String::from("Movie,Episode")),
                     ("EnableUserData", String::from("true")),
                     ("SortBy", String::from("DatePlayed")),
@@ -538,7 +546,7 @@ impl JellyfinClient {
                     ("SortBy", String::from("DateCreated")),
                     ("SortOrder", String::from("Descending")),
                     ("Limit", limit.to_string()),
-                    ("Fields", String::from(BROWSE_ITEM_FIELDS)),
+                    ("Fields", format!("{BROWSE_ITEM_FIELDS},MediaSources")),
                     ("EnableUserData", String::from("true")),
                 ],
             )
@@ -565,7 +573,7 @@ impl JellyfinClient {
             ("Limit", limit.to_string()),
             (
                 "Fields",
-                String::from("ProviderIds,Overview,DateCreated,PremiereDate"),
+                String::from("ProviderIds,Overview,DateCreated,PremiereDate,MediaSources"),
             ),
             ("EnableUserData", String::from("true")),
         ];
@@ -588,7 +596,7 @@ impl JellyfinClient {
         let mut params = vec![
             ("UserId", self.user()),
             ("Limit", limit.to_string()),
-            ("Fields", String::from("ProviderIds,Overview")),
+            ("Fields", String::from("ProviderIds,Overview,MediaSources")),
             ("EnableUserData", String::from("true")),
         ];
         if let Some(series) = series_id.filter(|s| !s.is_empty()) {
@@ -690,6 +698,24 @@ impl JellyfinClient {
         Ok(self.items_data(&[id.to_owned()]).await?.into_iter().next())
     }
 
+    /// An item by the user's own view of it. This also finds a version that
+    /// isn't the item's first, which the lists leave out; `None` when the
+    /// user has no such item.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails or the answer is unusual.
+    pub async fn version_data(&self, id: &str) -> Result<Option<Item>, JfError> {
+        let path = format!("/Users/{}/Items/{id}", self.user_id);
+        match self.get(&path, &[]).await {
+            Ok(body) => Item::parse(&Value::Object(body), true).map(Some),
+            Err(JfError::Failed {
+                status: Some(404), ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `getSeasons(seriesId)`, then `(seasons ?? []).filter(s => s?.Id)`.
     ///
     /// # Errors
@@ -742,10 +768,23 @@ impl JellyfinClient {
         let body = self
             .episodes_body(series_id, season_id, "ProviderIds,Overview")
             .await?;
-        match body.get("Items") {
-            None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
-            Some(_) => Ok(of_season(items_or_empty(&body)?, season_id)),
-        }
+        listed_episodes(&body, season_id)
+    }
+
+    /// [`episodes`](Self::episodes) with their versions.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails or the answer is unusual.
+    pub async fn episodes_and_versions(
+        &self,
+        series_id: &str,
+        season_id: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .episodes_body(series_id, season_id, "ProviderIds,Overview,MediaSources")
+            .await?;
+        listed_episodes(&body, season_id)
     }
 
     /// [`episodes`](Self::episodes) with their versions, and an error when

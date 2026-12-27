@@ -54,7 +54,7 @@ For a user with several versions, one press of the button:
 - counts once against the request limits.
 - is one entry in the request list. Approving, declining or editing it covers all of its versions, except that the server, quality profile and similar options are those of one version. Retrying and deleting are done per version.
 
-A user without the standard version can request whole seasons, but not single episodes or Watch Ahead. Watch links always open the standard version.
+A user without the standard version can request whole seasons, but not single episodes or Watch Ahead.
 
 These versions are also used for automatic requests from watchlists and for requests made on the user's behalf, unless a server is chosen in the request window. 4K requests are not affected.
 
@@ -67,6 +67,29 @@ Unless an override is configured, users are granted the global request limits.
 Note that users with the **Manage Users** permission are exempt from request limits, since that permission also grants the ability to submit requests on behalf of other users.
 
 Users are also unable to modify their own request limits.
+
+### Version to Play First
+
+Shown once a Radarr or Sonarr server has a [version name](/using-seerr/settings/services#version-name-optional), when your media server is Jellyfin. Users can change it for themselves, and users with the **Manage Users** permission for others.
+
+A movie or episode can have several versions in the library, for example a standard one and one named `Dub`. This setting decides which one the play button starts:
+
+| Selected                    | The play button starts                               |
+| --------------------------- | ---------------------------------------------------- |
+| As the library orders them  | The version Jellyfin puts first                      |
+| Standard                    | The first version that belongs to no named server    |
+| A version name, such as Dub | The version of the Radarr or Sonarr server so called |
+
+- The menu next to the play button has every version, whatever is selected here.
+- A title without the selected version plays the one Jellyfin puts first.
+- A version you have started but not finished comes first until you finish it, so that it resumes.
+- When a server's version name changes, the setting follows. When the server is deleted, the library's order applies again.
+
+See [Several versions of a title](/using-seerr/library#several-versions-of-a-title).
+
+:::warning
+Back up your database before upgrading to the version that adds this setting. The upgrade changes the database, and older versions refuse to start on it. To go back, restore the backup.
+:::
 
 ## Password
 

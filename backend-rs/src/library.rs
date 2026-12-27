@@ -17,8 +17,10 @@ use crate::librarymap::{
     apply_play_target, filter_playable, has_play_target, hydrate_forgotten, library_item_image_url,
     media_url_for_item, next_up_target, num, progress_from_item, quick_targets,
     resolve_series_play_target, resumable, safe_integer, series_of, sxe, title_from_item,
-    tmdb_from_providers, tmdb_from_raw, BrowseQuery, JsObj, MediaInfo, PlayTarget, MEDIA_COLUMNS,
+    tmdb_from_providers, tmdb_from_raw, versions_of, with_versions, BrowseQuery, Chosen, JsObj,
+    MediaInfo, MEDIA_COLUMNS,
 };
+use crate::libraryversions::PlayOrder;
 use crate::mediaactions::Env;
 use crate::routes::procstate::KeyLock;
 use crate::settings::public::truthy;
@@ -80,7 +82,13 @@ pub struct Linked {
     pub auto_complete: bool,
     /// `skippedEpisodeProgressThreshold(autoCompleteSkippedEpisodeThreshold)`.
     pub skip_threshold: f64,
+    /// Which version of a title the user is offered first.
+    pub order: PlayOrder,
 }
+
+/// Titles with what Play starts, and the episodes among those that were
+/// listed without their versions.
+type Enriched = (Vec<JsObj>, Vec<String>);
 
 /// The image route's result.
 #[derive(Debug)]
@@ -150,7 +158,7 @@ impl Lib<'_> {
             .state
             .db
             .rows(
-                r#"SELECT u."jellyfinUserId" AS "jellyfinUserId", u."jellyfinAuthToken" AS "jellyfinAuthToken", u."jellyfinDeviceId" AS "jellyfinDeviceId", s."autoCompleteSkippedEpisodeEndings" AS "autoComplete", s."autoCompleteSkippedEpisodeThreshold" AS "skipThreshold" FROM "user" u LEFT JOIN "user_settings" s ON s."userId" = u."id" WHERE u."id" = ?1"#,
+                r#"SELECT u."jellyfinUserId" AS "jellyfinUserId", u."jellyfinAuthToken" AS "jellyfinAuthToken", u."jellyfinDeviceId" AS "jellyfinDeviceId", s."autoCompleteSkippedEpisodeEndings" AS "autoComplete", s."autoCompleteSkippedEpisodeThreshold" AS "skipThreshold", s."playVersion" AS "playVersion" FROM "user" u LEFT JOIN "user_settings" s ON s."userId" = u."id" WHERE u."id" = ?1"#,
                 &[Bind::Int(self.user_id)],
             )
             .await
@@ -185,6 +193,7 @@ impl Lib<'_> {
             client,
             auto_complete,
             skip_threshold: skippedepisodes::progress_threshold(row.get("skipThreshold")),
+            order: PlayOrder::new(self.settings, text("playVersion")),
         })))
     }
 
@@ -294,22 +303,26 @@ impl Lib<'_> {
     /// # Errors
     ///
     /// Database errors and shapes Node has to judge.
-    pub async fn map_titles(&self, items: &[Item]) -> Result<Vec<JsObj>, String> {
+    pub async fn map_titles(
+        &self,
+        items: &[Item],
+        order: &PlayOrder,
+    ) -> Result<Vec<JsObj>, String> {
         let media = self.media_rows(items).await?;
         items
             .iter()
-            .map(|item| title_from_item(item, media.get(item.id()), self.settings))
+            .map(|item| title_from_item(item, media.get(item.id()), order, self.settings))
             .collect()
     }
 
     /// `enrichSeriesPlayTargets`.
     async fn enrich(
         &self,
-        client: &JellyfinClient,
+        Linked { client, order, .. }: &Linked,
         titles: Vec<JsObj>,
         lists: Option<(&[Item], &[Item])>,
         resolve_missing: bool,
-    ) -> Result<Vec<JsObj>, String> {
+    ) -> Result<Enriched, String> {
         let fetched;
         let (resume, next_up): (&[Item], &[Item]) = if let Some(lists) = lists {
             lists
@@ -319,9 +332,10 @@ impl Lib<'_> {
             fetched = (resume, next);
             (&fetched.0, &fetched.1)
         };
-        let mut titles = quick_targets(titles, resume, next_up);
+        let mut titles = quick_targets(titles, (resume, next_up), order, self.settings);
+        let mut unread = Vec::new();
         if !resolve_missing {
-            return Ok(titles);
+            return Ok((titles, unread));
         }
         let missing: Vec<(usize, String)> = titles
             .iter()
@@ -351,10 +365,13 @@ impl Lib<'_> {
                             .iter()
                             .filter(|e| e.str("SeriesId") == Some(series))
                             .collect();
-                        apply_play_target(
-                            title,
-                            resolve_series_play_target(series, &refs, &resumed),
-                        );
+                        let target = resolve_series_play_target(series, &refs, &resumed);
+                        if let Some((target, episode)) = &target {
+                            if episode.raw("MediaSources").is_none() {
+                                unread.push(target.play_item_id.clone());
+                            }
+                        }
+                        apply_play_target(title, target, order, self.settings);
                     }
                     Err(failure) => tracing::debug!(
                         "Failed to resolve series play target {series}: {}",
@@ -363,7 +380,39 @@ impl Lib<'_> {
                 }
             }
         }
-        Ok(titles)
+        Ok((titles, unread))
+    }
+
+    /// [`enrich`](Self::enrich), then read the versions still missing, all
+    /// at once. A list of every episode of a series doesn't ask for them.
+    async fn enrich_whole(
+        &self,
+        linked: &Linked,
+        titles: Vec<JsObj>,
+        lists: Option<(&[Item], &[Item])>,
+    ) -> Result<Vec<JsObj>, String> {
+        let (titles, unread) = self.enrich(linked, titles, lists, true).await?;
+        let titles = filter_playable(titles);
+        let items = self.read_items(&linked.client, &unread).await?;
+        Ok(with_versions(titles, &items, &linked.order, self.settings))
+    }
+
+    /// The items with these ids; none when Jellyfin doesn't answer, as they
+    /// only add to what is shown.
+    async fn read_items(
+        &self,
+        client: &JellyfinClient,
+        ids: &[String],
+    ) -> Result<Vec<Item>, String> {
+        Ok(
+            sure(client.items_data(ids).await)?.unwrap_or_else(|failure| {
+                tracing::debug!(
+                    "Failed to load library items from Jellyfin: {}",
+                    failure.message
+                );
+                Vec::new()
+            }),
+        )
     }
 
     /// `buildForgottenRequestsShelf(userId, limit)`.
@@ -533,7 +582,7 @@ impl Lib<'_> {
                 skippedepisodes::cleanup(self.user_id, &deps, resume, linked.skip_threshold).await;
         }
         let cleaned = linked.auto_complete;
-        self.watch_now_shelves(client, resume, lists, &failures)
+        self.watch_now_shelves(&linked, resume, lists, &failures)
             .await
             .map_err(|why| {
                 if cleaned {
@@ -548,7 +597,7 @@ impl Lib<'_> {
     /// remaining source lists; `failures` are the sources that failed.
     async fn watch_now_shelves(
         &self,
-        client: &JellyfinClient,
+        linked: &Linked,
         resume: Vec<Item>,
         mut lists: impl Iterator<Item = Option<Vec<Item>>>,
         failures: &[String],
@@ -557,10 +606,10 @@ impl Lib<'_> {
         let next_up = lists.next().flatten().unwrap_or_default();
         let latest_episodes = latest_episodes(lists.flatten())?;
         let (continuing, recent, recent_episodes, forgotten) = tokio::join!(
-            self.map_titles(&resume),
-            self.recently_added(client, &latest, &resume, &next_up),
-            self.recent_episodes(client, &latest_episodes),
-            self.ready_to_watch(client, &resume, &next_up)
+            self.map_titles(&resume, &linked.order),
+            self.recently_added(linked, &latest, &resume, &next_up),
+            self.recent_episodes(linked, &latest_episodes),
+            self.ready_to_watch(linked, &resume, &next_up)
         );
         let shelves: Vec<Value> = [
             ("continue", "Continue Watching", continuing?),
@@ -584,24 +633,22 @@ impl Lib<'_> {
 
     async fn recently_added(
         &self,
-        client: &JellyfinClient,
+        linked: &Linked,
         latest: &[Item],
         resume: &[Item],
         next_up: &[Item],
     ) -> Result<Vec<JsObj>, String> {
-        let titles = self.map_titles(latest).await?;
-        Ok(filter_playable(
-            self.enrich(client, titles, Some((resume, next_up)), true)
-                .await?,
-        ))
+        let titles = self.map_titles(latest, &linked.order).await?;
+        self.enrich_whole(linked, titles, Some((resume, next_up)))
+            .await
     }
 
     async fn recent_episodes(
         &self,
-        client: &JellyfinClient,
+        Linked { client, order, .. }: &Linked,
         episodes: &[Item],
     ) -> Result<Vec<JsObj>, String> {
-        let mut titles = self.map_titles(episodes).await?;
+        let mut titles = self.map_titles(episodes, order).await?;
         let mut series_ids: Vec<String> = Vec::new();
         for title in &titles {
             if truthy(title.get("tmdbId")) {
@@ -651,30 +698,23 @@ impl Lib<'_> {
 
     async fn ready_to_watch(
         &self,
-        client: &JellyfinClient,
+        linked: &Linked,
         resume: &[Item],
         next_up: &[Item],
     ) -> Result<Vec<JsObj>, String> {
         let base = self.forgotten_requests(16).await?;
-        let base = filter_playable(
-            self.enrich(client, base, Some((resume, next_up)), true)
-                .await?,
-        );
-        let ids: Vec<String> = base
+        let (base, unread) = self
+            .enrich(linked, base, Some((resume, next_up)), true)
+            .await?;
+        let base = filter_playable(base);
+        let mut ids: Vec<String> = base
             .iter()
             .filter_map(|t| t.str("jellyfinItemId").map(str::to_owned))
             .collect();
-        let items = match sure(client.items_data(&ids).await)? {
-            Ok(items) => items,
-            Err(failure) => {
-                tracing::debug!(
-                    "Failed to hydrate Ready to Watch items from Jellyfin: {}",
-                    failure.message
-                );
-                Vec::new()
-            }
-        };
-        Ok(hydrate_forgotten(base, &items))
+        ids.extend(unread);
+        let items = self.read_items(&linked.client, &ids).await?;
+        let titles = with_versions(base, &items, &linked.order, self.settings);
+        Ok(hydrate_forgotten(titles, &items))
     }
 
     /// `listAvailableLibrary`.
@@ -706,8 +746,8 @@ impl Lib<'_> {
                     return Ok(Page::empty("server_unreachable"));
                 }
             };
-            let titles = self.map_titles(&items).await?;
-            let mapped = filter_playable(self.enrich(client, titles, None, true).await?);
+            let titles = self.map_titles(&items, &linked.order).await?;
+            let mapped = self.enrich_whole(&linked, titles, None).await?;
             return Ok(Page {
                 total: to_f64(i64::try_from(mapped.len()).unwrap_or(i64::MAX)),
                 results: values(&mapped),
@@ -778,7 +818,7 @@ impl Lib<'_> {
         }
         let total = to_f64(total);
         if let Link::Linked(linked) = self.link().await? {
-            let enriched = filter_playable(self.enrich(&linked.client, titles, None, true).await?);
+            let enriched = self.enrich_whole(&linked, titles, None).await?;
             return Ok(Page {
                 results: values(&enriched),
                 total,
@@ -806,7 +846,7 @@ impl Lib<'_> {
         let params = crate::librarymap::browse_params(query, linked.client.user_id(), year)?;
         match sure(linked.client.browse(&params).await)? {
             Ok((items, total)) => {
-                let titles = self.map_titles(&items).await?;
+                let titles = self.map_titles(&items, &linked.order).await?;
                 Ok(Page {
                     results: values(&titles),
                     total,
@@ -869,6 +909,11 @@ impl Lib<'_> {
             Ok(stub(item_id, "movie", "Title", "server_unreachable"))
         };
         let item = match sure(client.item_data(item_id).await)? {
+            // Continue Watching lists a half-watched version by its own id.
+            Ok(None) => sure(client.version_data(item_id).await)?,
+            found => found,
+        };
+        let item = match item {
             Ok(Some(item)) => item,
             Ok(None) => return Ok(stub(item_id, "movie", "Title", "not_found")),
             Err(failure) => return unreachable(&failure),
@@ -890,8 +935,10 @@ impl Lib<'_> {
         let series_id = target.id().to_owned();
         let targets = [target];
         if is_series {
-            let (mapped, series) =
-                tokio::join!(self.map_titles(&targets), self.series_detail(&series_id));
+            let (mapped, series) = tokio::join!(
+                self.map_titles(&targets, &linked.order),
+                self.series_detail(&series_id)
+            );
             let (mapped, series) = (mapped?, series?);
             let title = mapped.first().cloned().unwrap_or_default();
             let extras = Extras {
@@ -900,11 +947,12 @@ impl Lib<'_> {
                 play_url: series.get("playUrl").cloned(),
                 subtitle: series.get("subtitle").cloned(),
                 start: series.get("startPositionTicks").cloned(),
+                versions: series.get("versions").cloned(),
                 code: series.get("code").cloned(),
             };
             return Ok(inspector_response(&title, extras));
         }
-        let mapped = self.map_titles(&targets).await?;
+        let mapped = self.map_titles(&targets, &linked.order).await?;
         let title = mapped.first().cloned().unwrap_or_default();
         let play_url = title
             .str("playItemId")
@@ -985,7 +1033,8 @@ impl Lib<'_> {
             .filter(|n| !n.is_empty())
             .unwrap_or("Series")
             .to_owned();
-        let mut target: Option<PlayTarget> = next_up.first().map(next_up_target);
+        let episodes;
+        let mut target: Option<Chosen<'_>> = next_up.first().map(next_up_target);
         if target.is_none() {
             let hit = resume
                 .iter()
@@ -996,7 +1045,8 @@ impl Lib<'_> {
         }
         if target.is_none() {
             match sure(client.series_episodes(series_id).await)? {
-                Ok(episodes) => {
+                Ok(all) => {
+                    episodes = all;
                     let refs: Vec<&Item> = episodes.iter().collect();
                     let resumed: Vec<&Item> = resume
                         .iter()
@@ -1010,6 +1060,18 @@ impl Lib<'_> {
                 ),
             }
         }
+        let versions = match &target {
+            // Found in the list of every episode, which doesn't ask for them.
+            Some((target, episode)) if episode.raw("MediaSources").is_none() => {
+                let ids = [target.play_item_id.clone()];
+                let read = self.read_items(client, &ids).await?;
+                read.first()
+                    .and_then(|item| versions_of(item, &linked.order, self.settings))
+            }
+            Some((_, episode)) => versions_of(episode, &linked.order, self.settings),
+            None => None,
+        };
+        let target = target.map(|(target, _)| target);
         let fake = Item::parse(
             &json!({"Id": series_id, "Type": "Series", "ProviderIds": {}}),
             true,
@@ -1042,6 +1104,7 @@ impl Lib<'_> {
         );
         out.set("startPositionTicks", target.and_then(|t| t.start));
         out.put("seasons", Value::Array(seasons));
+        out.set("versions", versions);
         Ok(out)
     }
 
@@ -1056,7 +1119,12 @@ impl Lib<'_> {
             Link::Code(code) => return Ok(stub(code)),
             Link::Linked(linked) => linked,
         };
-        let items = match sure(linked.client.episodes(series_id, season_id).await)? {
+        let items = match sure(
+            linked
+                .client
+                .episodes_and_versions(series_id, season_id)
+                .await,
+        )? {
             Ok(items) => items,
             Err(failure) => {
                 tracing::error!(
@@ -1098,6 +1166,7 @@ impl Lib<'_> {
                         item.played() || item.user_num("PlayedPercentage").unwrap_or(0.0) >= 95.0,
                     ),
                 );
+                out.set("versions", versions_of(item, &linked.order, self.settings));
                 out.to_value()
             })
             .collect();
@@ -1180,6 +1249,7 @@ struct Extras {
     subtitle: Option<Value>,
     start: Option<Value>,
     code: Option<Value>,
+    versions: Option<Value>,
 }
 
 /// `toInspectorResponse`.
@@ -1218,6 +1288,7 @@ fn inspector_response(title: &JsObj, extras: Extras) -> Value {
     }
     out.set("seasons", extras.seasons);
     out.set("code", extras.code);
+    out.set("versions", extras.versions.or_else(|| field("versions")));
     out.to_value()
 }
 
@@ -1279,6 +1350,216 @@ mod tests {
             r#"{"jellyfinItemId":"x","mediaType":"movie","title":"T","watched":false,"playUrl":"u","mediaId":3}"#,
             "toInspectorResponse order"
         );
+    }
+
+    use crate::fakejellyfin::{movie, series, version_of, Kit, DUB};
+
+    /// Two films (the first with two versions), a finished series and a
+    /// newer one that is next up, for a linked user who plays `first` first.
+    async fn versions_kit(tag: &str, first: Option<&str>) -> anyhow::Result<Kit> {
+        let mut items = vec![
+            movie(
+                "film",
+                101,
+                "Film (2001)",
+                &[
+                    ("Film (2001) - Orijinal", 1920),
+                    ("Film (2001) - Türkçe Dublaj", 1920),
+                ],
+            ),
+            movie("lone", 102, "Lone (2002)", &[("Lone (2002)", 1920)]),
+        ];
+        items.extend(series(
+            "show",
+            201,
+            &[&[&[" - Orijinal", " - Türkçe Dublaj"]]],
+        ));
+        let mut kit = Kit::new(tag, true, items).await?;
+        for section in ["radarr", "sonarr"] {
+            let servers = json!([{ "id": 0, "isDefault": true }, { "id": 1, "buttonLabel": DUB }]);
+            kit.set(section, servers);
+        }
+        let db = &kit.scratch.db;
+        db.execute(
+            r#"UPDATE "user" SET "jellyfinAuthToken" = 'token' WHERE "id" = 1"#,
+            &[],
+        )
+        .await?;
+        db.execute(
+            r#"INSERT INTO "user_settings" ("userId", "playVersion") VALUES (1, ?1)"#,
+            &[Bind::OptText(first.map(str::to_owned))],
+        )
+        .await?;
+        Ok(kit)
+    }
+
+    /// `versions` as `id=name`, with the id each link opens checked.
+    fn versions(title: &Value) -> Option<String> {
+        let list = title.get("versions")?.as_array()?;
+        let text = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let shown = list.iter().map(|version| {
+            let id = text(version, "jellyfinItemId");
+            let url = text(version, "mediaUrl");
+            assert!(url.contains(&format!("details?id={id}&")), "{url}");
+            format!("{id}={}", text(version, "name"))
+        });
+        Some(shown.collect::<Vec<_>>().join(" "))
+    }
+
+    /// Each shelf as `id: title ids -> versions`.
+    fn shelves(answer: &Value) -> Vec<String> {
+        let list = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for shelf in list(answer, "shelves") {
+            for title in list(&shelf, "items") {
+                let text = |v: &Value, key: &str| {
+                    v.get(key).and_then(Value::as_str).unwrap_or("-").to_owned()
+                };
+                out.push(format!(
+                    "{}: {} plays {}, {}",
+                    text(&shelf, "id"),
+                    text(&title, "jellyfinItemId"),
+                    text(&title, "playItemId"),
+                    versions(&title).unwrap_or_else(|| "one version".to_owned())
+                ));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn the_shelves_offer_every_version() -> anyhow::Result<()> {
+        let kit = versions_kit("library-versions", Some(DUB)).await?;
+        kit.scratch
+            .db
+            .execute(
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "jellyfinMediaId") VALUES (1, 'movie', 101, 5, 'film'), (2, 'tv', 201, 5, 'show')"#,
+                &[],
+            )
+            .await?;
+        kit.scratch
+            .db
+            .execute(
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById") VALUES (5, 'movie', 1, 1), (5, 'tv', 2, 1)"#,
+                &[],
+            )
+            .await?;
+        // The original is half watched: it stays first where it resumes.
+        let film = movie(
+            "other",
+            103,
+            "Other (2003)",
+            &[
+                ("Other (2003) - Türkçe Dublaj", 1920),
+                ("Other (2003) - Orijinal", 1920),
+            ],
+        );
+        kit.jellyfin
+            .watching(vec![version_of(&film, 1, 60)], vec![]);
+        let job = kit.job()?;
+        let lib = Lib {
+            state: &job.state,
+            settings: &job.settings,
+            user_id: 1,
+        };
+        let answer = lib
+            .watch_now()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(
+            shelves(&answer),
+            [
+                "continue: other-v1 plays other-v1, other-v1=Orijinal other=Türkçe Dublaj",
+                "recent: film plays film, film-v1=Türkçe Dublaj film=Orijinal",
+                "recent: lone plays lone, one version",
+                "recent: show plays show-s1e1, show-s1e1-v1=Türkçe Dublaj show-s1e1=Orijinal",
+                "recent-episodes: show-s1e1 plays show-s1e1, show-s1e1-v1=Türkçe Dublaj show-s1e1=Orijinal",
+                "forgotten: film plays film, film-v1=Türkçe Dublaj film=Orijinal",
+                "forgotten: show plays show-s1e1, show-s1e1-v1=Türkçe Dublaj show-s1e1=Orijinal",
+            ],
+            "the wanted version first; what Play sends otherwise is as it was"
+        );
+        let calls = kit.jellyfin.calls();
+        let by_id: Vec<&String> = calls.iter().filter(|c| c.contains("?ids=")).collect();
+        let asked: Vec<&str> = by_id
+            .iter()
+            .filter_map(|c| c.split(['=', '&']).nth(1))
+            .collect();
+        assert_eq!(
+            asked,
+            ["film,show,show-s1e1", "show-s1e1"],
+            "one request per shelf for what its lists lack"
+        );
+        assert_eq!(
+            calls.len(),
+            8,
+            "4 lists, those 2, and the show's episodes twice: {calls:#?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_details_offer_every_version() -> anyhow::Result<()> {
+        for (first, film, episode) in [
+            (
+                None,
+                "film=Orijinal film-v1=Türkçe Dublaj",
+                "show-s1e1=Orijinal show-s1e1-v1=Türkçe Dublaj",
+            ),
+            (
+                Some(DUB),
+                "film-v1=Türkçe Dublaj film=Orijinal",
+                "show-s1e1-v1=Türkçe Dublaj show-s1e1=Orijinal",
+            ),
+        ] {
+            let kit = versions_kit("library-details", first).await?;
+            let job = kit.job()?;
+            let lib = Lib {
+                state: &job.state,
+                settings: &job.settings,
+                user_id: 1,
+            };
+            let inspect = |id: &'static str| {
+                let lib = &lib;
+                async move { lib.inspector(id).await.map_err(anyhow::Error::msg) }
+            };
+            let answer = inspect("film").await?;
+            assert_eq!(versions(&answer).as_deref(), Some(film), "{first:?}: film");
+            assert_eq!(answer.get("playItemId"), Some(&json!("film")), "as before");
+            let answer = inspect("lone").await?;
+            assert_eq!(answer.get("versions"), None, "one version: as it was");
+            let answer = inspect("show").await?;
+            assert_eq!(versions(&answer).as_deref(), Some(episode), "up next");
+            let answer = lib
+                .season_episodes("show", "show-s1")
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let listed = answer.pointer("/episodes/0").cloned().unwrap_or_default();
+            assert_eq!(versions(&listed).as_deref(), Some(episode), "the season");
+            assert_eq!(
+                listed.get("jellyfinItemId"),
+                Some(&json!("show-s1e1")),
+                "which is still told apart by its first version"
+            );
+
+            // As Continue Watching names a half-watched second version.
+            let answer = inspect("film-v1").await?;
+            assert_eq!(answer.get("code"), None, "found by its own id");
+            assert_eq!(answer.get("jellyfinItemId"), Some(&json!("film-v1")), "it");
+            let answer = inspect("gone").await?;
+            assert_eq!(answer.get("code"), Some(&json!("not_found")), "gone");
+        }
+        Ok(())
     }
 
     #[tokio::test]

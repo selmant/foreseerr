@@ -12,6 +12,8 @@ import Tag from '@app/components/Common/Tag';
 import Tooltip from '@app/components/Common/Tooltip';
 import ExternalLinkBlock from '@app/components/ExternalLinkBlock';
 import IssueModal from '@app/components/IssueModal';
+import { playFirst } from '@app/components/Library/libraryPlayAction';
+import useLibraryItem from '@app/components/Library/useLibraryItem';
 import ManageSlideOver from '@app/components/ManageSlideOver';
 import MediaActionDetailBar from '@app/components/MediaActions/MediaActionDetailBar';
 import MediaSlider from '@app/components/MediaSlider';
@@ -191,6 +193,22 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
 
   const standardLabel = useStandardLabel('movie', data?.mediaInfo);
 
+  const inJellyfin =
+    settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN;
+  const canWatch =
+    !!plexUrl &&
+    hasPermission([Permission.REQUEST, Permission.REQUEST_MOVIE], {
+      type: 'or',
+    });
+  const versions = useLibraryItem(
+    inJellyfin && canWatch ? data?.mediaInfo?.jellyfinMediaId : undefined
+  )?.versions;
+  const watch = playFirst(
+    versions,
+    data?.mediaInfo?.jellyfinMediaId ?? undefined,
+    plexUrl
+  );
+
   if (!data && !error) {
     return <LoadingSpinner />;
   }
@@ -202,28 +220,37 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
   const showAllStudios = data.productionCompanies.length <= minStudios + 1;
   const mediaLinks: PlayButtonLink[] = [];
 
-  if (
-    plexUrl &&
-    hasPermission([Permission.REQUEST, Permission.REQUEST_MOVIE], {
-      type: 'or',
-    })
-  ) {
+  if (canWatch && watch.url) {
     mediaLinks.push({
       text: intl.formatMessage(messages.watchIn, {
         server: getAvailableMediaServerName(),
       }),
-      url: plexUrl,
+      url: watch.url,
       svg: <PlayIcon />,
       native:
-        settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN &&
-        data.mediaInfo?.jellyfinMediaId
+        inJellyfin && watch.itemId
           ? {
               provider: 'jellyfin',
-              itemId: data.mediaInfo.jellyfinMediaId,
+              itemId: watch.itemId,
               quality: 'standard',
             }
           : undefined,
     });
+    mediaLinks.push(
+      ...(versions ?? []).map(
+        (version): PlayButtonLink => ({
+          text:
+            version.name ?? intl.formatMessage(globalMessages.standardversion),
+          url: version.mediaUrl ?? plexUrl,
+          svg: <PlayIcon />,
+          native: {
+            provider: 'jellyfin',
+            itemId: version.jellyfinItemId,
+            quality: 'standard',
+          },
+        })
+      )
+    );
   }
 
   if (
@@ -451,8 +478,8 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
               inProgress={(data.mediaInfo?.downloadStatus ?? []).length > 0}
               tmdbId={data.mediaInfo?.tmdbId}
               mediaType="movie"
-              plexUrl={plexUrl}
-              jellyfinItemId={data.mediaInfo?.jellyfinMediaId}
+              plexUrl={watch.url}
+              jellyfinItemId={watch.itemId}
               serviceUrl={data.mediaInfo?.serviceUrl}
             />
             {settings.currentSettings.movie4kEnabled &&
@@ -1004,7 +1031,9 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
                 imdbId={data.externalIds.imdbId}
                 rtUrl={ratingData?.rt?.url}
                 mediaUrl={
-                  data.mediaInfo?.mediaUrl ?? data.mediaInfo?.mediaUrl4k
+                  versions?.[0].mediaUrl ??
+                  data.mediaInfo?.mediaUrl ??
+                  data.mediaInfo?.mediaUrl4k
                 }
               />
             </div>

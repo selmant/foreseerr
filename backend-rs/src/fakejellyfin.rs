@@ -3,8 +3,9 @@
 //! It answers the scans' and the availability sync's requests the way
 //! Jellyfin 12.4 does: an item's `MediaSources` and `ProviderIds` only when
 //! the request's fields name them, one item for all versions of a title,
-//! and nothing for the id of a version that isn't the item's first. An
-//! item of [`in_library`] is only in that library, one of [`in_box_set`] is
+//! and nothing for the id of a version that isn't the item's first, except
+//! where the user's own view of one item is asked for. An item of
+//! [`in_library`] is only in that library, one of [`in_box_set`] is
 //! replaced by its box set in the lists that don't ask for the films.
 
 use std::fmt::Write as _;
@@ -35,6 +36,9 @@ struct Shared {
     failing: Vec<(String, u16)>,
     /// Texts whose requests are answered with this instead.
     replies: Vec<(String, Value)>,
+    /// The items of Continue Watching and of Next Up.
+    resume: Vec<Value>,
+    next_up: Vec<Value>,
 }
 
 /// The server; it runs until the test's runtime ends.
@@ -47,16 +51,22 @@ pub struct FakeJellyfin {
 /// The `MediaSources` of a movie or episode with these files (without the
 /// extension) in `folder`, each with its width. Jellyfin names a lone
 /// source after its file and several after what tells their files apart.
-fn sources(folder: &str, files: &[(&str, i64)]) -> Value {
+/// Each is an item with the id of its source; the first is the item `id`.
+fn sources(id: &str, folder: &str, files: &[(&str, i64)]) -> Value {
     files
         .iter()
-        .map(|(file, width)| {
+        .enumerate()
+        .map(|(index, (file, width))| {
             let name = match file.rsplit_once(" - ") {
                 Some((_, label)) if files.len() > 1 => label,
                 _ => file,
             };
+            let id = match index {
+                0 => id.to_owned(),
+                index => format!("{id}-v{index}"),
+            };
             json!({
-                "Id": format!("source-{file}"), "Name": name, "Type": "Default",
+                "Id": id, "Name": name, "Type": "Default",
                 "Path": format!("{folder}/{file}.mkv"),
                 "MediaStreams": [{ "Type": "Video", "Width": width }, { "Type": "Audio" }],
             })
@@ -71,7 +81,7 @@ pub fn movie(id: &str, tmdb_id: i64, title: &str, files: &[(&str, i64)]) -> Valu
         "Id": id, "Name": title, "Type": "Movie", "LocationType": "FileSystem",
         "DateCreated": "2026-01-02T03:04:05.0000000Z",
         "ProviderIds": { "Tmdb": tmdb_id.to_string() },
-        "MediaSources": sources(&format!("/media/movies/{title}"), files),
+        "MediaSources": sources(id, &format!("/media/movies/{title}"), files),
     })
 }
 
@@ -96,11 +106,12 @@ pub fn series(id: &str, tmdb_id: i64, seasons: &[&[&[&str]]]) -> Vec<Value> {
                 .map(|label| format!("Show - S{season:02}E{episode:02}{label}"))
                 .collect();
             let files: Vec<(&str, i64)> = names.iter().map(|n| (n.as_str(), 1920)).collect();
+            let episode_id = format!("{season_id}e{episode}");
             items.push(json!({
-                "Id": format!("{season_id}e{episode}"), "Name": "Episode", "Type": "Episode",
+                "Id": episode_id, "Name": "Episode", "Type": "Episode",
                 "SeriesId": id, "SeasonId": season_id, "ParentIndexNumber": season,
                 "IndexNumber": episode, "LocationType": "FileSystem",
-                "MediaSources": sources(&format!("/media/tv/Show/Season {season:02}"), &files),
+                "MediaSources": sources(&episode_id, &format!("/media/tv/Show/Season {season:02}"), &files),
             }));
         }
     }
@@ -112,6 +123,28 @@ fn with(mut item: Value, key: &str, value: Value) -> Value {
         map.insert(key.to_owned(), value);
     }
     item
+}
+
+/// The version `index` of an item, as Jellyfin shows it by its own id: with
+/// its source first and its own position.
+#[must_use]
+pub fn version_of(item: &Value, index: usize, seconds: i64) -> Value {
+    let mut sources = item
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(moved) = sources.get_mut(..=index) {
+        moved.rotate_right(1);
+    }
+    let id = sources.first().and_then(|s| s.get("Id")).cloned();
+    let item = with(item.clone(), "Id", id.unwrap_or_default());
+    let item = with(item, "MediaSources", Value::Array(sources));
+    with(
+        item,
+        "UserData",
+        json!({ "PlaybackPositionTicks": seconds * 10_000_000, "Played": false }),
+    )
 }
 
 /// The items in another library than the one that is enabled.
@@ -182,6 +215,13 @@ impl FakeJellyfin {
         lock(&self.shared).replies.push((text.to_owned(), body));
     }
 
+    /// What Continue Watching and Next Up list.
+    pub fn watching(&self, resume: Vec<Value>, next_up: Vec<Value>) {
+        let mut shared = lock(&self.shared);
+        shared.resume = resume;
+        shared.next_up = next_up;
+    }
+
     /// The requests so far, sorted (a scan makes two at a time).
     #[must_use]
     pub fn calls(&self) -> Vec<String> {
@@ -234,6 +274,19 @@ impl FakeJellyfin {
         let is = |item: &Value, key: &str, value: &str| {
             item.get(key).and_then(Value::as_str) == Some(value)
         };
+        let own = path
+            .strip_prefix("/Users/")
+            .and_then(|p| p.split_once("/Items/"))
+            .map(|(_, id)| id)
+            .filter(|id| *id != "Resume");
+        if let Some(id) = own {
+            let found = shared.items.iter().find_map(|item| {
+                let sources = item.get("MediaSources").and_then(Value::as_array)?;
+                let index = sources.iter().position(|source| is(source, "Id", id))?;
+                Some(version_of(item, index, 0))
+            });
+            return found.map_or_else(|| (404, json!({})), |item| (200, item));
+        }
         let show = path.strip_prefix("/Shows/").and_then(|p| p.split_once('/'));
         let wanted = |item: &Value| match (path, show) {
             ("/Items", _) => param("ids").map_or_else(
@@ -260,10 +313,14 @@ impl FakeJellyfin {
         let fields = param("fields").unwrap_or_default();
         let collapse =
             param("ids").is_none() && param("collapseBoxSetItems").as_deref() != Some("false");
-        let items: Vec<Value> = shared
-            .items
+        let (from, all) = match path {
+            "/Shows/NextUp" => (&shared.next_up, true),
+            path if path.ends_with("/Items/Resume") => (&shared.resume, true),
+            _ => (&shared.items, false),
+        };
+        let items: Vec<Value> = from
             .iter()
-            .filter(|item| wanted(item))
+            .filter(|item| all || wanted(item))
             .map(|item| {
                 if let Some(set) = item.get("BoxSet").filter(|_| collapse) {
                     return json!({ "Id": set, "Name": "Films", "Type": "BoxSet" });

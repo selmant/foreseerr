@@ -22,6 +22,9 @@ export interface UserSettingsGeneralResponse {
   autoCompleteSkippedEpisodeThreshold?: number;
   watchAheadEpisodeCount?: number;
   showAdultContent?: boolean;
+  /** `standard`, or the version name of a server; null plays what the library
+   * puts first. Left out while no server has a version name. */
+  playVersion?: string | null;
   /** Where this user's requests go; null follows the default. */
   requestTargets?: {
     movie: RequestTarget[] | null;

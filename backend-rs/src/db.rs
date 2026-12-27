@@ -2631,6 +2631,8 @@ pub struct UserSettingsRecord {
     pub media_actions_anilist_enabled: Option<bool>,
     /// `mediaActionsSimklEnabled`.
     pub media_actions_simkl_enabled: Option<bool>,
+    /// `playVersion` (`crate::libraryversions::PlayFirst`).
+    pub play_version: Option<String>,
 }
 
 /// How `GET /user` orders its page.
@@ -2690,7 +2692,7 @@ const SETTINGS_COLUMNS_SQLITE: &str = r#"s."id" AS "settingsId", s."locale", s."
     s."autoCompleteSkippedEpisodeEndings", s."autoCompleteSkippedEpisodeThreshold", s."watchAheadEpisodeCount",
     s."servarrInterventionsSeenAt", s."traktUsername", s."traktUserId", s."anilistUsername", s."anilistUserId",
     s."simklUsername", s."simklUserId", s."mediaActionsTraktEnabled", s."mediaActionsAnilistEnabled", s."mediaActionsSimklEnabled",
-    s."discoverFilterDefaults", s."notificationTypes", s."showAdultContent""#;
+    s."discoverFilterDefaults", s."notificationTypes", s."showAdultContent", s."playVersion""#;
 
 const SETTINGS_COLUMNS_PG: &str = r#"s."id"::bigint AS "settingsId", s."locale", s."discoverRegion", s."streamingRegion", s."originalLanguage",
     s."pgpKey", s."discordIds", s."pushbulletAccessToken", s."pushoverApplicationToken", s."pushoverUserKey", s."pushoverSound",
@@ -2700,7 +2702,7 @@ const SETTINGS_COLUMNS_PG: &str = r#"s."id"::bigint AS "settingsId", s."locale",
     to_char(s."servarrInterventionsSeenAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "servarrInterventionsSeenAt",
     s."traktUsername", s."traktUserId", s."anilistUsername", s."anilistUserId",
     s."simklUsername", s."simklUserId", s."mediaActionsTraktEnabled", s."mediaActionsAnilistEnabled", s."mediaActionsSimklEnabled",
-    s."discoverFilterDefaults", s."notificationTypes", s."showAdultContent""#;
+    s."discoverFilterDefaults", s."notificationTypes", s."showAdultContent", s."playVersion""#;
 
 /// The `ORDER BY` key for a sort, written as `createQueryBuilder` does.
 const fn user_sort_key(sort: UserSort) -> &'static str {
@@ -2886,6 +2888,7 @@ where
         media_actions_trakt_enabled: r.try_get("mediaActionsTraktEnabled")?,
         media_actions_anilist_enabled: r.try_get("mediaActionsAnilistEnabled")?,
         media_actions_simkl_enabled: r.try_get("mediaActionsSimklEnabled")?,
+        play_version: r.try_get("playVersion")?,
     }))
 }
 

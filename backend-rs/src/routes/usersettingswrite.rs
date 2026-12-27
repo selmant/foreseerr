@@ -17,6 +17,7 @@ use crate::auth::CurrentUser;
 use crate::db::{Bind, Db, UserRecord, UserSettingsRecord};
 use crate::dbtx::{self, Exec};
 use crate::jobs::syncutil::Tx;
+use crate::libraryversions::play_version;
 use crate::requesttargets;
 use crate::typeorm::{self, Changes};
 
@@ -135,7 +136,7 @@ const QUOTA_FIELDS: [(&str, &[Kind]); 4] = [
     ("tvQuotaDays", &[Kind::Int, Kind::Null]),
 ];
 
-const MAIN_FIELDS: [(&str, &[Kind]); 16] = [
+const MAIN_FIELDS: [(&str, &[Kind]); 17] = [
     ("username", &[Kind::Text, Kind::Null]),
     ("email", &[Kind::Text]),
     // `locale` is nullable in the schema, but the column is NOT NULL: a
@@ -160,6 +161,7 @@ const MAIN_FIELDS: [(&str, &[Kind]); 16] = [
     ),
     ("watchAheadEpisodeCount", &[Kind::Int, Kind::Null]),
     ("showAdultContent", &[Kind::Bool, Kind::Null]),
+    ("playVersion", &[Kind::Text, Kind::Null]),
 ];
 
 /// The integer settings, validated to their schema ranges; `None` means
@@ -206,6 +208,9 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(targets) => targets,
             Err(answer) => return *answer,
         };
+        let Ok(play_version) = sent_play_version(ctx, body) else {
+            return ctx.error(400, "No server has that version name.");
+        };
         let old_email = user.email.as_deref().unwrap_or("").to_lowercase();
         let email = if user.user_type == USER_TYPE_PLEX {
             old_email.clone()
@@ -242,7 +247,12 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             &stored_targets,
         );
         let settings_out = if let Some(s) = settings.as_ref() {
-            let changes = main_settings_changes(body, s, threshold, watch_ahead);
+            let mut changes = main_settings_changes(body, s, threshold, watch_ahead);
+            changes.assign(
+                "playVersion",
+                play_version.as_ref(),
+                &text(s.play_version.as_ref()),
+            );
             let written = changes.any() || typeorm::settings_change_by_itself(s);
             let saved = save(
                 &ctx.state.db,
@@ -257,7 +267,8 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             }
             main_settings_json(body, Some(s), written, threshold, watch_ahead)
         } else {
-            let columns = main_settings_columns(user.id, body, threshold, watch_ahead);
+            let mut columns = main_settings_columns(user.id, body, threshold, watch_ahead);
+            columns.extend(play_version.clone().map(|name| ("playVersion", name)));
             let saved = save(
                 &ctx.state.db,
                 user.id,
@@ -280,6 +291,13 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         );
         out.extend(settings_out);
         out.insert(String::from("email"), Value::from(email));
+        let plays_first = play_version
+            .unwrap_or_else(|| text(settings.as_ref().and_then(|s| s.play_version.as_ref())));
+        if let Some(name) =
+            super::usersettings::play_version_json(&ctx.settings, plays_first.as_str())
+        {
+            out.insert(String::from("playVersion"), name);
+        }
         // As the GET: only for those who may change it.
         if viewer.has_permission(MANAGE_USERS) {
             if let Some(targets) =
@@ -290,6 +308,21 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         }
         ctx.json(&Value::Object(out))
     })
+}
+
+/// The `playVersion` to store, `None` when the body leaves it alone.
+///
+/// # Errors
+///
+/// When it isn't the version name of a server.
+fn sent_play_version(ctx: &Ready<'_>, body: &Map<String, Value>) -> Result<Option<Value>, ()> {
+    match body.get("playVersion") {
+        None => Ok(None),
+        Some(Value::String(name)) => play_version(&ctx.settings, name)
+            .map(|name| Some(Value::from(name)))
+            .ok_or(()),
+        Some(_) => Ok(Some(Value::Null)),
+    }
 }
 
 /// The `requestTargets` to store: the stored ones with what the body
@@ -1081,6 +1114,98 @@ mod tests {
             Some(&json!("after")),
             "saved together"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn users_choose_the_version_played_first() -> anyhow::Result<()> {
+        use crate::routes::testkit::Kit;
+        let scratch = scratch::sqlite("usersettings-version").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES
+                (1, 'owner@example.test', '', 2), (2, 'user@example.test', '', 32), (3, 'other@example.test', '', 32)"#],
+        )
+        .await?;
+        let named = Kit::new(
+            "usersettings-version",
+            db.clone(),
+            json!({
+                "radarr": [{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Türkçe Dublaj"}],
+                "sonarr": [{"id": 1, "buttonLabel": "Kids"}],
+            }),
+        )?;
+        let uri = "/api/v1/user/2/settings/main";
+        let save = |kit, viewer, version: Value| {
+            let kit: &Kit = kit;
+            let body = json!({"username": "user", "playVersion": version});
+            kit.call(main, (Method::POST, uri), Some(viewer), Some(body))
+        };
+        let read = |kit, viewer| {
+            let kit: &Kit = kit;
+            let get = (Method::GET, uri);
+            kit.call(super::super::usersettings::main, get, Some(viewer), None)
+        };
+        let version = |answer: &(u16, Value)| answer.1.get("playVersion").cloned();
+        let (owner, user, other) = ((1, 2), (2, 32), (3, 32));
+
+        assert_eq!(
+            version(&read(&named, user).await?),
+            Some(Value::Null),
+            "as the library orders them"
+        );
+        // The first save makes the settings row, the later ones change it.
+        for (viewer, sent, stored) in [
+            (user, json!("türkçe dublaj"), json!("Türkçe Dublaj")),
+            (user, json!("Kids"), json!("Kids")),
+            (owner, json!("Standard"), json!("standard")),
+            (owner, Value::Null, Value::Null),
+            (user, json!("Kids"), json!("Kids")),
+        ] {
+            let saved = save(&named, viewer, sent.clone()).await?;
+            assert_eq!(saved.0, 200, "{sent}: {}", saved.1);
+            assert_eq!(version(&saved), Some(stored.clone()), "{sent}: answered");
+            let seen = read(&named, user).await?;
+            assert_eq!(version(&seen), Some(stored), "{sent}: read");
+        }
+        assert_eq!(
+            save(&named, other, json!("standard")).await?.0,
+            403,
+            "not theirs"
+        );
+        assert_eq!(
+            save(&named, user, json!("Dub")).await?.0,
+            400,
+            "no such name"
+        );
+        let silent = named
+            .call(
+                main,
+                (Method::POST, uri),
+                Some(user),
+                Some(json!({"username": "new"})),
+            )
+            .await?;
+        assert_eq!(
+            version(&silent),
+            Some(json!("Kids")),
+            "older clients keep it"
+        );
+
+        // The server is gone, and then every named one.
+        let renamed = Kit::new(
+            "usersettings-version-gone",
+            db.clone(),
+            json!({"radarr": [{"id": 1, "buttonLabel": "Türkçe Dublaj"}]}),
+        )?;
+        assert_eq!(
+            version(&read(&renamed, user).await?),
+            Some(Value::Null),
+            "gone"
+        );
+        let plain = Kit::new("usersettings-version-plain", db.clone(), json!({}))?;
+        assert_eq!(version(&read(&plain, user).await?), None, "nobody is asked");
         Ok(())
     }
 
