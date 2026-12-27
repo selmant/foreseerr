@@ -1474,7 +1474,7 @@ pub(super) mod tests {
     }
 
     /// Answer each request with the first route whose text is in its
-    /// target, 404 otherwise; the port.
+    /// target, 404 otherwise; the port. A status of 0 is never answered.
     pub(in crate::jobs) async fn serve(
         routes: Vec<(&'static str, u16, &'static str)>,
     ) -> Result<u16> {
@@ -1498,6 +1498,11 @@ pub(super) mod tests {
                     .iter()
                     .find(|(needle, _, _)| target.contains(needle))
                     .map_or((404, "{}"), |(_, status, body)| (*status, *body));
+                if status == 0 {
+                    // Kept open until the caller gives up.
+                    tokio::spawn(async move { socket.read(&mut buf).await });
+                    continue;
+                }
                 let answer = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

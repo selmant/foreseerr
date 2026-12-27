@@ -30,6 +30,8 @@ pub const PROCESSING: i64 = 3;
 pub const PARTIAL: i64 = 4;
 /// `MediaStatus.AVAILABLE`.
 pub const AVAILABLE: i64 = 5;
+/// `MediaStatus.BLOCKLISTED`.
+pub const BLOCKLISTED: i64 = 6;
 /// `MediaStatus.DELETED`.
 pub const DELETED: i64 = 7;
 
