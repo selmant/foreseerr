@@ -268,9 +268,10 @@ fn resolutions<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
         }
         let db = &ctx.state.db;
         let order = if name == "unmapped" {
-            "\"hitCount\" DESC, \"updatedAt\" DESC"
+            "\"hitCount\" DESC, \"updatedAt\" DESC, \"id\" DESC"
         } else {
-            "\"updatedAt\" DESC"
+            // An import stamps many rows alike; the id keeps pages apart.
+            "\"updatedAt\" DESC, \"id\" DESC"
         };
         let sql = format!(
             "SELECT {} FROM \"mapping_resolution\" WHERE \"origin\" IN ({origins}) \
@@ -868,5 +869,37 @@ mod tests {
         );
         assert!(parse_list_query("take=1").is_err(), "list required");
         assert!(parse_list_query("list=other").is_err(), "unknown list");
+    }
+
+    #[tokio::test]
+    async fn pages_of_an_import_do_not_overlap() -> Result<()> {
+        use crate::dbtx::scratch;
+        let scratch = scratch::sqlite("mapping-pages").await?;
+        for id in 1..=5 {
+            scratch
+                .db
+                .execute(
+                    r#"INSERT INTO "mapping_resolution" ("srcNs", "srcId", "mediaType", "origin", "checkedAt", "createdAt", "updatedAt")
+                       VALUES ('anilist', ?1, '', 'manual', '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000')"#,
+                    &[Bind::Text(id.to_string())],
+                )
+                .await?;
+        }
+        let kit = crate::routes::testkit::Kit::new("mapping-pages", scratch.db.clone(), json!({}))?;
+        let mut seen = Vec::new();
+        for skip in [0, 2, 4] {
+            let uri =
+                format!("/api/v1/settings/mapping/resolutions?list=manual&take=2&skip={skip}");
+            let (status, body) = kit
+                .call(resolutions, (Method::GET, &uri), Some((1, 2)), None)
+                .await?;
+            assert_eq!(status, 200, "{body}");
+            let rows = body.get("results").and_then(Value::as_array);
+            for row in rows.into_iter().flatten() {
+                seen.push(row.get("srcId").cloned().unwrap_or(Value::Null));
+            }
+        }
+        assert_eq!(seen, ["5", "4", "3", "2", "1"], "newest first, each once");
+        Ok(())
     }
 }

@@ -17,6 +17,7 @@ import axios from 'axios';
 import { useRef, useState } from 'react';
 import { useIntl, type IntlShape } from 'react-intl';
 import useSWR from 'swr';
+import { allCorrections, correctionBatches } from './corrections';
 
 const messages = defineMessages('components.Settings.SettingsMapping', {
   mapping: 'Mapping',
@@ -311,10 +312,13 @@ const SettingsMapping = () => {
   };
 
   const exportCorrections = async () => {
-    const { data } = await axios.get<ResolutionList>(
-      '/api/v1/settings/mapping/resolutions?list=manual&take=1000'
-    );
-    const blob = new Blob([JSON.stringify(data.results, null, 2)], {
+    const corrections = await allCorrections(async (take, skip) => {
+      const { data } = await axios.get<ResolutionList>(
+        `/api/v1/settings/mapping/resolutions?list=manual&take=${take}&skip=${skip}`
+      );
+      return data;
+    });
+    const blob = new Blob([JSON.stringify(corrections, null, 2)], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
@@ -329,24 +333,28 @@ const SettingsMapping = () => {
     try {
       const parsed = JSON.parse(await file.text());
       const corrections = Array.isArray(parsed) ? parsed : parsed.results;
-      const { data } = await axios.post(
-        '/api/v1/settings/mapping/corrections/import',
-        { corrections }
-      );
-      addToast(
-        intl.formatMessage(messages.imported, {
-          imported: data.imported,
-          skipped: data.skipped,
-        }),
-        { appearance: 'success', autoDismiss: true }
-      );
-      revalidateAll();
+      let imported = 0;
+      let skipped = 0;
+      for (const batch of correctionBatches(corrections)) {
+        const { data } = await axios.post(
+          '/api/v1/settings/mapping/corrections/import',
+          { corrections: batch }
+        );
+        imported += data.imported;
+        skipped += data.skipped;
+      }
+      addToast(intl.formatMessage(messages.imported, { imported, skipped }), {
+        appearance: 'success',
+        autoDismiss: true,
+      });
     } catch {
       addToast(intl.formatMessage(messages.importError), {
         appearance: 'error',
         autoDismiss: true,
       });
     }
+    // Earlier batches stay when a later one fails.
+    revalidateAll();
   };
 
   const datasets = status?.datasets ?? [];
