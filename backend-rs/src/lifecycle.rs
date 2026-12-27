@@ -1365,7 +1365,8 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
     let mut tx = Tx::begin(db).await?;
     let exec = &mut Exec::Tx(&mut tx);
     // A blocklisted title stays blocklisted whatever becomes of its old
-    // requests: only removing the blocklist entry lifts it.
+    // requests. Removing the blocklist entry lifts it, or a scan that finds
+    // files.
     if e.row.status == APPROVED
         && !matches!(
             current,
