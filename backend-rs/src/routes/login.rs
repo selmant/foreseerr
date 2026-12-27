@@ -326,8 +326,8 @@ mod tests {
         let filter = regex::Regex::new(
             r#".*\[warn\]\[(API|Auth)\]\: Failed sign-in attempt.*"ip":"(?P<host>[0-9a-f.:]+)""#,
         )?;
-        let scratch = crate::dbtx::scratch::sqlite("fail2ban").await?;
-        crate::dbtx::scratch::run(
+        let scratch = scratch::sqlite("fail2ban").await?;
+        scratch::run(
             &scratch.db,
             &[r#"INSERT INTO "user" ("email", "permissions", "avatar") VALUES ('plex@example.com', 2, '')"#],
         )
