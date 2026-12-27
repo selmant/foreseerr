@@ -35,12 +35,13 @@ const SOURCES: [(&str, i64); 4] = [
 
 /// The rows every source is seeded with, using only columns the baseline
 /// tables already have: two Plex users, an available movie with an
-/// approved request, the second user's settings and a built-in slider.
+/// approved request, the second user's settings and a built-in slider. The
+/// users name their ids, as the setup names the first administrator's.
 const SEED: [&str; 6] = [
-    r#"INSERT INTO "user" ("email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
-       VALUES ('legacy-admin@seerr.dev', 'legacy-admin', 1, 'legacy-token', 'legacy-admin', 1, 2, '/avatarproxy/legacy')"#,
-    r#"INSERT INTO "user" ("email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
-       VALUES ('legacy-friend@seerr.dev', 'legacy-friend', 2, 'legacy-friend-token', 'legacy-friend', 1, 32, '/avatarproxy/legacy-friend')"#,
+    r#"INSERT INTO "user" ("id", "email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
+       VALUES (1, 'legacy-admin@seerr.dev', 'legacy-admin', 1, 'legacy-token', 'legacy-admin', 1, 2, '/avatarproxy/legacy')"#,
+    r#"INSERT INTO "user" ("id", "email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
+       VALUES (2, 'legacy-friend@seerr.dev', 'legacy-friend', 2, 'legacy-friend-token', 'legacy-friend', 1, 32, '/avatarproxy/legacy-friend')"#,
     r#"INSERT INTO "media" ("mediaType", "tmdbId", "imdbId", "status", "status4k", "serviceId", "externalServiceId")
        VALUES ('movie', 603, 'tt0133093', 5, 1, 1, 42)"#,
     r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "modifiedById", "is4k", "serverId", "profileId", "rootFolder", "languageProfileId", "tags", "isAutoRequest")
@@ -246,6 +247,15 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
     assert_eq!(db.requests_of_media(movie.id).await?.len(), 1, "{source}");
     assert!(db.user(1).await?.is_some(), "{source}");
     assert_eq!(db.discover_sliders().await?.len(), 1, "{source}");
+
+    let added = db
+        .scalar(
+            r#"INSERT INTO "user" ("email", "avatar") VALUES ('new@seerr.dev', '') RETURNING CAST("id" AS BIGINT)"#,
+            &[],
+        )
+        .await
+        .context("adding a user after the upgrade")?;
+    assert_eq!(added, 3, "{source}: the next free user id");
     Ok(())
 }
 
