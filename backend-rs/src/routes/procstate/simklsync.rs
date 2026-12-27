@@ -24,6 +24,10 @@ use crate::state::AppState;
 
 /// `AUTO_SYNC_MIN_INTERVAL_MS`.
 const MIN_INTERVAL_MS: i64 = 15 * 60 * 1000;
+/// The same until a user's first sync succeeds: there is nothing to show
+/// in the meantime, so a short outage must not leave the library empty for
+/// a quarter of an hour.
+const FIRST_SYNC_INTERVAL_MS: i64 = 60 * 1000;
 /// `TYPES`: upstream bucket and local type.
 const TYPES: [(&str, &str); 3] = [("shows", "show"), ("movies", "movie"), ("anime", "anime")];
 const STATUSES: [&str; 5] = ["watching", "plantowatch", "hold", "completed", "dropped"];
@@ -112,15 +116,37 @@ async fn sync(state: &AppState, user_id: f64, force: bool) -> anyhow::Result<Val
     };
     let now = crate::clock::now_millis();
     if let Some(previous) = &previous {
-        let recent = previous
-            .last_checked_ms
-            .is_some_and(|at| now - at < MIN_INTERVAL_MS);
-        if !force && recent {
-            return Ok(result(false, false, previous.last_success.as_deref(), None));
+        if !force {
+            if let Some(answer) = throttled(previous, now) {
+                return Ok(answer);
+            }
         }
     }
     let outcome = attempt(state, id, previous.as_ref()).await;
     settle(&state.db, previous.as_ref(), outcome).await
+}
+
+/// The answer of a user checked too recently to ask Simkl again: stale,
+/// with the reason, while the first sync has yet to succeed.
+fn throttled(previous: &Previous, now: i64) -> Option<Value> {
+    let first = !previous.initial_sync_complete;
+    let interval = if first {
+        FIRST_SYNC_INTERVAL_MS
+    } else {
+        MIN_INTERVAL_MS
+    };
+    let error = previous.last_error.as_deref().filter(|_| first);
+    previous
+        .last_checked_ms
+        .is_some_and(|at| now - at < interval)
+        .then(|| {
+            result(
+                false,
+                error.is_some(),
+                previous.last_success.as_deref(),
+                error,
+            )
+        })
 }
 
 /// The `catch` block: a failure is saved on the state row and answered
@@ -189,6 +215,25 @@ async fn save_failure(db: &Db, previous: &Previous, message: &str) -> anyhow::Re
     Ok(())
 }
 
+/// A state row for a user whose first sync failed, so the next one waits
+/// too. Only while the account is linked: a rejected token just unlinked
+/// it, and a new link starts afresh.
+async fn save_first_failure(db: &Db, user_id: i64, message: &str) -> anyhow::Result<()> {
+    let sql = format!(
+        r#"INSERT INTO "simkl_sync_state" ("initialSyncComplete", "lastCheckedAt", "lastError", "userId")
+           SELECT FALSE, {}, ?2, "userId" FROM "user_settings"
+           WHERE "userId" = ?3 AND "simklAccessToken" IS NOT NULL"#,
+        date_param(db, 1)
+    );
+    let binds = [
+        date_bind(db, crate::clock::now_millis()),
+        Bind::Text(message.to_owned()),
+        Bind::Int(user_id),
+    ];
+    db.execute(&sql, &binds).await?;
+    Ok(())
+}
+
 /// The `try` block: everything that turns into `{ stale: true, error }`.
 async fn attempt(
     state: &AppState,
@@ -199,7 +244,23 @@ async fn attempt(
     let Some(user_id) = user_id else {
         return Err(String::from(crate::simklapi::NOT_LINKED));
     };
-    pull(&state.db, &client, user_id, previous).await
+    pull_noting_failure(&state.db, &client, user_id, previous).await
+}
+
+/// [`pull`], with a failure stored where [`settle`] has no row to put it.
+async fn pull_noting_failure(
+    db: &Db,
+    client: &crate::simklapi::Client,
+    user_id: i64,
+    previous: Option<&Previous>,
+) -> Result<Value, String> {
+    let outcome = pull(db, client, user_id, previous).await;
+    if let (Err(message), None) = (&outcome, previous) {
+        save_first_failure(db, user_id, message)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+    }
+    outcome
 }
 
 /// The two phases of Simkl's sync guide: `/sync/activities`, then only
@@ -259,7 +320,7 @@ async fn pull(
     let mut pull_all = moved.is_none();
     if let Some((Moved { statuses: true, .. }, from)) = &moved {
         let path = format!("/sync/all-items?date_from={from}&{EPISODE_PARAMS}");
-        match client.request(&path, None).await {
+        match list(client, &path).await {
             Ok(data) => changed = Some(data),
             // Too much changed for one call: pull everything again, split
             // as the initial import is.
@@ -275,10 +336,13 @@ async fn pull(
             // A rating change on a listed item moves only `rated_at`.
             if moved.ratings {
                 let path = format!("/sync/ratings?date_from={from}");
-                collect(&mut items, &get(client, &path).await?, None, false);
+                let data = list(client, &path).await.map_err(|e| e.message())?;
+                collect(&mut items, &data, None, false);
             }
             if moved.removals {
-                let data = get(client, "/sync/all-items?extended=simkl_ids_only").await?;
+                let data = list(client, "/sync/all-items?extended=simkl_ids_only")
+                    .await
+                    .map_err(|e| e.message())?;
                 let mut ids = HashSet::new();
                 for (item, kind) in sync_entries(&data, None) {
                     let item_ids = item
@@ -298,13 +362,13 @@ async fn pull(
             for (kind, local) in TYPES {
                 let episodes = local != "movie";
                 let params = if episodes { EPISODE_PARAMS } else { "" };
-                let batches = match client.request(&all_items(kind, None, params), None).await {
+                let batches = match list(client, &all_items(kind, None, params)).await {
                     Ok(data) => vec![data],
                     Err(failure) if is_max_items(&failure) => {
                         let mut batches = Vec::with_capacity(STATUSES.len());
                         for status in STATUSES {
-                            batches
-                                .push(get(client, &all_items(kind, Some(status), params)).await?);
+                            let path = all_items(kind, Some(status), params);
+                            batches.push(list(client, &path).await.map_err(|e| e.message())?);
                         }
                         batches
                     }
@@ -402,6 +466,22 @@ async fn user_client(
 /// `request('get', path)` as the sync's error text.
 async fn get(client: &crate::simklapi::Client, path: &str) -> Result<Value, String> {
     client.request(path, None).await.map_err(|e| e.message())
+}
+
+/// A list of the user's items (`null` when there are none). Anything else,
+/// such as a proxy's page, is a failure: read as an empty list it would
+/// remove the synced items.
+async fn list(
+    client: &crate::simklapi::Client,
+    path: &str,
+) -> Result<Value, crate::simklapi::Failure> {
+    let data = client.request(path, None).await?;
+    match data {
+        Value::Null | Value::Array(_) | Value::Object(_) => Ok(data),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => Err(
+            crate::simklapi::Failure::Other(String::from("Simkl answered without a list of items")),
+        ),
+    }
 }
 
 /// `scalar(activities.all)`.

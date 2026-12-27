@@ -250,7 +250,7 @@ async fn user_client(
         .db
         .rows(
             r#"SELECT "traktAccessToken" AS "access", "traktRefreshToken" AS "refresh",
-               CAST("traktTokenExpiresAt" AS TEXT) AS "expires"
+               CAST("traktTokenExpiresAt" AS TEXT) AS "expires", "traktUserId"
                FROM "user_settings" WHERE "userId" = ?1"#,
             &[Bind::Int(user_id)],
         )
@@ -267,7 +267,10 @@ async fn user_client(
         return Ok(Err(TraktError::NotLinked));
     };
     let expires_at = text("expires").map_or(0.0, |t| js_number_of_text(&t));
-    let refresher = UserRefresh { user_id };
+    let refresher = UserRefresh {
+        user_id,
+        account: text("traktUserId"),
+    };
     Ok(Ok(TraktClient::user(
         ctx.state.outbound.clone(),
         client_id,

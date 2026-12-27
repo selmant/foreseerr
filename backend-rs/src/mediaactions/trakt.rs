@@ -40,7 +40,7 @@ pub async fn user_client(
     let row = Env::user_settings_of(
         state,
         user,
-        r#""traktAccessToken" AS "access", "traktRefreshToken" AS "refresh", CAST("traktTokenExpiresAt" AS TEXT) AS "expires""#,
+        r#""traktAccessToken" AS "access", "traktRefreshToken" AS "refresh", CAST("traktTokenExpiresAt" AS TEXT) AS "expires", "traktUserId""#,
     )
     .await
     .map_err(TraktError::Other)?;
@@ -49,7 +49,10 @@ pub async fn user_client(
         return Err(TraktError::NotLinked);
     };
     let expires_at = text(row, "expires").map_or(0.0, |t| crate::jsval::number_of_str(&t));
-    let refresher = UserRefresh { user_id: user };
+    let refresher = UserRefresh {
+        user_id: user,
+        account: text(row, "traktUserId"),
+    };
     Ok(TraktClient::user(
         state.outbound.clone(),
         client_id,

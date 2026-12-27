@@ -707,14 +707,19 @@ fn apply_anilist_pending(user: i64, snapshot: &AnilistSnapshot) -> AnilistSnapsh
     }
 }
 
-/// `coalescePending`.
+/// `coalescePending`, one patch per list entry: two seasons can share a
+/// title, and neither takes the other's score.
 fn coalesce_anilist(patches: Vec<AnilistPending>) -> Vec<AnilistPending> {
     let mut out: Vec<AnilistPending> = Vec::new();
     for patch in patches {
-        match out
-            .iter_mut()
-            .find(|p| p.media_type == patch.media_type && p.tmdb_id == patch.tmdb_id)
-        {
+        match out.iter_mut().find(|p| {
+            let same_entry = p
+                .update
+                .anilist_id
+                .zip(patch.update.anilist_id)
+                .is_none_or(|(a, b)| a == b);
+            same_entry && p.media_type == patch.media_type && p.tmdb_id == patch.tmdb_id
+        }) {
             Some(previous) => {
                 previous.update = patch.update.over(previous.update.clone());
             }
@@ -1148,6 +1153,30 @@ mod tests {
             "planning"
         );
         assert_eq!(found.and_then(|e| e.rating), Some(8.0), "score kept");
+
+        // A patch of the title's other season takes nothing from the first.
+        patch_anilist(
+            9107,
+            MediaType::Movie,
+            128,
+            AnilistPatch {
+                watched: Some(true),
+                anilist_id: Some(165),
+                list_entry_id: Some(Some(100)),
+                ..AnilistPatch::default()
+            },
+        );
+        let snapshot = anilist_snapshot(9107).unwrap_or_default();
+        assert_eq!(
+            lookup_anilist_id(&snapshot, 164).and_then(|e| e.rating),
+            Some(8.0),
+            "first season"
+        );
+        assert_eq!(
+            lookup_anilist_id(&snapshot, 165).map(|e| e.rating),
+            Some(None),
+            "second season"
+        );
 
         // A default unwatch of an absent item adds no entry.
         seed_anilist(9108, AnilistSnapshot::default());

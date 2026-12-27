@@ -41,6 +41,10 @@ impl Seen {
     }
 }
 
+/// The status of an answer that starts as a 200 and breaks off before its
+/// body is complete.
+pub const CUT_OFF: u16 = 0;
+
 /// A handler's answer: status and JSON body.
 pub type Reply = Pin<Box<dyn Future<Output = (u16, Value)> + Send>>;
 /// Answers one request.
@@ -83,15 +87,26 @@ impl Stub {
                     guard(&log).push(request.clone());
                     let (status, body) = handler(request).await;
                     let body = body.to_string();
+                    let (status, missing) = if status == CUT_OFF {
+                        (200, 1)
+                    } else {
+                        (status, 0)
+                    };
                     let reply = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+                        body.len() + missing
                     );
                     stream.write_all(reply.as_bytes()).await.ok();
                 });
             }
         });
         Ok(Self { base, seen })
+    }
+
+    /// Where it listens, as `http://host:port`.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// The paths requested, in order.

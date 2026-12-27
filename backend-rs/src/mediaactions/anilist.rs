@@ -234,13 +234,27 @@ fn saved_status(saved: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `{ watched, rating, entry }` of `lookupAnilistItemStatus`.
-fn current(snapshot: &AnilistSnapshot, item: Item) -> (bool, Option<f64>, Option<AnilistEntry>) {
-    let entry = synccache::lookup_anilist(snapshot, item.media_type, item.tmdb_id).cloned();
+/// `{ watched, rating, entry }` of `lookupAnilistItemStatus`. Several list
+/// entries (the seasons of an anime) can share a title: the one the title
+/// maps to speaks for it, another only while that one isn't listed.
+fn current(
+    snapshot: &AnilistSnapshot,
+    item: Item,
+    anilist_id: i64,
+) -> (bool, Option<f64>, Option<AnilistEntry>) {
+    let entry = synccache::lookup_anilist_id(snapshot, anilist_id)
+        .or_else(|| synccache::lookup_anilist(snapshot, item.media_type, item.tmdb_id))
+        .cloned();
     let watched =
         synccache::is_anilist_watched_status(entry.as_ref().and_then(|e| e.status.as_deref()));
     let rating = entry.as_ref().and_then(|e| e.rating);
     (watched, rating, entry)
+}
+
+/// The id a change to the current entry goes to: that entry's own, so one
+/// season's score or status never lands on another.
+fn target(entry: Option<&AnilistEntry>, anilist_id: i64) -> i64 {
+    entry.map_or(anilist_id, |e| e.anilist_id)
 }
 
 /// `AnilistMediaActionProvider`.
@@ -257,12 +271,12 @@ impl<'a> AnilistProvider<'a> {
     }
 
     async fn read(&self, item: Item) -> Result<Status, Thrown> {
-        if mapped(self.env, item).await?.is_none() {
+        let Some(anilist_id) = mapped(self.env, item).await? else {
             return Ok(Status::failed(NOT_MAPPED));
-        }
+        };
         let (client, account) = user_context(self.env).await?;
         let snapshot = warm(self.env, &client, account).await?;
-        let (watched, rating, _) = current(&snapshot, item);
+        let (watched, rating, _) = current(&snapshot, item, anilist_id);
         Ok(Status::of(watched, rating))
     }
 
@@ -284,11 +298,11 @@ impl<'a> AnilistProvider<'a> {
             )
             .await
             .map_err(|e| format!("{e:#}"))?;
-            if id.is_none() {
+            let Some(id) = id else {
                 out.push((*item, Status::failed(NOT_MAPPED)));
                 continue;
-            }
-            let (watched, rating, _) = current(&snapshot, *item);
+            };
+            let (watched, rating, _) = current(&snapshot, *item, id);
             out.push((*item, Status::of(watched, rating)));
         }
         Ok(out)
@@ -300,7 +314,8 @@ impl<'a> AnilistProvider<'a> {
         };
         let (client, account) = user_context(self.env).await?;
         let snapshot = warm(self.env, &client, account).await?;
-        let (_, rating_now, entry) = current(&snapshot, item);
+        let entry = synccache::lookup_anilist_id(&snapshot, anilist_id);
+        let rating_now = entry.and_then(|e| e.rating);
         let rating = options.rating_stars.map(stars_to_provider).transpose()?;
         let save = Save {
             media_id: anilist_id,
@@ -335,7 +350,8 @@ impl<'a> AnilistProvider<'a> {
         };
         let (client, account) = user_context(self.env).await?;
         let snapshot = warm(self.env, &client, account).await?;
-        let (_, rating_now, entry) = current(&snapshot, item);
+        let (_, rating_now, entry) = current(&snapshot, item, anilist_id);
+        let anilist_id = target(entry.as_ref(), anilist_id);
         let entry_id = entry.and_then(|e| e.list_entry_id).filter(|id| *id != 0);
         let mut saved = None;
         if let Some(entry_id) = entry_id {
@@ -382,7 +398,8 @@ impl<'a> AnilistProvider<'a> {
         };
         let (client, account) = user_context(self.env).await?;
         let snapshot = warm(self.env, &client, account).await?;
-        let (watched, _, entry) = current(&snapshot, item);
+        let (watched, _, entry) = current(&snapshot, item, anilist_id);
+        let anilist_id = target(entry.as_ref(), anilist_id);
         let rating = stars_to_provider(stars)?;
         let save = Save {
             media_id: anilist_id,
@@ -515,11 +532,53 @@ mod tests {
             media_type: MediaType::Movie,
             tmdb_id: 128,
         };
-        let (watched, rating, entry) = current(&snapshot, movie);
+        let (watched, rating, entry) = current(&snapshot, movie, 164);
         let status = Status::of(watched, rating);
         assert!(status.watched, "completed is watched");
         assert_eq!(status.rating, Some(8.0), "score");
         assert_eq!(status.rating_stars, Some(4.0), "stars");
         assert_eq!(entry.and_then(|e| e.list_entry_id), Some(99), "entry");
+    }
+
+    #[test]
+    fn the_seasons_of_a_title_are_not_mixed() {
+        let season = |anilist_id, status: &str, rating| AnilistEntry {
+            anilist_id,
+            list_entry_id: Some(anilist_id * 10),
+            tmdb_id: 42,
+            media_type: MediaType::Tv,
+            status: Some(status.to_owned()),
+            rating: Some(rating),
+            progress: None,
+            episode_count: None,
+        };
+        let second = season(2, "CURRENT", 6.0);
+        let show = Item {
+            media_type: MediaType::Tv,
+            tmdb_id: 42,
+        };
+        let both = AnilistSnapshot {
+            entries: vec![second.clone(), season(1, "COMPLETED", 9.0)],
+            fetched_at: 0.0,
+        };
+        let (watched, rating, entry) = current(&both, show, 1);
+        assert!(watched, "the mapped season speaks for the title");
+        assert_eq!(rating, Some(9.0), "its own score");
+        assert_eq!(target(entry.as_ref(), 1), 1, "and takes the change");
+        assert_eq!(entry.and_then(|e| e.list_entry_id), Some(10), "its entry");
+
+        let only_second = AnilistSnapshot {
+            entries: vec![second],
+            fetched_at: 0.0,
+        };
+        let (_, rating, entry) = current(&only_second, show, 1);
+        assert_eq!(rating, Some(6.0), "the listed season stands in");
+        assert_eq!(
+            target(entry.as_ref(), 1),
+            2,
+            "its score is not saved to the season that isn't listed"
+        );
+        let (_, _, entry) = current(&AnilistSnapshot::default(), show, 1);
+        assert_eq!(target(entry.as_ref(), 1), 1, "nothing listed");
     }
 }

@@ -107,7 +107,12 @@ fn ids_entry(tmdb_id: i64, rating: Option<f64>) -> Value {
 ///
 /// Database failures.
 pub async fn available(env: &Env<'_>) -> Result<bool, Thrown> {
-    if env.provider_off("simkl") {
+    // Turning Simkl off keeps the users' links, so a token alone doesn't mean
+    // Simkl can be used.
+    let turned_off = crate::simklapi::effective_client_id(&env.settings)
+        .unwrap_or_default()
+        .is_empty();
+    if turned_off || env.provider_off("simkl") {
         return Ok(false);
     }
     let row = env
@@ -115,6 +120,17 @@ pub async fn available(env: &Env<'_>) -> Result<bool, Thrown> {
         .await?;
     Ok(text(row.as_ref(), "simklAccessToken").is_some()
         && !stored_false(row.as_ref(), "mediaActionsSimklEnabled"))
+}
+
+/// The latest watched row of a title. Several can share a TMDB id (the
+/// seasons of an anime), and Postgres would otherwise put the ones never
+/// watched first.
+fn status_sql(db: &crate::db::Db, media_type: MediaType) -> String {
+    format!(
+        r#"SELECT {} AS "lastWatchedAt", "userRating" FROM "simkl_sync_item" WHERE "userId" = ?1 AND "tmdbId" = ?2 AND {} ORDER BY "lastWatchedAt" DESC NULLS LAST LIMIT 1"#,
+        crate::naivetime::select(db, "\"lastWatchedAt\""),
+        type_filter(media_type)
+    )
 }
 
 /// `SimklMediaActionProvider`.
@@ -134,14 +150,17 @@ impl<'a> SimklProvider<'a> {
     /// row of the title after a sync.
     async fn read(&self, item: Item) -> Result<Status, Thrown> {
         sync(self.env, false).await?;
+        self.stored(item).await
+    }
+
+    /// [`Self::read`] without the sync.
+    async fn stored(&self, item: Item) -> Result<Status, Thrown> {
         let db = &self.env.state.db;
-        let sql = format!(
-            r#"SELECT {} AS "lastWatchedAt", "userRating" FROM "simkl_sync_item" WHERE "userId" = ?1 AND "tmdbId" = ?2 AND {} ORDER BY "lastWatchedAt" DESC LIMIT 1"#,
-            crate::naivetime::select(db, "\"lastWatchedAt\""),
-            type_filter(item.media_type)
-        );
         let rows = db
-            .rows(&sql, &[Bind::Int(self.env.user), Bind::Int(item.tmdb_id)])
+            .rows(
+                &status_sql(db, item.media_type),
+                &[Bind::Int(self.env.user), Bind::Int(item.tmdb_id)],
+            )
             .await
             .map_err(|e| format!("{e:#}"))?;
         let row = rows.first();
@@ -164,7 +183,7 @@ impl<'a> SimklProvider<'a> {
         sync(self.env, false).await?;
         let mut out = Vec::new();
         for item in items {
-            out.push((*item, self.read(*item).await?));
+            out.push((*item, self.stored(*item).await?));
         }
         Ok(out)
     }
@@ -183,7 +202,7 @@ impl<'a> SimklProvider<'a> {
             self.post(&client, "/sync/ratings", &body).await?;
         }
         sync(self.env, true).await?;
-        self.read(item).await
+        self.stored(item).await
     }
 
     async fn unmark(&self, item: Item, remove_rating: bool) -> Result<Status, Thrown> {
@@ -194,7 +213,7 @@ impl<'a> SimklProvider<'a> {
             self.post(&client, "/sync/ratings/remove", &body).await?;
         }
         sync(self.env, true).await?;
-        self.read(item).await
+        self.stored(item).await
     }
 
     async fn rate(&self, item: Item, stars: f64) -> Result<Status, Thrown> {
@@ -203,7 +222,7 @@ impl<'a> SimklProvider<'a> {
         let body = typed_body(item.media_type, ids_entry(item.tmdb_id, Some(rating)));
         self.post(&client, "/sync/ratings", &body).await?;
         sync(self.env, true).await?;
-        self.read(item).await
+        self.stored(item).await
     }
 }
 
@@ -302,6 +321,70 @@ mod tests {
             ["anime-film", "film"],
             "movie"
         );
+        Ok(())
+    }
+
+    use crate::dbtx::scratch;
+
+    /// User 7, linked to Simkl, whose first sync failed just now.
+    async fn linked(tag: &str) -> anyhow::Result<scratch::Scratch> {
+        let scratch = scratch::sqlite(tag).await?;
+        scratch::run(
+            &scratch.db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar") VALUES (7, 'simkl@example.test', '')"#,
+                r#"INSERT INTO "user_settings" ("userId", "simklAccessToken") VALUES (7, 'token')"#,
+                r#"INSERT INTO "simkl_sync_item" ("simklId", "simklType", "tmdbId", "title", "status", "userId", "lastWatchedAt", "userRating")
+                   VALUES ('1', 'anime', 42, 'First', 'completed', 7, '2026-01-01 00:00:00.000', 9),
+                          ('2', 'anime', 42, 'Second', 'plantowatch', 7, NULL, NULL)"#,
+            ],
+        )
+        .await?;
+        Ok(scratch)
+    }
+
+    fn state(db: &crate::db::Db, dir: &std::path::Path) -> anyhow::Result<crate::state::AppState> {
+        crate::state::AppState::for_tests(db.clone(), dir)
+    }
+
+    #[tokio::test]
+    async fn a_season_never_watched_does_not_hide_a_watched_one() -> anyhow::Result<()> {
+        let scratch = linked("simkl-seasons").await?;
+        let sql = status_sql(&scratch.db, MediaType::Tv);
+        // SQLite sorts NULL last on its own; Postgres has to be told.
+        assert!(sql.contains(r#""lastWatchedAt" DESC NULLS LAST"#), "{sql}");
+        let rows = scratch
+            .db
+            .rows(&sql, &[Bind::Int(7), Bind::Int(42)])
+            .await?;
+        assert_eq!(
+            rows.first()
+                .and_then(|r| r.get("userRating"))
+                .and_then(Value::as_f64),
+            Some(9.0),
+            "the watched season"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simkl_turned_off_is_not_available() -> anyhow::Result<()> {
+        let scratch = linked("simkl-off").await?;
+        let state = state(&scratch.db, &std::env::temp_dir())?;
+        for (simkl, expected) in [
+            (json!({"enabled": true}), true),
+            (json!({"enabled": false}), false),
+            (json!({"enabled": false, "clientId": "own"}), false),
+        ] {
+            let settings =
+                crate::settings::Settings::from_file_value(json!({ "simkl": simkl }), None)?;
+            let env = Env {
+                state: &state,
+                settings: std::sync::Arc::new(settings),
+                user: 7,
+            };
+            assert_eq!(available(&env).await, Ok(expected), "{simkl}");
+        }
         Ok(())
     }
 }

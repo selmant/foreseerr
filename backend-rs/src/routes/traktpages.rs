@@ -315,11 +315,13 @@ where
     Ok(out)
 }
 
-/// `hasAnimeKeyword`: TMDB's keyword list, remembered for a week.
-async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> Result<bool, Fail> {
+/// `hasAnimeKeyword`: TMDB's keyword list, remembered for a week. A title
+/// TMDB can't answer for counts as not anime: one deleted entry on a list
+/// must not fail the whole page.
+async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> bool {
     let tmdb = item.get("tmdbId");
     if !truthy(tmdb) || js_number(tmdb) <= 0.0 {
-        return Ok(false);
+        return false;
     }
     let media_type = js_string(item.get("mediaType")).into_owned();
     let id = js_string(tmdb).into_owned();
@@ -327,20 +329,22 @@ async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> Result<bool, Fail> {
     // The `anime-keyword:<type>:<id>` entries of the shared `tmdb` cache.
     let cached = crate::memcache::get(crate::memcache::CacheId::Tmdb, &key);
     if let Some(anime) = cached.and_then(|v| v.as_bool()) {
-        return Ok(anime);
+        return anime;
     }
     let kind = if media_type == "movie" { "movie" } else { "tv" };
-    let data = run
+    let answer = run
         .ctx
         .state
         .tmdb
         .raw(&format!("/{kind}/{id}/keywords"), &[], KEYWORDS_TTL_SECS)
-        .await
-        .map_err(|e| {
-            Fail::Error(format!(
-                "[TMDB] Failed to fetch keywords for {media_type}/{id}: {e:#}"
-            ))
-        })?;
+        .await;
+    let data = match answer {
+        Ok(data) => data,
+        Err(e) => {
+            keywords_failed(key, &e);
+            return false;
+        }
+    };
     let list = match &*data {
         Value::Array(list) => Some(list),
         Value::Object(_) => data
@@ -354,7 +358,22 @@ async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> Result<bool, Fail> {
             .any(|k| k.get("id").and_then(Value::as_f64) == Some(ANIME_KEYWORD_ID))
     });
     remember_anime(key, is_anime);
-    Ok(is_anime)
+    is_anime
+}
+
+/// A failed keyword lookup: only a title TMDB doesn't have is remembered,
+/// anything else is asked again on the next load.
+fn keywords_failed(key: String, error: &anyhow::Error) {
+    let gone = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<reqwest::Error>())
+        .and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND);
+    if gone {
+        remember_anime(key, false);
+    } else {
+        tracing::warn!("[TMDB] Failed to fetch keywords ({key}): {error:#}");
+    }
 }
 
 /// Store a verdict for a week.
@@ -377,7 +396,7 @@ async fn classify(run: &Run<'_>, items: Vec<Value>) -> Result<Vec<(Value, bool)>
         items
     };
     pairwise(hydrated, |item| async move {
-        let anime = has_anime_keyword(run, &item).await?;
+        let anime = has_anime_keyword(run, &item).await;
         Ok((item, anime))
     })
     .await
@@ -644,6 +663,28 @@ mod tests {
             2,
             "the watched movie goes, the show and unmapped stay"
         );
+    }
+
+    #[test]
+    fn a_failed_keyword_lookup_is_remembered_only_for_a_deleted_title() -> anyhow::Result<()> {
+        let failure = |status: u16| {
+            let response = axum::http::Response::builder().status(status).body("")?;
+            let error = reqwest::Response::from(response).error_for_status().err();
+            anyhow::Ok(
+                anyhow::Error::from(
+                    error.ok_or_else(|| anyhow::anyhow!("{status} is no failure"))?,
+                )
+                .context("GET /tv/1/keywords"),
+            )
+        };
+        let verdict = |key: &str| {
+            crate::memcache::get(crate::memcache::CacheId::Tmdb, key).and_then(|v| v.as_bool())
+        };
+        keywords_failed(String::from("anime-keyword:tv:gone"), &failure(404)?);
+        assert_eq!(verdict("anime-keyword:tv:gone"), Some(false), "deleted");
+        keywords_failed(String::from("anime-keyword:tv:busy"), &failure(503)?);
+        assert_eq!(verdict("anime-keyword:tv:busy"), None, "asked again");
+        Ok(())
     }
 
     /// `fill_pages` over raw pages of `20` items each, `has_more` on all but
