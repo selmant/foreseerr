@@ -1606,9 +1606,9 @@ fn unavailable_extra(row: &RequestRow) -> Option<(String, String)> {
     (!seasons.is_empty()).then(|| (String::from("Unavailable Seasons"), season_ranges(&seasons)))
 }
 
-/// The longest an extra field's list runs before the rest is counted, well
-/// under the 1024 characters of a Discord embed field.
-const EXTRA_MAX: usize = 400;
+/// The longest an extra field's list runs before the rest is counted: with
+/// the count it stays under the 1024 characters of a Discord embed field.
+const EXTRA_MAX: usize = 980;
 
 /// Runs of consecutive numbers, sorted: first and last of each.
 fn runs<K: Ord + Copy>(items: &[(K, i64)]) -> Vec<(K, i64, i64)> {
