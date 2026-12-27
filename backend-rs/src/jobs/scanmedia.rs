@@ -70,6 +70,27 @@ pub fn plan_season_resets(
     plan
 }
 
+/// The approved requests of one quality to decline once Sonarr pursues
+/// nothing of the title.
+///
+/// Ongoing (`after`) and Watch Ahead requests stay: between two episodes
+/// there is nothing to monitor, and `episode-request-sync` goes on with
+/// them. So do requests still waiting for a special, as specials may be
+/// left out of the scan.
+fn resettable(requests: &[RequestRow], four_k: bool) -> impl Iterator<Item = &RequestRow> {
+    requests.iter().filter(move |r| {
+        let waits = match r.episode_selection_type.as_deref() {
+            Some("after" | "watchAhead") => true,
+            Some(_) => r
+                .episodes
+                .iter()
+                .any(|e| e.season_number == 0 && e.status == APPROVED),
+            None => false,
+        };
+        r.is4k == four_k && r.status == APPROVED && !waits
+    })
+}
+
 /// `recordStatusReset` and `recordSeasonReset` for a scanned show.
 fn record_show_resets(
     resets: &std::sync::Mutex<Resets>,
@@ -966,6 +987,12 @@ impl Scan<'_> {
             .collect())
     }
 
+    /// [`Self::approved_requests`] without those [`resettable`] keeps.
+    async fn approved_title_requests(&self, media_id: i64, four_k: bool) -> Result<Vec<i64>> {
+        let requests = self.job.state.db.requests_of_media(media_id).await?;
+        Ok(resettable(&requests, four_k).map(|r| r.id).collect())
+    }
+
     /// `declineOrphanedRequests(media, is4k)` for the requests
     /// [`Self::approved_requests`] found.
     ///
@@ -1042,7 +1069,7 @@ impl Scan<'_> {
                 // Finished or deleted mid-run: no longer this scan's to reset.
                 continue;
             };
-            let requests = self.approved_requests(found.id, four_k).await?;
+            let requests = self.approved_title_requests(found.id, four_k).await?;
             self.decline_requests(
                 &found,
                 &requests,
@@ -1102,12 +1129,8 @@ impl Scan<'_> {
             *status_mut(&mut after, four_k) = rolled;
         }
         let title_unknown = (if four_k { after.status4k } else { after.status }) == UNKNOWN;
-        let requests: Vec<RequestRow> = db
-            .requests_of_media(media_id)
-            .await?
-            .into_iter()
-            .filter(|r| r.is4k == four_k && r.status == APPROVED)
-            .collect();
+        let requests = db.requests_of_media(media_id).await?;
+        let requests: Vec<RequestRow> = resettable(&requests, four_k).cloned().collect();
         let plan = plan_season_resets(&requests, &gone, title_unknown);
         let lc = lc_of(self);
         for (request_id, removed, kept, completed) in &plan.trim {
@@ -1152,6 +1175,41 @@ impl Scan<'_> {
 mod tests {
     use super::*;
     use crate::dbtx::scratch;
+
+    #[test]
+    fn resets_leave_open_ended_requests_alone() {
+        let request = |id: i64, is4k: bool, selection: Option<&str>, season: i64| RequestRow {
+            id,
+            status: APPROVED,
+            is4k,
+            episode_selection_type: selection.map(str::to_owned),
+            episodes: vec![crate::db::EpisodeRequestRow {
+                season_number: season,
+                status: APPROVED,
+                ..crate::db::EpisodeRequestRow::default()
+            }],
+            ..RequestRow::default()
+        };
+        let requests = [
+            request(1, false, None, 1),
+            request(2, false, Some("watchAhead"), 1),
+            request(3, false, Some("after"), 1),
+            request(4, false, Some("range"), 1),
+            request(5, false, Some("single"), 0),
+            request(6, true, None, 1),
+            RequestRow {
+                status: COMPLETED,
+                ..request(7, false, None, 1)
+            },
+        ];
+        let ids = |four_k| -> Vec<i64> { resettable(&requests, four_k).map(|r| r.id).collect() };
+        assert_eq!(
+            ids(false),
+            [1, 4],
+            "a season and a range Sonarr dropped, not what still waits"
+        );
+        assert_eq!(ids(true), [6], "of the same quality");
+    }
 
     #[tokio::test]
     async fn a_new_row_leaves_out_a_taken_tvdb_id() -> Result<()> {

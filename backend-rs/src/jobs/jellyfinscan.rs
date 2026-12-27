@@ -2,19 +2,19 @@
 //!
 //! `jellyfin-full-scan` reads every enabled library, the recently-added
 //! scan the newest hundred titles of each. Calls are `JellyfinAPI`'s: the
-//! server API key with the admin's device id, the admin's user id, no
-//! timeout.
+//! server API key with the admin's device id and the admin's user id.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::Value;
 
 use super::scanbase::{
-    anime_from_anidb, anime_sync, array_of, js_id, js_truthy, parse_date, str_of, uniq_with, Kind,
-    Scan, BUNDLE_SIZE,
+    anime_from_anidb, anime_sync, array_of, js_id, js_truthy, parse_date, server_json, str_of,
+    uniq_with, Kind, Scan, BUNDLE_SIZE, SERVER_TIMEOUT,
 };
 use super::scanmedia::{MovieOpts, ProcessableSeason, ShowOpts};
 use super::scantmdb::{resolve_imdb, seasons_of, show_by_tvdb, tv_show};
@@ -32,6 +32,10 @@ pub static RECENT: Kind = Kind::library("jellyfin-recently-added-scan", "Jellyfi
 const JELLYFIN: i64 = 2;
 /// `MediaServerType.EMBY`.
 const EMBY: i64 = 3;
+
+/// Jellyfin lists a whole library in one answer, which takes a large one
+/// longer than any other call.
+const LIBRARY_LIST_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// `jellyfinFullScanner.run()` (job `jellyfin-full-scan`).
 ///
@@ -98,6 +102,7 @@ fn authorization(job: &JobCtx, token: Option<&str>, device_id: Option<&str>) -> 
 
 /// The `JellyfinAPI` client of a run.
 struct JfClient {
+    job: JobCtx,
     http: reqwest::Client,
     base: String,
     auth: String,
@@ -107,30 +112,31 @@ struct JfClient {
 
 impl JfClient {
     async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
-        let url = axios_url(&self.base, path, params);
-        let value: Value = crate::outbound::send(
-            self.http
-                .get(&url)
-                .header(AUTHORIZATION, &self.auth)
-                .header(CONTENT_TYPE, "application/json")
-                .header(ACCEPT, "application/json"),
-        )
-        .await
-        .map_err(|e| anyhow!("{e}"))?
-        .error_for_status()
-        .map_err(anyhow::Error::new)?
-        .json()
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
-        Ok(value)
+        self.get_within(path, params, SERVER_TIMEOUT).await
+    }
+
+    async fn get_within(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        timeout: Duration,
+    ) -> Result<Value> {
+        let request = self
+            .http
+            .get(axios_url(&self.base, path, params))
+            .header(AUTHORIZATION, &self.auth)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json");
+        server_json(&self.job, request, timeout).await
     }
 
     /// `getLibraryContents(id)`.
     async fn library_contents(&self, id: &str) -> Result<Vec<Value>> {
         let body = self
-            .get(
+            .get_within(
                 &format!("/Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Series,Movie,Others&Recursive=true&StartIndex=0&ParentId={id}&collapseBoxSetItems=false"),
                 &[],
+                LIBRARY_LIST_TIMEOUT,
             )
             .await?;
         let items = body
@@ -341,6 +347,7 @@ async fn scan_libraries(scan: &Scan<'_>, recent: bool) -> Result<()> {
         return Ok(());
     };
     let client = JfClient {
+        job: job.clone(),
         http: job.state.outbound.clone(),
         base: hostname(&job.settings),
         auth: authorization(
@@ -386,11 +393,21 @@ async fn scan_libraries(scan: &Scan<'_>, recent: bool) -> Result<()> {
             scan.info(&format!(
                 "Beginning to process recently added for library: {name}"
             ));
-            let items = jf.client.recently_added(&id).await?;
-            uniq_with(&items, same_group)
+            let items = jf.client.recently_added(&id).await;
+            items.map(|items| uniq_with(&items, same_group))
         } else {
             scan.info(&format!("Beginning to process library: {name}"));
-            jf.client.library_contents(&id).await?
+            jf.client.library_contents(&id).await
+        };
+        let items = match items {
+            Ok(items) => items,
+            Err(e) => {
+                // One library that can't be read doesn't hold up the rest;
+                // a cancelled run does stop.
+                scan.check()?;
+                scan.error(&format!("Failed to read library: {name}"), &e);
+                continue;
+            }
         };
         scan.set_total(i64::try_from(items.len()).unwrap_or(i64::MAX));
         scan.bundles(&items, BUNDLE_SIZE, |item| jf.process_item(item))
@@ -412,6 +429,17 @@ fn same_group(a: &Value, b: &Value) -> bool {
         }
     }
     a.get("Id") == b.get("Id")
+}
+
+/// Whether a Jellyfin season is the show's season `number`, or, for a show
+/// known by its `AniDB` id, the first season of the entry that stands for
+/// it. "Season Unknown" has no `IndexNumber` and is none of them.
+fn is_season(season: &Value, number: i64, anidb_season: Option<i64>) -> bool {
+    let index = season.get("IndexNumber").and_then(Value::as_i64);
+    anidb_season.map_or_else(
+        || index == Some(number),
+        |anidb| anidb == number && index == Some(1),
+    )
 }
 
 /// The series to process for an item: a series itself, or the series a
@@ -440,6 +468,9 @@ struct MovieIds {
 
 impl Jellyfin<'_> {
     async fn process_item(&self, item: Value) {
+        if self.scan.job.cancelled() {
+            return;
+        }
         if str_of(&item, "Type") == Some("Movie") {
             self.process_movie(&item).await;
         } else if let Some(show) = show_item(&item) {
@@ -671,13 +702,9 @@ impl Jellyfin<'_> {
         let show_id = show.get("id").and_then(Value::as_i64).unwrap_or(0);
         let mut out = Vec::new();
         for (number, total) in seasons_of(show, specials) {
-            let matched = jellyfin_seasons.iter().find(|md| {
-                let index = md.get("IndexNumber");
-                anidb_season.map_or_else(
-                    || js_id(index).unwrap_or(0) == number,
-                    |season| season == number && index.and_then(Value::as_i64) == Some(1),
-                )
-            });
+            let matched = jellyfin_seasons
+                .iter()
+                .find(|md| is_season(md, number, anidb_season));
             let Some(matched) = matched else {
                 out.push(ProcessableSeason {
                     season_number: number,
@@ -749,6 +776,52 @@ mod tests {
         );
         assert_eq!(id(json!({"Type": "Episode", "Id": "e"})), None, "no series");
         assert_eq!(id(json!({"Type": "Movie", "Id": "m"})), None, "a movie");
+    }
+
+    #[test]
+    fn a_season_without_a_number_is_not_the_specials() {
+        let unknown = json!({ "Id": "u", "Name": "Season Unknown" });
+        let null = json!({ "Id": "n", "IndexNumber": null });
+        let specials = json!({ "Id": "s", "IndexNumber": 0 });
+        let first = json!({ "Id": "1", "IndexNumber": 1 });
+        assert!(!is_season(&unknown, 0, None), "no number");
+        assert!(!is_season(&null, 0, None), "a null number");
+        assert!(is_season(&specials, 0, None), "the specials");
+        assert!(is_season(&first, 1, None), "season 1");
+        assert!(!is_season(&first, 2, None), "not season 2");
+        assert!(is_season(&first, 3, Some(3)), "AniDB's entry for season 3");
+        assert!(!is_season(&first, 1, Some(3)), "and for no other");
+    }
+
+    #[tokio::test]
+    async fn a_library_that_fails_does_not_stop_the_rest() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        const MOVIE: &str = r#"{"Items":[{"Id":"jf-1","Type":"Movie","Name":"A","ProviderIds":{"Tmdb":"7001"},"MediaSources":[{"MediaStreams":[{"Type":"Video","Width":1920}]}]}]}"#;
+        let port = serve(vec![
+            ("ParentId=deleted", 404, "{}"),
+            ("ParentId=movies", 200, MOVIE),
+            ("ids=jf-1", 200, MOVIE),
+        ])
+        .await?;
+        let settings = json!({
+            "main": { "mediaServerType": JELLYFIN },
+            "jellyfin": {
+                "ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": "", "apiKey": "key",
+                "libraries": [
+                    { "id": "deleted", "name": "Deleted", "enabled": true },
+                    { "id": "movies", "name": "Movies", "enabled": true },
+                ],
+            },
+        });
+        let h = harness("jellyfin-libraries", settings, &[ADMIN]).await?;
+        run_full(&h.job).await?;
+        let found = r#"SELECT "status" FROM "media" WHERE "tmdbId" = 7001"#;
+        assert_eq!(
+            crate::dbtx::scratch::ints(&h.scratch.db, found).await?,
+            [5],
+            "the second library's movie is available"
+        );
+        Ok(())
     }
 
     #[test]

@@ -4,15 +4,15 @@
 //! through every enabled library, `plex-recently-added-scan` reads what was
 //! added since each library's `lastScan` (less ten minutes) and records the
 //! new `lastScan`. Plex is called as `PlexAPI` does: JSON, the admin's
-//! token and the `X-Plex-*` headers, no timeout.
+//! token and the `X-Plex-*` headers.
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::Value;
 
 use super::scanbase::{
-    anime_special, anime_sync, array_of, js_truthy, mutate_settings, str_of, uniq_with, AnidbItem,
-    Kind, Scan,
+    anime_special, anime_sync, array_of, js_truthy, mutate_settings, server_json, str_of,
+    uniq_with, AnidbItem, Kind, Scan, SERVER_TIMEOUT,
 };
 use super::scanmedia::{MovieOpts, ProcessableSeason, ShowOpts};
 use super::scantmdb::{resolve_imdb, seasons_of, show_by_tvdb, tv_for_scan, tv_show, tvdb_show_id};
@@ -61,6 +61,7 @@ async fn run(job: &JobCtx, kind: &'static Kind, recent: bool) {
 /// The `PlexAPI` client of a run.
 #[derive(Clone)]
 struct PlexClient {
+    job: JobCtx,
     http: reqwest::Client,
     base: String,
     headers: HeaderMap,
@@ -97,6 +98,7 @@ impl PlexClient {
         put("x-plex-device-name", "Foreseerr")?;
         put("x-plex-platform", "Foreseerr")?;
         Ok(Self {
+            job: job.clone(),
             http: job.state.outbound.clone(),
             base,
             headers,
@@ -113,15 +115,9 @@ impl PlexClient {
                 .header("X-Plex-Container-Start", start.to_string())
                 .header("X-Plex-Container-Size", size.to_string());
         }
-        let value: Value = request
-            .send()
+        let value = server_json(&self.job, request, SERVER_TIMEOUT)
             .await
-            .with_context(|| format!("GET {path}"))?
-            .error_for_status()
-            .with_context(|| format!("GET {path}"))?
-            .json()
-            .await
-            .with_context(|| format!("GET {path}: not JSON"))?;
+            .with_context(|| format!("GET {path}"))?;
         Ok(value.get("MediaContainer").cloned().unwrap_or(Value::Null))
     }
 
@@ -164,6 +160,9 @@ impl PlexClient {
         let container = self
             .get(&format!("/library/metadata/{key}/children"), None)
             .await?;
+        if !container.is_object() {
+            return Err(anyhow!("Metadata is missing"));
+        }
         Ok(container.get("Metadata").and_then(Value::as_array).cloned())
     }
 
@@ -377,17 +376,23 @@ async fn scan_libraries(scan: &Scan<'_>, recent: bool) -> Result<()> {
     for library in &libraries {
         scan.set_current(library);
         let name = js_string(library.get("name"));
-        if recent {
+        let scanned = if recent {
             let last_scan = library.get("lastScan").cloned().unwrap_or(Value::Null);
             tracing::info!(
                 label = scan.kind.label,
                 lastScan = %last_scan,
                 "Beginning to process recently added for library: {name}"
             );
-            plex.recent(library).await?;
+            plex.recent(library).await
         } else {
             scan.info(&format!("Beginning to process library: {name}"));
-            plex.paginate(library).await?;
+            plex.paginate(library).await
+        };
+        if let Err(e) = scanned {
+            // One library that can't be read doesn't hold up the rest; a
+            // cancelled run does stop.
+            scan.check()?;
+            scan.error(&format!("Failed to scan library: {name}"), &e);
         }
     }
     scan.info(if recent {
@@ -470,6 +475,9 @@ impl Plex<'_> {
 
     /// `processItem(plexitem)`.
     async fn process_item(&self, item: Value) {
+        if self.scan.job.cancelled() {
+            return;
+        }
         let result = match str_of(&item, "type") {
             Some("movie") => self.process_movie(&item).await,
             Some("show" | "episode" | "season") => self.process_show(&item).await,
@@ -566,11 +574,9 @@ impl Plex<'_> {
 
     /// The standard and 4K episodes of a Plex season.
     async fn count_episodes(&self, season_key: &str) -> Result<(i64, i64)> {
-        let episodes = self
-            .client
-            .children(season_key)
-            .await?
-            .ok_or_else(|| anyhow!("filter is missing"))?;
+        // Plex keeps a season whose files are gone, and lists no `Metadata`
+        // for it.
+        let episodes = self.client.children(season_key).await?.unwrap_or_default();
         let enable4k = self.scan.enable4k_show;
         let mut standard = 0;
         let mut uhd = 0;
@@ -811,6 +817,76 @@ mod tests {
             Some(1_700_000_000_000),
             "ms"
         );
+    }
+
+    #[tokio::test]
+    async fn a_library_that_fails_does_not_stop_the_rest() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let port = serve(vec![
+            ("/library/sections/1/all", 404, "{}"),
+            (
+                "/library/sections/2/all",
+                200,
+                r#"{"MediaContainer":{"totalSize":1,"Metadata":[{"type":"movie","title":"A","ratingKey":"5","guid":"com.plexapp.agents.themoviedb://7002?lang=en","Media":[{"videoResolution":"1080"}]}]}}"#,
+            ),
+            (
+                "/library/sections",
+                200,
+                r#"{"MediaContainer":{"Directory":[]}}"#,
+            ),
+        ])
+        .await?;
+        let settings = json!({
+            "main": { "mediaServerType": 1 },
+            "plex": {
+                "ip": "127.0.0.1", "port": port, "useSsl": false,
+                "libraries": [
+                    { "id": "1", "name": "Deleted", "enabled": true, "type": "movie" },
+                    { "id": "2", "name": "Movies", "enabled": true, "type": "movie" },
+                ],
+            },
+        });
+        let h = harness("plex-libraries", settings, &[ADMIN]).await?;
+        run_full(&h.job).await?;
+        let found = r#"SELECT "status" FROM "media" WHERE "tmdbId" = 7002"#;
+        assert_eq!(
+            crate::dbtx::scratch::ints(&h.scratch.db, found).await?,
+            [5],
+            "the second library's movie is available"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_season_left_without_files_counts_no_episodes() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let port = serve(vec![
+            (
+                "/library/metadata/empty/children",
+                200,
+                r#"{"MediaContainer":{"size":0}}"#,
+            ),
+            ("/library/metadata/odd/children", 200, "{}"),
+        ])
+        .await?;
+        let settings = json!({ "plex": { "ip": "127.0.0.1", "port": port, "useSsl": false } });
+        let h = harness("plex-empty-season", settings, &[ADMIN]).await?;
+        let scan = Scan::start(&h.job, &RECENT);
+        let plex = Plex {
+            scan: &scan,
+            client: PlexClient::new(&h.job, "token")?,
+        };
+        assert_eq!(plex.count_episodes("empty").await?, (0, 0), "none left");
+        assert!(
+            plex.count_episodes("odd").await.is_err(),
+            "an answer without a container says nothing"
+        );
+        assert!(
+            plex.count_episodes("failing").await.is_err(),
+            "nor does a failed call"
+        );
+        scan.end();
+        Ok(())
     }
 
     #[test]
