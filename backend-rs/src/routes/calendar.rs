@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use super::{Outcome, Ready, Table, ADMIN};
 use crate::clock::{days_from_civil, Utc};
-use crate::db::{sqlite_datetime_to_iso, Bind, Db, MediaRow};
+use crate::db::{stored_date, Bind, Db, MediaRow};
 use crate::settings::public::truthy;
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -263,16 +263,12 @@ fn flag(v: Option<&Value>) -> bool {
 }
 
 /// A date column as `toISOString` prints the hydrated `Date`.
-fn date_iso(db: &Db, v: Option<&Value>) -> Result<Option<String>> {
-    let Some(text) = v.and_then(Value::as_str) else {
-        return Ok(None);
-    };
+fn date_iso(db: &Db, v: Option<&Value>) -> Option<String> {
+    let text = v.and_then(Value::as_str)?;
     if db.is_postgres() {
-        return Ok(Some(text.to_owned()));
+        return Some(text.to_owned());
     }
-    sqlite_datetime_to_iso(text)
-        .map(Some)
-        .with_context(|| format!("{text:?} is not a datetime TypeORM wrote"))
+    stored_date("a calendar date", text)
 }
 
 /// A date column in the select list: ISO already on Postgres, as stored
@@ -365,8 +361,8 @@ fn occurrence(db: &Db, row: &Map<String, Value>) -> Result<Occurrence> {
             .map(str::to_owned)
             .with_context(|| format!("release_occurrence.{k} is not text"))
     };
-    let starts_at = date_iso(db, row.get("startsAt"))?.context("no startsAt")?;
-    let first_seen = date_iso(db, row.get("firstSeenAt"))?.context("no firstSeenAt")?;
+    let starts_at = date_iso(db, row.get("startsAt")).context("no startsAt")?;
+    let first_seen = date_iso(db, row.get("firstSeenAt")).context("no firstSeenAt")?;
     Ok(Occurrence {
         id: int("id").context("no id")?,
         source: text("source")?,
@@ -469,7 +465,7 @@ async fn latest_changes(db: &Db, ids: &[i64]) -> Result<HashMap<i64, Change>> {
         out.insert(
             id,
             Change {
-                old_starts_at: date_iso(db, row.get("oldStartsAt"))?,
+                old_starts_at: date_iso(db, row.get("oldStartsAt")),
                 kind: row.get("changeKind").cloned().unwrap_or(Value::Null),
             },
         );

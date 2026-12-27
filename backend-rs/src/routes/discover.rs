@@ -140,6 +140,8 @@ const TV_SORTS: [&str; 4] = [
 enum Fail {
     Forward(String),
     Error(String),
+    /// A date filter that isn't a date: the client's mistake, a 400.
+    BadDate,
 }
 
 impl From<String> for Fail {
@@ -600,6 +602,7 @@ fn finish(ctx: &Ready<'_>, result: Result<Value, Fail>, message: &str) -> Outcom
     match result {
         Ok(body) => ctx.json(&body),
         Err(Fail::Forward(why)) => Outcome::forward(why),
+        Err(Fail::BadDate) => ctx.error(400, "A date filter must be a date such as 2026-01-31."),
         Err(Fail::Error(e)) => {
             tracing::debug!("{message} {e}");
             ctx.error(500, message)
@@ -625,7 +628,9 @@ fn iso_date(value: Option<String>) -> Result<Option<String>, Fail> {
             }
         }
         JsDate::Invalid => Err(Fail::Error(String::from("Invalid Date"))),
-        JsDate::Unknown => Err(Fail::Forward(String::from("an unsupported date"))),
+        JsDate::Unknown => crate::clock::loose_day(&value)
+            .map(Some)
+            .ok_or(Fail::BadDate),
     }
 }
 
@@ -1227,11 +1232,18 @@ mod tests {
             matches!(iso_date(Some(String::from("abc"))), Err(Fail::Error(_))),
             "an invalid date throws"
         );
-        for unknown in ["2024-1-01", "Jan 1 2024"] {
+        for (loose, day) in [("2026-1-1", "2026-01-01"), ("2026/12/9", "2026-12-09")] {
             assert!(
-                matches!(iso_date(Some(String::from(unknown))), Err(Fail::Forward(_))),
-                "{unknown} is not supported"
+                matches!(iso_date(Some(String::from(loose))), Ok(Some(d)) if d == day),
+                "{loose} was saved by older date pickers"
             );
         }
+        assert!(
+            matches!(
+                iso_date(Some(String::from("Jan 1 2024"))),
+                Err(Fail::BadDate)
+            ),
+            "not a date filter"
+        );
     }
 }

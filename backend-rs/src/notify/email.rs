@@ -184,14 +184,16 @@ fn build(env: &Env, kind: Kind, payload: &Payload, user: &Person) -> Option<Rend
     ))
 }
 
-/// `new Date().toTimeString()` in UTC, which is what Node prints when the
-/// server runs in UTC.
+/// The time of day in the server's time zone (`TZ`), with its offset.
 fn local_time_string() -> String {
-    let t = crate::clock::Utc::now();
-    format!(
-        "{:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
-        t.hour, t.minute, t.second
-    )
+    time_string(&chrono::Local::now())
+}
+
+fn time_string<Tz: chrono::TimeZone>(at: &chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    at.format("%H:%M:%S GMT%z").to_string()
 }
 
 async fn mail(env: &Env, kind: Kind, payload: &Payload, user: &Person) {
@@ -236,4 +238,16 @@ pub async fn send(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_is_the_server_time_zones() -> Result<()> {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-27T01:02:03+05:00")?;
+        assert_eq!(time_string(&at), "01:02:03 GMT+0500");
+        Ok(())
+    }
 }
