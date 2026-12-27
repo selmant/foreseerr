@@ -73,8 +73,9 @@ pub(super) fn detail<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(ratings) => ratings,
             Err(Fail::Forward(why)) => return Outcome::forward(why),
             Err(Fail::Error(e)) => {
-                tracing::debug!("ratings for movie {id} failed: {e:#}");
-                return ctx.error(500, "Unable to retrieve movie.");
+                // The page is worth showing without its ratings.
+                tracing::warn!("ratings for movie {id} failed: {e:#}");
+                None
             }
         };
         data.insert(String::from("ratings"), ratings.unwrap_or(Value::Null));
@@ -1293,6 +1294,53 @@ mod tests {
             Some("No ratings found."),
             "the message"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn details_without_the_rating_sites() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("movie-ratings-down").await?;
+        let kit = Kit::new("movie-ratings-down", scratch.db.clone(), json!({}))?.offline()?;
+        // The proxy's answer for this id is cached; no other rating is.
+        crate::ratings::remember_movie_for_tests(
+            "Vexilq Elsewhere",
+            &json!([]),
+            Some((
+                "tt9200011",
+                json!([{"ImdbId": "tt9200011", "Title": "Vexilq", "MovieRatings": {"Imdb": {"Value": 7.5, "Count": 1000}}}]),
+            )),
+        );
+        for (id, imdb_id, score) in [
+            (9_200_011, "tt9200011", Some(json!(7.5))),
+            (9_200_012, "tt9200012", None),
+        ] {
+            crate::tmdb::remember_title_for_tests(
+                "movie",
+                id,
+                "en",
+                json!({
+                    "id": id, "title": "Vexilq", "overview": "A film.", "release_date": "2001-05-04",
+                    "imdb_id": imdb_id, "production_companies": [], "external_ids": {},
+                    "credits": {"cast": [], "crew": []}, "keywords": {"keywords": []},
+                }),
+            );
+            let uri = format!("/api/v1/movie/{id}");
+            let (status, json) = kit
+                .call(detail, (Method::GET, &uri), Some((5, 32)), None)
+                .await?;
+            assert_eq!(status, 200, "{id} opens");
+            assert_eq!(json.get("title"), Some(&json!("Vexilq")), "{id}'s details");
+            assert_eq!(
+                json.pointer("/ratings/imdb/criticsScore"),
+                score.as_ref(),
+                "{id}: what the other source knows"
+            );
+            assert_eq!(
+                json.get("ratings").is_some_and(Value::is_null),
+                score.is_none(),
+                "{id}: null when neither answers"
+            );
+        }
         Ok(())
     }
 

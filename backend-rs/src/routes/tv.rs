@@ -46,13 +46,19 @@ pub(super) fn detail<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 return ctx.error(500, "Unable to retrieve series.");
             }
         };
-        let tvdb = tvdbshow::provider_is_tvdb(ctx.state, &ctx.settings, is_anime(&probe)).await;
-        let fetched = if tvdb {
-            tvdbshow::tv_show(ctx.state, id, &language)
-                .await
-                .map_err(anyhow::Error::msg)
-        } else {
-            ctx.state.tmdb.tv(id, &language).await
+        let from_tvdb =
+            if tvdbshow::provider_is_tvdb(ctx.state, &ctx.settings, is_anime(&probe)).await {
+                tvdbshow::tv_show(ctx.state, id, &language)
+                    .await
+                    .inspect_err(|e| tracing::warn!("using TMDB for show {id}: {e}"))
+                    .ok()
+            } else {
+                None
+            };
+        let tvdb = from_tvdb.is_some();
+        let fetched = match from_tvdb {
+            Some(show) => Ok(show),
+            None => ctx.state.tmdb.tv(id, &language).await,
         };
         let show = match fetched {
             Ok(show) => show,
@@ -100,28 +106,17 @@ pub(super) fn detail<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(ratings) => ratings,
             Err(Fail::Forward(why)) => return Outcome::forward(why),
             Err(Fail::Error(e)) => {
-                tracing::debug!("ratings for show {id} failed: {e:#}");
-                return ctx.error(500, "Unable to retrieve series.");
+                // The page is worth showing without its ratings.
+                tracing::warn!("ratings for show {id} failed: {e:#}");
+                None
             }
         };
         data.insert(String::from("ratings"), ratings.unwrap_or(Value::Null));
         if !truthy(data.get("overview")) {
-            // `metadataProvider.getTvShow({ tvId })` in the main locale.
-            let english = if tvdb {
-                let show_id = id;
-                match tvdbshow::tv_show(ctx.state, show_id, &main_locale).await {
-                    Ok(show) => show,
-                    Err(e) => {
-                        tracing::debug!("TVDB show {id} failed: {e}");
-                        return ctx.error(500, "Unable to retrieve series.");
-                    }
-                }
-            } else {
-                probe
-            };
+            // The overview is TMDB's with either metadata provider.
             data.insert(
                 String::from("overview"),
-                english.get("overview").cloned().unwrap_or(Value::Null),
+                probe.get("overview").cloned().unwrap_or(Value::Null),
             );
         }
         ctx.json(&Value::Object(data))
@@ -286,13 +281,12 @@ pub(super) fn season<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         };
         let tvdb = tvdbshow::provider_is_tvdb(ctx.state, &ctx.settings, is_anime(&probe)).await;
         let from_tvdb = if tvdb {
-            match tvdbshow::tv_season(ctx.state, id, season_number, &language).await {
-                Ok(season) => season,
-                Err(e) => {
-                    tracing::debug!("TVDB season {season_number} of {id} failed: {e}");
-                    return ctx.error(500, "Unable to retrieve season.");
-                }
-            }
+            tvdbshow::tv_season(ctx.state, id, season_number, &language)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("using TMDB for season {season_number} of {id}: {e}");
+                    None
+                })
         } else {
             None
         };
@@ -692,7 +686,73 @@ pub(super) fn map_tv_result(result: &Value, media_info: Option<Value>) -> Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Method;
     use serde_json::json;
+
+    use crate::routes::testkit::Kit;
+
+    /// With TVDB as the metadata provider and every outgoing call failing,
+    /// the details and the season come from TMDB. Asked twice: the first
+    /// call to need TVDB logs in, the later ones take another path.
+    #[tokio::test]
+    async fn tmdb_answers_while_tvdb_and_the_rating_sites_are_down() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("tv-tvdb-down").await?;
+        let settings = json!({
+            "main": {"locale": "en", "partialRequestsEnabled": true},
+            "metadataSettings": {"tv": "tvdb", "anime": "tmdb"},
+        });
+        let kit = Kit::new("tv-tvdb-down", scratch.db.clone(), settings)?.offline()?;
+        let id = 9_210_001;
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            id,
+            "en",
+            json!({
+                "id": id, "name": "Vexilq", "overview": "", "first_air_date": "2001-05-04",
+                "genres": [], "networks": [], "production_companies": [], "spoken_languages": [],
+                "seasons": [{"id": 1, "season_number": 1, "episode_count": 2}],
+                "aggregate_credits": {"cast": []}, "credits": {"crew": []},
+                "external_ids": {"tvdb_id": 81_189}, "keywords": {"results": []},
+            }),
+        );
+        crate::tmdb::remember_for_tests(
+            &format!("/tv/{id}/season/1"),
+            &[("language", "en"), ("append_to_response", "external_ids")],
+            json!({
+                "id": 1, "season_number": 1, "external_ids": {},
+                "episodes": [{"id": 11, "episode_number": 1}, {"id": 12, "episode_number": 2}],
+            }),
+        );
+        for attempt in 1..=2 {
+            let uri = format!("/api/v1/tv/{id}");
+            let (status, json) = kit
+                .call(detail, (Method::GET, &uri), Some((5, 32)), None)
+                .await?;
+            assert_eq!(status, 200, "details, attempt {attempt}");
+            assert_eq!(
+                json.pointer("/seasons/0/episodeCount"),
+                Some(&json!(2)),
+                "TMDB's seasons"
+            );
+            assert_eq!(json.get("ratings"), Some(&Value::Null), "no ratings");
+            assert_eq!(
+                json.get("episodeRequestsEnabled"),
+                Some(&json!(false)),
+                "single episodes are requested by TVDB's numbers"
+            );
+            let uri = format!("/api/v1/tv/{id}/season/1");
+            let (status, json) = kit
+                .call(season, (Method::GET, &uri), Some((5, 32)), None)
+                .await?;
+            assert_eq!(status, 200, "season, attempt {attempt}");
+            assert_eq!(
+                json.pointer("/episodes/1/id"),
+                Some(&json!(12)),
+                "TMDB's episodes"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn anime_detection() {
