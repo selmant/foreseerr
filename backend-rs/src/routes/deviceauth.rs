@@ -291,6 +291,14 @@ fn applied_expires_at(payload: &Value, current: f64) -> f64 {
     base + expires_in
 }
 
+/// An expiry for the bigint `traktTokenExpiresAt` column. A number, not
+/// Node's text: Postgres refuses a text parameter there.
+fn expiry_column(expires_at: f64) -> Value {
+    jsnum::to_string(expires_at)
+        .parse::<i64>()
+        .map_or(Value::Null, Value::from)
+}
+
 impl TraktUser {
     /// `refreshAccessToken()` without a `refreshTokens` hook.
     async fn refresh(&mut self, ctx: &Ready<'_>) -> Result<(), String> {
@@ -673,10 +681,7 @@ async fn finish_trakt(
             changes.set(column, crate::tmdb::js_numbers(value.clone()));
         }
     }
-    changes.set(
-        "traktTokenExpiresAt",
-        Value::from(jsnum::to_string(expires_at)),
-    );
+    changes.set("traktTokenExpiresAt", expiry_column(expires_at));
     changes.set("traktUsername", username.clone());
     changes.set("traktUserId", Value::from(trakt_user_id));
     let saved = match changes.update_sql("user_settings", settings_id, false) {
@@ -1147,6 +1152,25 @@ mod tests {
         assert_eq!(id, "42", "a numeric id as text");
         let (name, id) = profile_of(&json!("text"));
         assert_eq!((name, id), (Value::from(""), String::new()), "no user");
+    }
+
+    #[test]
+    fn the_expiry_is_bound_as_an_integer() -> anyhow::Result<()> {
+        assert_eq!(expiry_column(1_798_329_600.0), json!(1_798_329_600));
+        assert_eq!(expiry_column(f64::NAN), Value::Null, "unknown");
+        let mut changes = Changes::default();
+        changes.set("traktTokenExpiresAt", expiry_column(1_798_329_600.0));
+        let (_, binds) = changes
+            .update_sql("user_settings", 1, false)?
+            .ok_or_else(|| anyhow::anyhow!("an update"))?;
+        assert!(
+            matches!(
+                binds.first(),
+                Some(Bind::Int(1_798_329_600) | Bind::OptInt(Some(1_798_329_600)))
+            ),
+            "Postgres refuses text for a bigint column: {binds:?}"
+        );
+        Ok(())
     }
 
     #[test]
