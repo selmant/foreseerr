@@ -12,8 +12,9 @@ use serde_json::{json, Map, Value};
 use super::draft::Draft;
 use super::{Outcome, Ready};
 use crate::db::{Bind, EpisodeRequestRow, MediaRow, RequestRow};
+use crate::jellyfin::JfError;
 use crate::jobs::episode_request_sync::{
-    played_tvdb_ids, watch_ahead_window, CatalogEpisode, PlayedEpisode,
+    watch_ahead_window, window_start, CatalogEpisode, PlayedEpisode, Progress, Start,
 };
 use crate::library::{Lib, Link};
 use crate::lifecycle::{COMPLETED, DECLINED};
@@ -243,48 +244,65 @@ pub(super) async fn catalog(
 }
 
 /// `loadPlayedTvdbIdsForSeries`: what the user has played of the series in
-/// Jellyfin; nothing without a series id, a linked user or an answer.
+/// Jellyfin, with the `start` a request recorded; nothing played without a
+/// linked user or when Jellyfin doesn't have the series. Without an answer the request is refused:
+/// taken as nothing played, it would download the show from its first
+/// episode.
 pub(super) async fn played(
     ctx: &Ready<'_>,
     user_id: i64,
     series_id: Option<&str>,
     catalog: &[CatalogEpisode],
-) -> HashSet<i64> {
+    start: Option<Start>,
+) -> Result<Progress, Outcome> {
+    let recorded = Progress {
+        start,
+        ..Progress::default()
+    };
     let Some(series_id) = series_id.filter(|s| !s.is_empty()) else {
-        return HashSet::new();
+        return Ok(recorded);
     };
     let lib = Lib {
         state: ctx.state,
         settings: &ctx.settings,
         user_id,
     };
+    let mut unlinked = false;
     let items = match lib.link().await {
         Ok(Link::Linked(linked)) => linked
             .client
-            .series_episodes(series_id)
+            .series_episodes_or_gone(series_id)
             .await
-            .map_err(|e| format!("{e:?}")),
-        Ok(Link::Code(_)) => return HashSet::new(),
+            .map_err(|e| {
+                unlinked = matches!(
+                    e,
+                    JfError::Failed {
+                        status: Some(401 | 403),
+                        ..
+                    }
+                );
+                format!("{e:?}")
+            }),
+        Ok(Link::Code(_)) => return Ok(recorded),
         Err(why) => Err(why),
     };
     match items {
         Ok(items) => {
-            let items: Vec<PlayedEpisode> = items
-                .iter()
-                .map(|i| PlayedEpisode {
-                    tvdb_id: i.provider("Tvdb").map(str::to_owned),
-                    season: i.int("ParentIndexNumber"),
-                    episode: i.int("IndexNumber"),
-                    played: i.played(),
-                })
-                .collect();
-            played_tvdb_ids(catalog, &items)
+            let items = items.iter().map(PlayedEpisode::from_item).collect();
+            Ok(Progress::read(catalog, items, start))
         }
         Err(why) => {
             tracing::warn!(
                 "Failed to load Jellyfin watch progress for watch-ahead: user {user_id}, series {series_id}: {why}"
             );
-            HashSet::new()
+            Err(ctx.error(
+                502,
+                if unlinked {
+                    "Jellyfin no longer accepts the requester's linked account, so Watch Ahead wasn't changed. Link the Jellyfin account again."
+                } else {
+                    "Jellyfin watch progress couldn't be read, so Watch Ahead wasn't changed. Try again once Jellyfin answers."
+                },
+            ))
         }
     }
 }
@@ -305,24 +323,25 @@ pub(super) fn quota_units(episodes: &[CatalogEpisode]) -> i64 {
     i64::try_from(seasons.len()).unwrap_or(i64::MAX)
 }
 
-/// `resolveEpisodeSelection(selection, catalog, allowSpecials, played)`.
+/// `resolveEpisodeSelection(selection, catalog, allowSpecials, progress)`.
 pub(super) fn resolve(
     selection: Selection,
     catalog: &[CatalogEpisode],
     allow_specials: bool,
-    played: &HashSet<i64>,
+    progress: &Progress,
 ) -> Result<Resolved, Refused> {
     let invalid = |m: &str| Err(Refused::Invalid(m.to_owned()));
     let none_left = "No episodes are available for this selection.";
     if let Selection::WatchAhead(count) = selection {
-        let Some(first) = catalog.iter().find(|e| e.season > 0) else {
+        let desired = watch_ahead_window(catalog, count, progress);
+        let Some(start) = window_start(catalog, &desired).map(|e| e.tvdb_id) else {
             return invalid(none_left);
         };
-        let desired = watch_ahead_window(catalog, count, played);
         return Ok(Resolved {
             kind: "watchAhead",
-            start: desired.first().unwrap_or(first).tvdb_id,
-            end: None,
+            start,
+            // Past the start ([`recorded_start`]).
+            end: desired.is_empty().then_some(start),
             watch_ahead: Some(count),
             episodes: desired,
         });
@@ -603,9 +622,116 @@ mod tests {
         );
     }
 
+    /// A handler that asks for the progress of user 1.
+    fn probe<'a>(
+        ctx: &'a Ready<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>> {
+        Box::pin(async move {
+            let start = Start {
+                tvdb_id: 102,
+                watched: false,
+            };
+            match played(ctx, 1, Some("series"), &catalog(), Some(start)).await {
+                Ok(progress) => {
+                    ctx.json(&json!({"start": progress.start.map(|start| start.tvdb_id)}))
+                }
+                Err(answer) => answer,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn unreadable_progress_is_not_nothing_watched() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("episodeselect-progress").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#],
+        )
+        .await?;
+        // A port nothing listens on.
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await?
+            .local_addr()?
+            .port();
+        let kit = crate::routes::testkit::Kit::new(
+            "episodeselect-progress",
+            db.clone(),
+            json!({
+                "main": {"mediaServerType": 2},
+                "jellyfin": {"ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": ""}
+            }),
+        )?;
+        let ask = || kit.call(probe, (axum::http::Method::GET, "/"), Some((1, 2)), None);
+        assert_eq!(
+            ask().await?,
+            (200, json!({"start": 102})),
+            "no linked account: only what the request recorded"
+        );
+        scratch::run(
+            db,
+            &[r#"UPDATE "user" SET "jellyfinUserId" = 'u', "jellyfinAuthToken" = 't', "jellyfinDeviceId" = 'd'"#],
+        )
+        .await?;
+        assert_eq!(ask().await?.0, 502, "Jellyfin doesn't answer");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_series_gone_from_jellyfin_has_no_progress_to_read() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+        use crate::jobs::availability_sync::tests::serve;
+
+        let scratch = scratch::sqlite("episodeselect-gone").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "jellyfinUserId", "jellyfinAuthToken", "jellyfinDeviceId") VALUES (1, 'owner@example.test', '', 2, 'u', 't', 'd')"#],
+        )
+        .await?;
+        let mut answers = Vec::new();
+        for (tag, routes) in [
+            ("gone", vec![("/Items", 200, r#"{"Items": []}"#)]),
+            // What a reverse proxy answers while Jellyfin is down.
+            ("down", Vec::new()),
+            (
+                "odd",
+                vec![("/Items", 200, r#"{"Items": [{"Id": "series"}]}"#)],
+            ),
+            ("revoked", vec![("/", 401, "{}")]),
+        ] {
+            let port = serve(routes).await?;
+            let kit = crate::routes::testkit::Kit::new(
+                &format!("episodeselect-{tag}"),
+                db.clone(),
+                json!({
+                    "main": {"mediaServerType": 2},
+                    "jellyfin": {"ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": ""}
+                }),
+            )?;
+            let (status, body) = kit
+                .call(probe, (axum::http::Method::GET, "/"), Some((1, 2)), None)
+                .await?;
+            let relink = body.to_string().contains("Link the Jellyfin account again");
+            answers.push((tag, status, relink));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("gone", 200, false),
+                ("down", 502, false),
+                ("odd", 502, false),
+                ("revoked", 502, true),
+            ]
+        );
+        Ok(())
+    }
+
     #[test]
     fn resolves_like_node() {
-        let none: HashSet<i64> = HashSet::new();
+        let none = Progress::default();
         let r = resolve(Selection::Range(101, 201), &catalog(), false, &none);
         assert_eq!(
             r.map(|r| (r.kind, r.end, r.episodes.len())),
@@ -626,12 +752,25 @@ mod tests {
             ))),
             "reversed"
         );
-        let played: HashSet<i64> = std::iter::once(102).collect();
+        let played = Progress {
+            played: std::iter::once(102).collect(),
+            ..Progress::default()
+        };
         let r = resolve(Selection::WatchAhead(5), &catalog(), false, &played);
         assert_eq!(
-            r.map(|r| (r.start, r.episodes.len(), r.watch_ahead)),
-            Ok((201, 1, Some(5))),
+            r.map(|r| (r.start, r.end, r.episodes.len(), r.watch_ahead)),
+            Ok((201, None, 1, Some(5))),
             "after the played episode"
+        );
+        let all = Progress {
+            played: [101, 102, 201].into_iter().collect(),
+            ..Progress::default()
+        };
+        let r = resolve(Selection::WatchAhead(5), &catalog(), false, &all);
+        assert_eq!(
+            r.map(|r| (r.start, r.end, r.episodes.len())),
+            Ok((201, Some(201), 0)),
+            "caught up: past the last episode"
         );
         assert_eq!(quota_units(&catalog()), 3, "three seasons");
         assert_eq!(lock_key(5, true), "5:4k", "the lock key");

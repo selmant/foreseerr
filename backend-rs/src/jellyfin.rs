@@ -687,6 +687,37 @@ impl JellyfinClient {
         Ok(not_virtual(items_or_empty(&body)?))
     }
 
+    /// [`Self::series_episodes`], none when Jellyfin no longer has the
+    /// series. A reverse proxy also answers 404 while Jellyfin is down, so
+    /// Jellyfin is asked for the series itself before a 404 is believed.
+    ///
+    /// # Errors
+    ///
+    /// When a call fails or an answer is unusual.
+    pub async fn series_episodes_or_gone(&self, series_id: &str) -> Result<Vec<Item>, JfError> {
+        let answer = self.series_episodes(series_id).await;
+        if !matches!(
+            answer,
+            Err(JfError::Failed {
+                status: Some(404),
+                ..
+            })
+        ) {
+            return answer;
+        }
+        let series = self
+            .get(
+                "/Items",
+                &[("ids", series_id.to_owned()), ("userId", self.user())],
+            )
+            .await?;
+        if items_or_empty(&series)?.is_empty() {
+            Ok(Vec::new())
+        } else {
+            answer
+        }
+    }
+
     /// `searchLibraryItems(query, { limit, startIndex, mediaType })`.
     ///
     /// # Errors

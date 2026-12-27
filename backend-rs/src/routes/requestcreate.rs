@@ -7,7 +7,6 @@
 //! TVDB episode catalog (`super::episodeselect`); replacing an ongoing
 //! episode request stays with Node.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use super::{Outcome, Ready, Table};
 use crate::auth::CurrentUser;
 use crate::db::{Bind, MediaRow, OverrideRuleRow, QuotaWindow, RequestRow};
 use crate::dbtx::Exec;
-use crate::jobs::episode_request_sync::CatalogEpisode;
+use crate::jobs::episode_request_sync::{recorded_start, CatalogEpisode, Progress};
 use crate::jobs::syncutil::Tx;
 use crate::lifecycle::{Lc, UserRel, APPROVED, COMPLETED, DECLINED, PENDING};
 use crate::settings::public::truthy;
@@ -780,22 +779,43 @@ async fn resolved_selection(
     let catalog = episodeselect::catalog(ctx, body.media_id)
         .await
         .map_err(|r| refused(ctx, r))?;
-    let played = if let Selection::WatchAhead(_) = selection {
-        let media = answer_on_err!(existing_media(ctx, body).await);
-        let series = media.as_ref().and_then(|m| {
-            if body.is4k {
-                m.jellyfin_media_id4k.as_deref()
-            } else {
-                m.jellyfin_media_id.as_deref()
-            }
-        });
-        episodeselect::played(ctx, request_user, series, &catalog).await
+    let progress = if let Selection::WatchAhead(_) = selection {
+        watched(ctx, body, &catalog, request_user).await?
     } else {
-        HashSet::new()
+        Progress::default()
     };
-    episodeselect::resolve(selection, &catalog, specials(ctx), &played)
+    episodeselect::resolve(selection, &catalog, specials(ctx), &progress)
         .map(Some)
         .map_err(|r| refused(ctx, r))
+}
+
+/// Where a watch-ahead starts: past what the requester played of the
+/// series in Jellyfin, and not before where the watch-ahead request this
+/// replaces had got to.
+async fn watched(
+    ctx: &Ready<'_>,
+    body: &Body,
+    catalog: &[CatalogEpisode],
+    request_user: i64,
+) -> Result<Progress, Outcome> {
+    let Some(media) = answer_on_err!(existing_media(ctx, body).await) else {
+        return Ok(Progress::default());
+    };
+    let series = if body.is4k {
+        media.jellyfin_media_id4k.as_deref()
+    } else {
+        media.jellyfin_media_id.as_deref()
+    };
+    let requests = answer_on_err!(ctx
+        .state
+        .db
+        .requests_of_media(media.id)
+        .await
+        .map_err(|e| format!("database: {e:#}")));
+    let start = episodeselect::active(&requests, body.is4k)
+        .into_iter()
+        .find_map(|r| recorded_start(r, request_user, catalog));
+    episodeselect::played(ctx, request_user, series, catalog, start).await
 }
 
 /// The media row of the requested title.
