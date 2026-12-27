@@ -11,6 +11,7 @@ import EpisodeSelector, {
 import QuotaDisplay from '@app/components/RequestModal/QuotaDisplay';
 import SearchByNameModal from '@app/components/RequestModal/SearchByNameModal';
 import { RequestedVersionBadges } from '@app/components/StatusBadge/ServiceStatusBadges';
+import { useVersionName } from '@app/hooks/useLabelledServices';
 import { useRequestRouting } from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
@@ -50,6 +51,12 @@ const messages = defineMessages('components.RequestModal', {
   requestseries4ktitle: 'Request Series in 4K',
   edit: 'Edit Request',
   approve: 'Approve Request',
+  saveShared: 'Save without approving',
+  otherVersion: 'Save changes for {version}?',
+  otherVersionHint:
+    '{original} needs none of these seasons. Nothing has been saved. Saving will update the seasons and requester for the group, remove requests that no longer need any seasons, and discard unsaved server changes for {original}. Review the remaining versions before approving.',
+  sharedSaved:
+    'Saved shared changes for {version}. The request is still pending.',
   cancel: 'Cancel Request',
   pendingrequest: 'Pending Request',
   pending4krequest: 'Pending 4K Request',
@@ -168,6 +175,10 @@ const TvRequestModal = ({
     [editRequest, edited, routing.targets]
   );
   const isVersioned = targets.some((target) => target !== 'standard');
+  const versionName = useVersionName(isVersioned ? 'tv' : undefined);
+  const [draft, setDraft] = useState<RequestOverrides | null>(null);
+  const [alternate, setAlternate] = useState<number>();
+  const alternateRequest = edited.find((item) => item.id === alternate);
   // The seasons that cannot be chosen.
   const requestedSeasons = useMemo(
     () =>
@@ -276,6 +287,7 @@ const TvRequestModal = ({
   const [tvdbId, setTvdbId] = useState<number | undefined>(undefined);
   const { data: quota } = useSWR<QuotaResponse>(
     user &&
+      !editRequest?.ignoreQuota &&
       (!requestOverrides?.user?.id || hasPermission(Permission.MANAGE_USERS))
       ? `/api/v1/user/${requestOverrides?.user?.id ?? editRequest?.requestedBy?.id ?? user.id}/quota`
       : null
@@ -387,40 +399,38 @@ const TvRequestModal = ({
         (requestScope !== 'seasons' && episodeSelection) ||
         (requestScope === 'seasons' && selectedSeasons.length > 0)
       ) {
-        // The server applies the seasons and the requester to the whole
-        // group. It answers 202, with nothing changed, when the request named
-        // has nothing left to ask for; another version may.
-        let saved: number | undefined;
-        for (const { id } of [
+        // A 202 leaves the group unchanged. Ask before switching versions,
+        // and never approve a version whose server settings were not reviewed.
+        const candidates = [
           editRequest,
-          ...edited.filter((request) => request.id !== editRequest.id),
-        ]) {
-          const response = await axios.put(`/api/v1/request/${id}`, {
-            mediaType: 'tv',
-            userId: requestOverrides?.user?.id,
-            // These options are those of one server.
-            ...(id === editRequest.id && {
-              serverId: requestOverrides?.server,
-              profileId: requestOverrides?.profile,
-              rootFolder: requestOverrides?.folder,
-              languageProfileId: requestOverrides?.language,
-              // null clears an earlier choice; left out, it stays.
-              metadataLanguageId: requestOverrides
-                ? (requestOverrides.metadataLanguage ?? null)
-                : undefined,
-              tags: requestOverrides?.tags,
-            }),
-            ...(requestScope === 'seasons'
-              ? { seasons: selectedSeasons.toSorted((a, b) => a - b) }
-              : { episodeSelection }),
-          });
-          if (response.status !== 202) {
-            saved = id;
-            break;
-          }
-        }
-
-        if (saved === undefined) {
+          ...edited.filter((item) => item.id !== editRequest.id),
+        ];
+        const { id } = alternateRequest ?? editRequest;
+        const response = await axios.put(`/api/v1/request/${id}`, {
+          mediaType: 'tv',
+          userId: requestOverrides?.user?.id,
+          // These options are those of one server.
+          ...(id === editRequest.id && {
+            serverId: requestOverrides?.server,
+            profileId: requestOverrides?.profile,
+            rootFolder: requestOverrides?.folder,
+            languageProfileId: requestOverrides?.language,
+            // null clears an earlier choice; left out, it stays.
+            metadataLanguageId: requestOverrides
+              ? (requestOverrides.metadataLanguage ?? null)
+              : undefined,
+            tags: requestOverrides?.tags,
+          }),
+          ...(requestScope === 'seasons'
+            ? { seasons: selectedSeasons.toSorted((a, b) => a - b) }
+            : { episodeSelection }),
+        });
+        if (response.status === 202) {
+          const next =
+            candidates[candidates.findIndex((item) => item.id === id) + 1];
+          if (next) setDraft(requestOverrides);
+          setAlternate(next?.id);
+          if (next) return;
           addToast(intl.formatMessage(nothingToRequestMessage), {
             appearance: 'info',
             autoDismiss: true,
@@ -428,11 +438,23 @@ const TvRequestModal = ({
           return;
         }
 
-        if (alsoApproveRequest) {
-          await axios.post(`/api/v1/request/${saved}/approve`);
+        if (alsoApproveRequest && !alternateRequest) {
+          await axios.post(`/api/v1/request/${id}/approve`);
         }
         mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
         mutate('/api/v1/request/count');
+        if (alternateRequest) {
+          addToast(
+            intl.formatMessage(messages.sharedSaved, {
+              version:
+                versionName(requestTarget(alternateRequest)) ?? String(id),
+            }),
+            { appearance: 'success', autoDismiss: true }
+          );
+          setAlternate(undefined);
+          onComplete?.(MediaStatus.PENDING);
+          return;
+        }
       } else {
         await cancelPending(editRequest, `/api/v1/tv/${tmdbId}`);
       }
@@ -707,6 +729,31 @@ const TvRequestModal = ({
         ? !!episodeSelection
         : selectedSeasons.length > 0;
   const allSeasonsRequested = unrequestedSeasons.length === 0;
+
+  if (editRequest && alternateRequest) {
+    return (
+      <Modal
+        initialFocus="cancel"
+        title={intl.formatMessage(messages.otherVersion, {
+          version:
+            versionName(requestTarget(alternateRequest)) ??
+            String(alternateRequest.id),
+        })}
+        okText={intl.formatMessage(messages.saveShared)}
+        okDisabled={isUpdating}
+        onOk={() => updateRequest(false)}
+        cancelText={intl.formatMessage(globalMessages.back)}
+        onCancel={() => {
+          if (!isUpdating) setAlternate(undefined);
+        }}
+      >
+        {intl.formatMessage(messages.otherVersionHint, {
+          original:
+            versionName(requestTarget(editRequest)) ?? String(editRequest.id),
+        })}
+      </Modal>
+    );
+  }
 
   return data && !error && !data.externalIds.tvdbId && searchModal.show ? (
     <SearchByNameModal
@@ -1279,10 +1326,11 @@ const TvRequestModal = ({
           }
           quota={quota}
           onChange={(overrides) => setRequestOverrides(overrides)}
-          requestUser={editRequest?.requestedBy}
+          requestUser={draft?.user ?? editRequest?.requestedBy}
           requestId={editRequest?.id}
           defaultOverrides={
-            stored
+            draft ??
+            (stored
               ? {
                   folder: stored.rootFolder,
                   profile: stored.profileId,
@@ -1291,7 +1339,7 @@ const TvRequestModal = ({
                   metadataLanguage: stored.metadataLanguageId,
                   tags: stored.tags,
                 }
-              : undefined
+              : undefined)
           }
         />
       )}

@@ -347,6 +347,12 @@ export const requestedCopy = (
   const { media } = request;
   if (request.isServiceRequest) {
     const entry = serviceEntry(media, request.serverId);
+    // Removal clears the season map. Keep the copy's terminal status
+    // without masking a later pending or failed request for those seasons.
+    const deleted =
+      request.status === MediaRequestStatus.COMPLETED &&
+      entry?.status === MediaStatus.DELETED &&
+      !entry.seasonStatuses;
     // No Jellyfin id: the media server link opens the standard copy.
     return {
       // The stored statuses go when a server is removed; its completed
@@ -354,13 +360,15 @@ export const requestedCopy = (
       status:
         !entry && request.status === MediaRequestStatus.COMPLETED
           ? 'completed'
-          : versionStatus(
-              { ...media, requests: [request] },
-              request.serverId,
-              request.type === 'tv'
-                ? (request.seasons ?? []).map((s) => s.seasonNumber)
-                : []
-            ),
+          : deleted
+            ? MediaStatus.DELETED
+            : versionStatus(
+                { ...media, requests: [request] },
+                request.serverId,
+                request.type === 'tv'
+                  ? (request.seasons ?? []).map((s) => s.seasonNumber)
+                  : []
+              ),
       downloadStatus: slotDownloads(media, request.serverId),
       serviceUrl: entry?.serviceUrl ?? undefined,
     };
