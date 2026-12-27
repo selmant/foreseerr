@@ -106,7 +106,8 @@ example a dubbed one next to the original:
   Dub** action under **Manage**. None of them change the standard version.
 - While it has a title, removing the standard version deletes only that
   version's own files. Its folder can stay behind, because the other version may
-  keep files in it.
+  keep files in it. Removal stops if another server cannot confirm which files
+  it manages, even before its first scan.
 - It takes whole seasons only. Single episodes and Watch Ahead always use the
   default server.
 
@@ -118,6 +119,10 @@ A server with a version name:
   too, and `Standard` is taken by the normal version.
 - needs **Enable Scan**, which is where its status comes from.
 - cannot be a **Default Server** or a **4K Server**.
+
+A named server keeps its hostname, port, SSL setting and URL base. To use
+a different instance, remove the entry and add the replacement separately.
+You can still rotate the API key on the same instance.
 
 The name can only be set while adding the server. Later you can change it, but
 not remove it or give one to an existing server; delete the entry and add it

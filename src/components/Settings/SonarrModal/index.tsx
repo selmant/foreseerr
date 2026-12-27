@@ -585,6 +585,7 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                       <Field
                         id="hostname"
                         name="hostname"
+                        disabled={isLabelled}
                         type="text"
                         inputMode="url"
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
@@ -610,6 +611,7 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                     <Field
                       id="port"
                       name="port"
+                      disabled={isLabelled}
                       type="text"
                       inputMode="numeric"
                       className="short"
@@ -634,6 +636,7 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                       type="checkbox"
                       id="ssl"
                       name="ssl"
+                      disabled={isLabelled}
                       onChange={() => {
                         invalidateValidation();
                         setFieldValue('ssl', !values.ssl);
@@ -680,6 +683,7 @@ const SonarrModal = ({ onClose, sonarr, onSave }: SonarrModalProps) => {
                       <Field
                         id="baseUrl"
                         name="baseUrl"
+                        disabled={isLabelled}
                         type="text"
                         inputMode="url"
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
