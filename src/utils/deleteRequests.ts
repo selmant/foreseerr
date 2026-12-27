@@ -1,5 +1,4 @@
 import { refreshRequestLists } from '@app/utils/requestLists';
-import { MediaRequestStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import axios from 'axios';
 import { mutate } from 'swr';
@@ -43,19 +42,13 @@ export const cancelPending = async (
   request: PendingRequest,
   titleKey: string
 ) => {
-  if (!request.requestGroup) return deleteRequests([request.id], titleKey);
-  // Never infer group membership from an incomplete or stale edit dialog.
-  const { data } = await axios.get<{
-    mediaInfo?: { requests?: PendingRequest[] };
-  }>(titleKey);
-  const pending = data.mediaInfo?.requests?.filter(
-    (item) =>
-      item.requestGroup === request.requestGroup &&
-      item.status === MediaRequestStatus.PENDING
-  );
-  if (!pending?.length) throw new Error('No pending group found');
-  return deleteRequests(
-    pending.map((item) => item.id),
-    titleKey
-  );
+  try {
+    // Resolve membership and check pending status under the same lock as approval.
+    await axios.delete(`/api/v1/request/${request.id}?pendingGroup=true`);
+  } finally {
+    void refreshRequestLists();
+    void mutate('/api/v1/request/count');
+    void mutate(titleKey);
+    void mutate(`/api/v1/request/${request.id}`);
+  }
 };

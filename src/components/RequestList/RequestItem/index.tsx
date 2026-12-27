@@ -16,7 +16,7 @@ import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import { deleteRequests } from '@app/utils/deleteRequests';
+import { cancelPending, deleteRequests } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
 import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
 import {
@@ -336,6 +336,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     try {
       // The server applies it to every pending request of the group.
       await axios.post(`/api/v1/request/${pending[0].id}/${type}`);
+      void mutate(url);
       revalidate();
       revalidateList();
       mutate('/api/v1/request/count');
@@ -349,12 +350,9 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     }
   };
 
-  const removeRequests = async (items: typeof requests) => {
+  const withdraw = async () => {
     try {
-      await deleteRequests(
-        items.map((item) => item.id),
-        `/api/v1/${request.type}/${request.media.tmdbId}`
-      );
+      if (pending[0]) await cancelPending(pending[0], url);
     } catch {
       addToast(intl.formatMessage(messages.failedmodify), {
         appearance: 'error',
@@ -380,6 +378,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
           throw e;
         }
       }
+      void mutate(url);
       revalidateList();
     }
   };
@@ -392,6 +391,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
       if (requestId === request.id) {
         revalidate(result.data);
       }
+      void mutate(url);
       revalidateList();
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
@@ -428,6 +428,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
         editRequest={pending.at(0) ?? request}
         onCancel={() => setShowEditModal(false)}
         onComplete={() => {
+          void mutate(url);
           revalidateList();
           setShowEditModal(false);
         }}
@@ -707,7 +708,10 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
                     serviceLabel: item.isServiceRequest
                       ? versionName(requestTarget(item))
                       : undefined,
-                    onDelete: () => removeRequests([item]),
+                    onDelete: () =>
+                      deleteRequests([item.id], url).finally(() =>
+                        revalidateList()
+                      ),
                     // `canRemove` is about the request the entry holds.
                     onRemove:
                       (!item.isServiceRequest ||
@@ -769,7 +773,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
             !hasPermission(Permission.MANAGE_REQUESTS) &&
             requestData.requestedBy.id === user?.id && (
               <ConfirmButton
-                onClick={() => removeRequests(pending)}
+                onClick={withdraw}
                 confirmText={intl.formatMessage(globalMessages.areyousure)}
                 className="min-h-11 w-full"
               >

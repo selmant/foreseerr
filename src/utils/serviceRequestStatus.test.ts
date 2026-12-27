@@ -19,6 +19,7 @@ import {
   mainStatus,
   matchesSlot,
   requestedCopy,
+  retainedSeasons,
   requestedSeasons,
   slotCoveredSeasons,
   slotDownloads,
@@ -525,4 +526,56 @@ describe('additional status badges', () => {
     );
     assert.equal(versionStatus(media(), DUB, []), MediaStatus.UNKNOWN);
   });
+});
+
+it('uses child statuses for named series even when another season is available', () => {
+  const r = request(
+    {
+      type: 'tv' as MediaRequest['type'],
+      status: MediaRequestStatus.APPROVED,
+      media: media({
+        serviceStatuses: stored(MediaStatus.PARTIALLY_AVAILABLE, {
+          1: MediaStatus.PROCESSING,
+          2: MediaStatus.AVAILABLE,
+        }),
+      }),
+    },
+    [1]
+  );
+  r.seasons[0].status = MediaRequestStatus.FAILED;
+  assert.equal(requestedCopy(r).status, 'failed');
+  assert.equal(
+    slotStatus({ ...r.media, requests: [r] }, DUB),
+    MediaStatus.PARTIALLY_AVAILABLE
+  );
+  r.status = MediaRequestStatus.PENDING;
+  r.seasons[0].status = MediaRequestStatus.PENDING;
+  r.media.serviceStatuses = stored(MediaStatus.PARTIALLY_AVAILABLE, {
+    2: MediaStatus.AVAILABLE,
+  });
+  assert.equal(requestedCopy(r).status, MediaStatus.PENDING);
+});
+it('retains only seasons charged to the same user by unchanged siblings', () => {
+  const other = request(
+    {
+      status: MediaRequestStatus.COMPLETED,
+      requestGroup: 'g',
+      requestedBy: { id: 1 } as MediaRequest['requestedBy'],
+    },
+    [5]
+  );
+  const siblings = [
+    other,
+    request({
+      ...other,
+      status: MediaRequestStatus.PENDING,
+      seasons: request({}, [5, 6]).seasons,
+    }),
+  ];
+  assert.deepEqual([...retainedSeasons(siblings, 'g', 1)], [5]);
+  assert.equal(retainedSeasons(siblings, 'g', 2).size, 0);
+  assert.equal(
+    retainedSeasons([{ ...other, ignoreQuota: true }], 'g', 1).size,
+    0
+  );
 });

@@ -135,7 +135,11 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 }
 
 /// The other requests of the same press that still wait for a decision.
-async fn others_pending(ctx: &Ready<'_>, lc: &Lc, entity: &Entity) -> anyhow::Result<Vec<Entity>> {
+pub(super) async fn others_pending(
+    ctx: &Ready<'_>,
+    lc: &Lc,
+    entity: &Entity,
+) -> anyhow::Result<Vec<Entity>> {
     let groups = entity.row.request_group.as_slice();
     let mut others = Vec::new();
     for row in ctx.state.db.requests_in_groups(groups).await? {

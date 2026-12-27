@@ -68,6 +68,7 @@ interface TitleCardProps {
   /** The versions of the title on labelled servers. */
   serviceStatuses?: MediaServiceStatus[];
   requests?: Media['requests'];
+  awaitingRequests?: boolean;
   canExpand?: boolean;
   inProgress?: boolean;
   isAddedToWatchlist?: number | boolean;
@@ -131,6 +132,7 @@ const TitleCard = ({
   status,
   serviceStatuses,
   requests,
+  awaitingRequests,
   mediaType,
   isAddedToWatchlist = false,
   inProgress = false,
@@ -174,16 +176,17 @@ const TitleCard = ({
     targets.map((target) => [target, slotStatus(media, target)]),
     requests?.map(({ id, status }) => [id, status]),
   ]);
-  const titleStatus = mainStatus(media, targets);
+  const titleStatus = awaitingRequests ? undefined : mainStatus(media, targets);
   const mainServer = targetServer(mainTarget(targets));
   const [currentStatus, setCurrentStatus] = useState(titleStatus);
   const [isRequested, setIsRequested] = useState(false);
   // The status is that of one version; the user's requests can be for others.
   const canRequest =
-    isRequestable(currentStatus) ||
-    (currentStatus !== MediaStatus.BLOCKLISTED &&
-      !isRequested &&
-      targets.some((target) => isMissing(media, target)));
+    !awaitingRequests &&
+    !isRequested &&
+    (isRequestable(currentStatus) ||
+      (currentStatus !== MediaStatus.BLOCKLISTED &&
+        targets.some((target) => isMissing(media, target))));
   const [showDetail, setShowDetail] = useState(false);
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [initialSeasonSelection, setInitialSeasonSelection] = useState<
@@ -257,12 +260,18 @@ const TitleCard = ({
     return () => document.removeEventListener('pointerover', onPointerOver);
   }, [showDetail, keepDetailOpen]);
 
-  const markRequested = useCallback((newStatus: MediaStatus) => {
-    setCurrentStatus((current) =>
-      isRequestable(current) ? newStatus : current
-    );
-    setIsRequested(true);
-  }, []);
+  const markRequested = useCallback(
+    (newStatus: MediaStatus) => {
+      setCurrentStatus((current) =>
+        isRequestable(current) ? newStatus : current
+      );
+      setIsRequested(true);
+      // SWR discards any older in-flight response when revalidating after a write.
+      if (mediaType === 'tv' || mediaType === 'movie')
+        void mutate(`/api/v1/${mediaType}/${id}`);
+    },
+    [mediaType, id]
+  );
 
   const requestComplete = useCallback(
     (newStatus: MediaStatus) => {
@@ -574,6 +583,8 @@ const TitleCard = ({
 
   // Labelled servers take whole seasons only.
   const canRequestEpisodes =
+    !awaitingRequests &&
+    !isRequested &&
     Boolean(settings.currentSettings.episodeRequestsEnabled) &&
     targets.includes('standard') &&
     isRequestable(currentStatus);
