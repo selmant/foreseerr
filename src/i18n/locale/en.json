@@ -3800,7 +3800,7 @@
   "i18n.previous": "Previous",
   "i18n.processing": "Processing",
   "i18n.removeFromBlocklistSuccess": "<strong>{title}</strong> was successfully removed from the Blocklist.",
-  "i18n.removedserver": "Removed server",
+  "i18n.removedserver": "Removed server {id}",
   "i18n.removefromBlocklist": "Remove from Blocklist",
   "i18n.request": "Request",
   "i18n.request4k": "Request in 4K",

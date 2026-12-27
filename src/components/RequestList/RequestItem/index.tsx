@@ -19,7 +19,11 @@ import defineMessages from '@app/utils/defineMessages';
 import { deleteRequests } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
 import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
-import { entryRequests, requestTarget } from '@app/utils/serviceRequestStatus';
+import {
+  entryRequests,
+  requestedSeasons,
+  requestTarget,
+} from '@app/utils/serviceRequestStatus';
 import {
   ArrowPathIcon,
   CheckIcon,
@@ -320,6 +324,7 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     (item) => item.status === MediaRequestStatus.FAILED
   );
   const isGroup = requests.length > 1;
+  const seasons = requestedSeasons(requests);
   const isLabelled = requests.some((item) => item.isServiceRequest);
   const versionName = useVersionName(isLabelled ? request.type : undefined);
   const labelledServices = useLabelledServices(
@@ -478,15 +483,15 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
               >
                 {isMovie(title) ? title.title : title.name}
               </Link>
-              {!isMovie(title) && request.seasons.length > 0 && (
+              {!isMovie(title) && seasons.length > 0 && (
                 <div className="card-field">
                   <span className="card-field-name">
                     {intl.formatMessage(messages.seasons, {
-                      seasonCount: request.seasons.length,
+                      seasonCount: seasons.length,
                     })}
                   </span>
                   <div className="flex flex-wrap gap-1">
-                    {request.seasons.map((season) => (
+                    {seasons.map((season) => (
                       <span key={`season-${season.id}`} className="mr-2">
                         <Badge>
                           {season.seasonNumber === 0

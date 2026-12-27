@@ -276,6 +276,11 @@ impl Shared {
                     .retain(|t| int(t, "id").map(|n| n.to_string()).as_deref() != Some(id));
                 (200, json!({}))
             }
+            // As the real ones do.
+            ("POST", None) if self.titles.iter().any(|t| int(t, key) == int(body, key)) => (
+                400,
+                json!([{ "errorMessage": "This has already been added" }]),
+            ),
             ("POST", None) => {
                 let mut added = body.as_object().cloned().unwrap_or_default();
                 let next = self.titles.iter().filter_map(|t| int(t, "id")).max();

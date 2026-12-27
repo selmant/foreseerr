@@ -18,7 +18,11 @@ import { deleteRequests } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
 import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
 import { refreshRequestLists } from '@app/utils/requestLists';
-import { entryRequests, requestTarget } from '@app/utils/serviceRequestStatus';
+import {
+  entryRequests,
+  requestedSeasons,
+  requestTarget,
+} from '@app/utils/serviceRequestStatus';
 import { withProperties } from '@app/utils/typeHelpers';
 import {
   ArrowPathIcon,
@@ -245,6 +249,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
     (item) => item.status === MediaRequestStatus.PENDING
   );
   const isGroup = requests.length > 1;
+  const seasons = requestedSeasons(requests);
   const versionName = useVersionName(isGroup ? request.type : undefined);
 
   const refreshRequest = () => {
@@ -403,15 +408,15 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
               </Link>
             </div>
           )}
-          {!isMovie(title) && request.seasons.length > 0 && (
+          {!isMovie(title) && seasons.length > 0 && (
             <div className="my-0.5 hidden items-center text-sm sm:my-1 sm:flex">
               <span className="mr-2 font-bold">
                 {intl.formatMessage(messages.seasons, {
-                  seasonCount: request.seasons.length,
+                  seasonCount: seasons.length,
                 })}
               </span>
               <div className="hide-scrollbar overflow-x-scroll">
-                {request.seasons.map((season) => (
+                {seasons.map((season) => (
                   <span key={`season-${season.id}`} className="mr-2">
                     <Badge>
                       {season.seasonNumber === 0
@@ -455,7 +460,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
             />
             <WatchAheadInactiveBadge request={requestData} className="ml-2" />
           </div>
-          <div className="flex flex-1 items-end space-x-2">
+          <div className="flex flex-1 flex-wrap content-end items-end gap-2">
             {hasPermission(Permission.MANAGE_REQUESTS) &&
               requests
                 .filter((item) => item.status === MediaRequestStatus.FAILED)

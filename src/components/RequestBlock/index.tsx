@@ -18,7 +18,10 @@ import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
-import { requestTarget } from '@app/utils/serviceRequestStatus';
+import {
+  requestedSeasons,
+  requestTarget,
+} from '@app/utils/serviceRequestStatus';
 import {
   CalendarIcon,
   CheckIcon,
@@ -130,14 +133,7 @@ const RequestBlock = ({ requests, onUpdate }: RequestBlockProps) => {
   const isGroup = requests.length > 1;
   const serviceLabel = useRequestServiceLabel(request);
   const versionName = useVersionName(isGroup ? request.type : undefined);
-  // The versions of a group can lack different seasons.
-  const seasons = [
-    ...new Map(
-      requests
-        .flatMap((item) => item.seasons ?? [])
-        .map((season) => [season.seasonNumber, season])
-    ).values(),
-  ].sort((a, b) => a.seasonNumber - b.seasonNumber);
+  const seasons = requestedSeasons(requests);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setIsUpdating(true);

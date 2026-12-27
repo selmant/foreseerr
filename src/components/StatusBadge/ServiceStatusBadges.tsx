@@ -21,19 +21,25 @@ import { useIntl } from 'react-intl';
  * The labelled servers whose version concerns the viewer, as for 4K: those
  * their requests go to, and all of them for a request manager. Either the one
  * that stands for the title (`main`, for a viewer whose requests don't go to
- * the standard version) or the others.
+ * the standard version) or the others. Each with what to call it: nothing for
+ * the only version the viewer asks for.
  */
 const useShownServices = (type: 'movie' | 'tv', main: boolean) => {
   const { hasPermission } = useUser();
   const targets = useRequestTargets(type);
   const services = useLabelledServices(type);
 
-  return services.filter(({ id }) =>
-    id === mainTarget(targets)
-      ? main
-      : !main &&
-        (targets.includes(id) || hasPermission(Permission.MANAGE_REQUESTS))
-  );
+  return services
+    .filter(({ id }) =>
+      id === mainTarget(targets)
+        ? main
+        : !main &&
+          (targets.includes(id) || hasPermission(Permission.MANAGE_REQUESTS))
+    )
+    .map(({ id, buttonLabel }) => ({
+      id,
+      label: main && targets.length === 1 ? undefined : buttonLabel,
+    }));
 };
 
 /**
@@ -82,7 +88,7 @@ const ServiceStatusBadges = ({
           <StatusBadge
             key={`service-status-${service.id}`}
             status={slotStatus(media, service.id)}
-            label={main ? undefined : service.buttonLabel}
+            label={service.label}
             downloadItem={downloads}
             inProgress={downloads.length > 0}
             title={title}
@@ -111,7 +117,7 @@ export const ServiceSeasonBadges = ({
     <>
       {services.map((service) => {
         const status = slotStatus(media, service.id, seasonNumber);
-        const label = main ? undefined : service.buttonLabel;
+        const { label } = service;
         if (status === MediaStatus.UNKNOWN) {
           return null;
         }

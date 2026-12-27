@@ -16,6 +16,7 @@ import {
   mainStatus,
   matchesSlot,
   requestedCopy,
+  requestedSeasons,
   slotCoveredSeasons,
   slotDownloads,
   slotSeasonStatus,
@@ -339,6 +340,21 @@ describe('groups of requests', () => {
     );
   });
 
+  it('list the versions in one order, however they were loaded', () => {
+    const third = request({ id: 4, requestGroup: 'a', serverId: OTHER });
+    for (const loaded of [
+      [standard, dub, third],
+      [third, dub, standard],
+      [dub, standard, third],
+      [third, standard, dub],
+    ]) {
+      assert.deepEqual(
+        groupRequests(loaded).map((entry) => entry.map(({ id }) => id)),
+        [[3, 1, 4]]
+      );
+    }
+  });
+
   it('are edited as a whole, as far as they are pending', () => {
     const ids = (requests: MediaRequest[], edited: MediaRequest) =>
       editedRequests(media({ requests }), edited).map(({ id }) => id);
@@ -364,6 +380,23 @@ describe('groups of requests', () => {
       [1, MediaRequestStatus.FAILED, true, DUB]
     );
     assert.deepEqual(entryRequests(other), [other]);
+  });
+
+  it('keep the seasons each version was asked for', () => {
+    const version = { mediaStatus: MediaStatus.UNKNOWN, status: dub.status };
+    const entry = entryRequests(standard, [
+      { ...version, requestId: 3, serviceId: null, seasons: standard.seasons },
+      { ...version, requestId: 1, serviceId: DUB, seasons: dub.seasons },
+    ]);
+    const numbers = (seasons: MediaRequest['seasons']) =>
+      seasons.map(({ seasonNumber }) => seasonNumber);
+    assert.deepEqual(
+      entry.map(({ seasons }) => numbers(seasons)),
+      [[2], [1, 2]]
+    );
+    // The entry stands for all of them.
+    assert.deepEqual(numbers(requestedSeasons(entry)), [1, 2]);
+    assert.deepEqual(requestedSeasons([other]), []);
   });
 });
 

@@ -114,6 +114,8 @@ A server with a version name:
 
 - needs its own Radarr/Sonarr instance. Foreseerr refuses a second entry for an
   instance it already has, because removing one copy would delete the other.
+- needs a name of its own. Another Radarr (or another Sonarr) can't have it
+  too, and `Standard` is taken by the normal version.
 - needs **Enable Scan**, which is where its status comes from.
 - cannot be a **Default Server** or a **4K Server**.
 

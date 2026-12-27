@@ -864,13 +864,13 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                       <>
                         <DisclosureButton
                           data-testid={`season-disclosure-${season.seasonNumber}`}
-                          className={`mt-2 flex w-full items-center justify-between space-x-2 border-gray-700 bg-gray-800 px-4 py-2 text-gray-200 ${
+                          className={`relative mt-2 flex w-full flex-wrap items-center justify-end gap-2 border-gray-700 bg-gray-800 py-2 pl-4 pr-12 text-gray-200 ${
                             open
                               ? 'rounded-t-md border-l border-r border-t'
                               : 'rounded-md border'
                           }`}
                         >
-                          <div className="flex flex-1 items-center space-x-2 text-lg">
+                          <div className="flex flex-auto items-center space-x-2 text-lg">
                             <span>
                               {season.seasonNumber === 0
                                 ? intl.formatMessage(globalMessages.specials)
@@ -1096,7 +1096,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                           <ChevronDownIcon
                             className={`${
                               open ? 'rotate-180' : ''
-                            } h-6 w-6 text-gray-500`}
+                            } absolute right-4 h-6 w-6 text-gray-500`}
                           />
                         </DisclosureButton>
                         <Transition

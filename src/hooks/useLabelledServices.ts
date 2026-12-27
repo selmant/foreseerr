@@ -37,8 +37,8 @@ export const useHasLabelledServices = (): boolean => {
 
 /**
  * Names versions of a title. Requests outlive their server, so one that is
- * gone gets a neutral name; while the servers load there is none. Without a
- * `type` nothing is loaded.
+ * gone gets a neutral name with its id, as in notifications; while the servers
+ * load there is none. Without a `type` nothing is loaded.
  */
 export const useVersionName = (type?: 'movie' | 'tv') => {
   const intl = useIntl();
@@ -50,7 +50,7 @@ export const useVersionName = (type?: 'movie' | 'tv') => {
         ? intl.formatMessage(globalMessages.standardversion)
         : services &&
           (services.find((server) => server.id === target)?.buttonLabel ??
-            intl.formatMessage(globalMessages.removedserver)),
+            intl.formatMessage(globalMessages.removedserver, { id: target })),
     [intl, services]
   );
 };

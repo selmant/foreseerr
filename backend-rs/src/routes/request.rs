@@ -176,6 +176,10 @@ fn with_versions(
                 String::from("mediaStatus"),
                 Value::from(media.map_or(MEDIA_UNKNOWN, |m| m.status_in(r.slot()))),
             );
+            if r.request_type == "tv" {
+                // Each version was only asked for the seasons it lacked.
+                version.insert(String::from("seasons"), seasons_json(&r.seasons));
+            }
             Value::Object(version)
         })
         .collect();
@@ -1021,6 +1025,10 @@ mod tests {
                     (4, 1, 'tv', 3, 2, false, NULL, 'b', '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
                     (5, 1, 'tv', 3, 2, true, 1, 'b', '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
                     (6, 5, 'movie', 4, 2, true, 1, NULL, '2026-01-04 00:00:00', '2026-01-04 00:00:00')"#,
+                r#"INSERT INTO "season_request" ("id", "seasonNumber", "status", "requestId", "createdAt", "updatedAt") VALUES
+                    (1, 3, 1, 4, '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (2, 1, 1, 5, '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (3, 3, 1, 5, '2026-01-03 00:00:00', '2026-01-03 00:00:00')"#,
             ],
         )
         .await?;
@@ -1119,12 +1127,34 @@ mod tests {
             ])),
             "each with its own status"
         );
+        let mut series = entry(4).get("versions").cloned().unwrap_or_default();
+        let seasons: Vec<Vec<(Option<i64>, Option<i64>)>> = series
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|version| version.as_object_mut()?.shift_remove("seasons"))
+            .map(|seasons| {
+                let int = |season: &Value, key: &str| season.get(key).and_then(Value::as_i64);
+                let seasons = seasons.as_array().into_iter().flatten();
+                seasons
+                    .map(|season| (int(season, "seasonNumber"), int(season, "status")))
+                    .collect()
+            })
+            .collect();
         assert_eq!(
-            entry(4).get("versions"),
-            Some(&json!([
+            seasons,
+            [
+                vec![(Some(3), Some(1))],
+                vec![(Some(1), Some(1)), (Some(3), Some(1))]
+            ],
+            "a series version with the seasons it was asked for"
+        );
+        assert_eq!(
+            series,
+            json!([
                 {"requestId": 4, "serviceId": null, "status": 1, "mediaStatus": 3},
                 {"requestId": 5, "serviceId": 1, "status": 1, "mediaStatus": 1}
-            ])),
+            ]),
             "nothing recorded on the server is unknown"
         );
         assert_eq!(entry(1).get("requestGroup"), Some(&json!("a")), "a group");

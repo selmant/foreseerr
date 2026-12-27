@@ -24,6 +24,8 @@ export interface RequestVersion {
   serviceId: number | null;
   status: MediaRequestStatus;
   mediaStatus: MediaStatus;
+  /** Series: the seasons this version was asked for. */
+  seasons?: MediaRequest['seasons'];
 }
 
 export type EpisodeSelection =

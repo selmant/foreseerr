@@ -260,6 +260,34 @@ fn refuse_shared_instance(
     ))
 }
 
+/// Refuse a label that reads like another server's of this kind, or like
+/// the standard copy's: the name is all that tells the versions of a title
+/// apart in the UI and in notifications. `index` is the entry being replaced.
+fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> Result<(), String> {
+    let reads_as = |label: &str| {
+        let words: Vec<&str> = label.split_whitespace().collect();
+        words.join(" ").to_lowercase()
+    };
+    let Some(label) = button_label(server) else {
+        return Ok(());
+    };
+    if reads_as(label) == "standard" {
+        return Err(String::from(
+            "\"Standard\" is what the normal version is called. Choose another version name.",
+        ));
+    }
+    let twin = list.iter().enumerate().find(|(i, other)| {
+        Some(*i) != index && button_label(other).is_some_and(|o| reads_as(o) == reads_as(label))
+    });
+    let Some((_, twin)) = twin else {
+        return Ok(());
+    };
+    Err(format!(
+        "\"{}\" already has the version name \"{label}\". Choose another one.",
+        twin.get("name").and_then(Value::as_str).unwrap_or("")
+    ))
+}
+
 /// `settings.<kind>.findIndex((r) => r.id === Number(req.params.id))`.
 /// `list.findIndex((r) => r.id === Number(req.params.id))`.
 fn find_index(list: &[Value], id: i64) -> Option<usize> {
@@ -374,7 +402,9 @@ async fn create(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     };
     let created = mutate(ctx, |doc| {
         let server = Value::Object(body.clone());
-        refuse_shared_instance(kind, server_list(doc, kind)?, None, &server)
+        let list = server_list(doc, kind)?;
+        refuse_shared_instance(kind, list, None, &server)
+            .and_then(|()| refuse_shared_label(list, None, &server))
             .map_err(|why| Box::new(ctx.error(400, &why)))?;
         append_server(doc, kind, body, floor)
     })
@@ -405,6 +435,7 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         body.insert(String::from("id"), Value::from(id));
         let updated = Value::Object(body);
         refuse_shared_instance(kind, list, Some(index), &updated)
+            .and_then(|()| refuse_shared_label(list, Some(index), &updated))
             .map_err(|why| Box::new(ctx.error(400, &why)))?;
         let Some(slot) = list.get_mut(index) else {
             return Err(Box::new(Outcome::forward(String::from(
@@ -980,6 +1011,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_names_tell_the_servers_apart() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("arrsettings-names").await?;
+        let kit = Kit::new("arrsettings-names", scratch.db.clone(), json!({}))?;
+        let other = |label: &str| {
+            dub(&json!({"name": "Other", "port": 7880, "apiKey": "o", "buttonLabel": label}))
+        };
+        assert_eq!(id_of(&add(&kit, server(&json!({}))).await?), (201, Some(0)));
+        assert_eq!(
+            id_of(&add(&kit, dub(&json!({}))).await?),
+            (201, Some(1)),
+            "the first of its name"
+        );
+        // However it is written, it reads the same in the UI.
+        for (name, says) in [
+            ("Dub", "Dub server"),
+            (" dUB ", "Dub server"),
+            ("Standard", "normal version"),
+            ("standard", "normal version"),
+        ] {
+            let (status, answer) = add(&kit, other(name)).await?;
+            let why = answer.get("message").and_then(Value::as_str);
+            assert_eq!(status, 400, "{name}: {answer}");
+            assert!(why.is_some_and(|w| w.contains(says)), "{name}: {why:?}");
+        }
+        assert_eq!(
+            id_of(&add(&kit, other("Kids")).await?),
+            (201, Some(2)),
+            "another name"
+        );
+        for name in ["Dub", "STANDARD"] {
+            assert_eq!(put(&kit, 2, other(name)).await?.0, 400, "renamed: {name}");
+        }
+        assert_eq!(put(&kit, 2, other("kids")).await?.0, 200, "its own name");
+        // A Sonarr is not in a Radarr's way: they never appear together.
+        let sonarr = (Method::POST, "/api/v1/settings/sonarr");
+        let (status, answer) = call(&kit, sonarr_create, sonarr, Some(other("Dub"))).await?;
+        assert_eq!(status, 201, "{answer}");
+        // A normal server has no version name to clash with.
+        let plain =
+            server(&json!({"name": "Dub", "port": 7990, "apiKey": "p", "isDefault": false}));
+        assert_eq!(add(&kit, plain).await?.0, 201, "a plain name");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_labelled_servers_id_is_never_used_twice() -> anyhow::Result<()> {
         let scratch = scratch::sqlite("arrsettings-ids").await?;
         let db = &scratch.db;
@@ -1136,7 +1212,7 @@ mod tests {
         let kit = Kit::new("arrsettings-targets", db.clone(), json!({}))?;
         assert_eq!(add(&kit, server(&json!({}))).await?.0, 201, "the default");
         for (name, id) in [("dub", 1), ("kids", 2)] {
-            let own = json!({"hostname": name, "apiKey": name});
+            let own = json!({"hostname": name, "apiKey": name, "buttonLabel": name});
             assert_eq!(id_of(&add(&kit, dub(&own)).await?), (201, Some(id)));
         }
         let default = json!({"main": {"defaultRequestTargets": {"movie": [1], "tv": [1]}}});

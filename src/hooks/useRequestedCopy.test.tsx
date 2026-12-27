@@ -88,8 +88,8 @@ describe('useRequestedCopy', () => {
       // An install can be left without any server.
       for (const servers of [[MAIN], []]) {
         const markup = render(<Copy item={request({ type })} />, servers);
-        assert.ok(markup.includes('Removed server: Completed'));
-        assert.ok(markup.includes('<p>Removed server: Declined</p>'));
+        assert.ok(markup.includes('Removed server 7: Completed'));
+        assert.ok(markup.includes('<p>Removed server 7: Declined</p>'));
       }
     }
   });
@@ -131,6 +131,17 @@ describe('RequestStatusBadges', () => {
     );
     assert.ok(markup.includes('Standard: Pending'));
     assert.ok(markup.includes('Türkçe Dublaj: Failed'));
+  });
+
+  it('tells removed servers apart', () => {
+    const status = MediaRequestStatus.DECLINED;
+    const markup = badges(
+      standard,
+      request({ status, serverId: 8 }),
+      request({ id: 6, status, serverId: 9 })
+    );
+    assert.ok(markup.includes('Removed server 8: Declined'));
+    assert.ok(markup.includes('Removed server 9: Declined'));
   });
 
   it('shows a standard request alone as before', () => {

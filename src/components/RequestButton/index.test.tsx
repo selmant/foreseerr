@@ -1,6 +1,7 @@
 import RequestButton from '@app/components/RequestButton';
 import ServiceStatusBadges, {
   RequestedVersionBadges,
+  ServiceSeasonBadges,
   useStandardLabel,
 } from '@app/components/StatusBadge/ServiceStatusBadges';
 import { SettingsProvider } from '@app/context/SettingsContext';
@@ -20,6 +21,8 @@ const DUB = 7;
 const STANDARD: RequestTarget[] = ['standard'];
 const BOTH: RequestTarget[] = ['standard', DUB];
 
+const KIDS = 8;
+
 const services = [
   { id: 0, name: 'Main', is4k: false, isDefault: true },
   {
@@ -28,6 +31,13 @@ const services = [
     is4k: false,
     isDefault: false,
     buttonLabel: 'Türkçe Dublaj',
+  },
+  {
+    id: KIDS,
+    name: 'Kids',
+    is4k: false,
+    isDefault: false,
+    buttonLabel: 'Kids',
   },
 ];
 
@@ -256,6 +266,26 @@ describe('Status badges of a title', () => {
     assert.ok(main.includes('Requested'));
     assert.equal(main.includes('Türkçe Dublaj'), false);
     assert.equal(others, '');
+  });
+
+  it('name every version of someone with several but not the standard', () => {
+    const [main, others] = badges([DUB, KIDS]).split('<p>Standard</p>');
+    assert.ok(main.includes('Türkçe Dublaj: Requested'), main);
+    assert.equal(others, '');
+
+    const seasonStatuses = { 1: MediaStatus.AVAILABLE };
+    const title = media({
+      serviceStatuses: [
+        { serviceId: DUB, status: MediaStatus.AVAILABLE, seasonStatuses },
+      ],
+    });
+    const season = (targets: RequestTarget[]) =>
+      render(
+        <ServiceSeasonBadges media={title} seasonNumber={1} main />,
+        targets
+      );
+    assert.ok(season([DUB, KIDS]).includes('Türkçe Dublaj: Available'));
+    assert.equal(season([DUB]).includes('Türkçe Dublaj'), false);
   });
 
   it('leave out versions that only a manager needs to know about', () => {

@@ -238,10 +238,14 @@ export const isAvailable = (
 
 /**
  * One entry per press of the request button: the requests of a group
- * together, standard version first, at the place of the first of them.
+ * together, standard version first and the others by server, at the place of
+ * the first of them.
  */
 export const groupRequests = <
-  T extends Pick<MediaRequest, 'requestGroup' | 'isServiceRequest'>,
+  T extends Pick<
+    MediaRequest,
+    'requestGroup' | 'isServiceRequest' | 'serverId'
+  >,
 >(
   requests: T[]
 ): T[][] => {
@@ -254,7 +258,9 @@ export const groupRequests = <
     if (group) {
       group.push(request);
       group.sort(
-        (a, b) => Number(!!a.isServiceRequest) - Number(!!b.isServiceRequest)
+        (a, b) =>
+          Number(!!a.isServiceRequest) - Number(!!b.isServiceRequest) ||
+          a.serverId - b.serverId
       );
       continue;
     }
@@ -289,25 +295,38 @@ export const editedRequests = <T extends NonFunctionProperties<MediaRequest>>(
 
 /**
  * The requests that an entry of the request list stands for. The entry holds
- * one of them in full, and the version, id and status of the others.
+ * one of them in full, and the version, id, status and seasons of the others.
  */
 export const entryRequests = <T extends NonFunctionProperties<MediaRequest>>(
   request: T,
   versions?: RequestVersion[]
 ): T[] =>
   versions?.length
-    ? versions.map(({ requestId, serviceId, status }) =>
+    ? versions.map(({ requestId, serviceId, status, seasons }) =>
         requestId === request.id
           ? request
           : {
               ...request,
               id: requestId,
               status,
+              seasons: seasons ?? request.seasons,
               isServiceRequest: serviceId !== null,
               serverId: serviceId ?? request.serverId,
             }
       )
     : [request];
+
+/** Every season an entry asks for: its versions can lack different ones. */
+export const requestedSeasons = (
+  requests: Pick<MediaRequest, 'seasons'>[]
+): MediaRequest['seasons'] =>
+  [
+    ...new Map(
+      requests
+        .flatMap((request) => request.seasons ?? [])
+        .map((season) => [season.seasonNumber, season])
+    ).values(),
+  ].sort((a, b) => a.seasonNumber - b.seasonNumber);
 
 /** The copy a request is for, as the request lists show it. */
 export const requestedCopy = (

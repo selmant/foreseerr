@@ -47,7 +47,7 @@ const globalMessages = defineMessages('i18n', {
   previous: 'Previous',
   status: 'Status',
   labelledstatus: '{label}: {status}',
-  removedserver: 'Removed server',
+  removedserver: 'Removed server {id}',
   standardversion: 'Standard',
   versions: '{count, plural, one {Version} other {Versions}}: {versions}',
   all: 'All',

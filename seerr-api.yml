@@ -2911,6 +2911,23 @@ components:
               mediaStatus:
                 type: number
                 description: Availability of that version.
+              seasons:
+                type: array
+                description: The seasons that version was asked for; only for a series.
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: number
+                    seasonNumber:
+                      type: number
+                    status:
+                      type: number
+                      description: Status of that season's request.
+                    createdAt:
+                      type: string
+                    updatedAt:
+                      type: string
       required:
         - id
         - status
