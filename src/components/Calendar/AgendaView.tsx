@@ -1,4 +1,7 @@
-import { toLocalDate } from '@app/components/Calendar/calendarUtils';
+import {
+  sortByLocalDay,
+  toLocalDate,
+} from '@app/components/Calendar/calendarUtils';
 import type { CalendarItem } from '@shared/interfaces/api/calendarInterfaces';
 import { useIntl } from 'react-intl';
 import { CalendarCard } from './CalendarItemPresentation';
@@ -11,7 +14,7 @@ const AgendaView = ({
   onSelect: (item: CalendarItem) => void;
 }) => {
   const intl = useIntl();
-  const grouped = items.reduce<Record<string, CalendarItem[]>>(
+  const grouped = sortByLocalDay(items).reduce<Record<string, CalendarItem[]>>(
     (groups, item) => {
       const date = toLocalDate(item.startsAt, item.allDay);
       const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;

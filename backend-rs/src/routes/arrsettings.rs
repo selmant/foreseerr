@@ -213,6 +213,21 @@ fn append_server(
     Ok(created)
 }
 
+/// Clear the release calendar of the server that has or had this id. Ids
+/// are reused, and the next server's releases would count as changed dates
+/// of the last one's. The settings are saved by now, so a failure is only
+/// logged.
+async fn forget_releases(ctx: &Ready<'_>, kind: Kind, id: i64) {
+    if let Err(e) =
+        crate::jobs::release_calendar::forget_server(&ctx.state.db, kind.key(), id).await
+    {
+        tracing::error!(
+            "clearing the release calendar of {} server {id} failed: {e:#}",
+            kind.key()
+        );
+    }
+}
+
 /// `POST /settings/<kind>`: append with the next id. The id is taken from
 /// the latest list under the settings mutation lock, so concurrent adds
 /// get distinct ids as they do in Node.
@@ -222,7 +237,12 @@ async fn create(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Err(why) => return Outcome::forward(why),
     };
     match mutate(ctx, |doc| append_server(doc, kind, body)).await {
-        Ok(created) => ctx.json_with(201, &created),
+        Ok(created) => {
+            if let Some(id) = created.get("id").and_then(Value::as_i64) {
+                forget_releases(ctx, kind, id).await;
+            }
+            ctx.json_with(201, &created)
+        }
         Err(outcome) => outcome,
     }
 }
@@ -278,7 +298,10 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     })
     .await;
     match removed {
-        Ok(removed) => ctx.json(&removed),
+        Ok(removed) => {
+            forget_releases(ctx, kind, id).await;
+            ctx.json(&removed)
+        }
         Err(outcome) => outcome,
     }
 }
@@ -610,6 +633,80 @@ mod tests {
             "folders"
         );
         assert_eq!(root_folders(&json!([null])), None, "null folder throws");
+    }
+
+    /// Deleting a server clears its releases, and so does adding one: a
+    /// server deleted earlier may have left some under the same id.
+    #[tokio::test]
+    async fn servers_dont_inherit_releases() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+
+        const SEED: [&str; 3] = [
+            r#"INSERT INTO "release_sync_state" ("source", "sourceServerId", "lastSuccessfulBackfillAt") VALUES ('radarr', 0, CURRENT_TIMESTAMP)"#,
+            r#"INSERT INTO "release_occurrence" ("source", "sourceServerId", "sourceItemId", "mediaType", "title", "dateType", "startsAt", "firstSeenAt", "lastSeenAt") VALUES ('radarr', 0, 7, 'movie', 'Movie', 'digital', '2026-09-01 00:00:00.000', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"#,
+            r#"INSERT INTO "release_occurrence" ("source", "sourceServerId", "sourceItemId", "mediaType", "title", "dateType", "startsAt", "firstSeenAt", "lastSeenAt") VALUES ('sonarr', 0, 7, 'tv', 'Show', 'air', '2026-09-01 00:00:00.000', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"#,
+        ];
+        const LEFT: &str = r#"SELECT (SELECT COUNT(*) FROM "release_occurrence" WHERE "source" = 'radarr') + (SELECT COUNT(*) FROM "release_sync_state")"#;
+        let scratch = scratch::sqlite("arr-releases").await?;
+        let db = &scratch.db;
+        scratch::run(db, &SEED).await?;
+        let kit = crate::routes::testkit::Kit::new("arr-releases", db.clone(), json!({}))?;
+        let server = json!({
+            "name": "Radarr", "hostname": "127.0.0.1", "port": 7878, "apiKey": "k", "useSsl": false,
+            "activeProfileId": 1, "activeProfileName": "Any", "activeDirectory": "/movies",
+            "is4k": false, "minimumAvailability": "released", "isDefault": true
+        });
+        let uri = "/api/v1/settings/radarr";
+        let (parts, ()) = axum::http::Request::post(uri)
+            .header("content-type", "application/json")
+            .header("content-length", "2")
+            .body(())?
+            .into_parts();
+        let create = Ready {
+            state: &kit.state,
+            shared: std::sync::Arc::clone(&kit.state),
+            settings: std::sync::Arc::clone(&kit.settings),
+            user: Some(crate::auth::CurrentUser {
+                id: 1,
+                permissions: 2,
+                webpush_enabled: false,
+                locale: None,
+                show_adult: false,
+            }),
+            req: &parts,
+            body: Some(server),
+        };
+        let Outcome::Done(created) = radarr_create(&create).await else {
+            anyhow::bail!("the create was refused");
+        };
+        assert_eq!(created.status().as_u16(), 201, "created");
+        assert_eq!(
+            kit.state.settings.current().await?.get("/radarr/0/id"),
+            Some(&json!(0)),
+            "the id is reused"
+        );
+        assert_eq!(
+            scratch::ints(db, LEFT).await?,
+            [0],
+            "cleared for the new one"
+        );
+        scratch::run(db, SEED.get(..2).unwrap_or_default()).await?;
+        let (status, _) = kit
+            .call(
+                radarr_delete,
+                (Method::DELETE, &format!("{uri}/0")),
+                Some((1, 2)),
+                None,
+            )
+            .await?;
+        assert_eq!(status, 200, "deleted");
+        assert_eq!(scratch::ints(db, LEFT).await?, [0], "cleared with it");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT COUNT(*) FROM "release_occurrence""#).await?,
+            [1],
+            "the Sonarr server with that id keeps its own"
+        );
+        Ok(())
     }
 
     /// Concurrent adds each take the next id from the latest list and all

@@ -17,7 +17,19 @@ export interface CalendarQuery {
   includeEpisodes?: boolean;
 }
 
-const calendarKey = ({
+/**
+ * The start of a local day with its UTC offset: the server reads a bare date
+ * as UTC midnight, which cuts hours off the viewer's first or last day.
+ */
+const dayStart = (date: Date) => {
+  const offset = -date.getTimezoneOffset();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const hours = pad(Math.floor(Math.abs(offset) / 60));
+  const minutes = pad(Math.abs(offset) % 60);
+  return `${toCalendarDateKey(date)}T00:00:00${offset < 0 ? '-' : '+'}${hours}:${minutes}`;
+};
+
+export const calendarKey = ({
   start,
   end,
   scope,
@@ -27,8 +39,8 @@ const calendarKey = ({
   includeEpisodes = true,
 }: CalendarQuery) => {
   const parameters = new URLSearchParams({
-    start: toCalendarDateKey(start),
-    end: toCalendarDateKey(end),
+    start: dayStart(start),
+    end: dayStart(end),
     scope,
     includeEpisodes: String(includeEpisodes),
   });

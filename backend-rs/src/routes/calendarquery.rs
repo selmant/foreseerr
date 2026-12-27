@@ -4,8 +4,8 @@
 //! through.
 //!
 //! The validator coerces `serverId`, `is4k`, `includeEpisodes` and
-//! `includeUnmonitored` to numbers and booleans, and the handler reads
-//! strings only (`readSingle`), so those filters stay unset; a repeated or
+//! `includeUnmonitored` to numbers and booleans. Node's handler reads
+//! strings only and so ignores them; here they apply. A repeated or
 //! bracketed `start`/`end` reaches the handler as an array or object and
 //! reads as missing.
 
@@ -16,12 +16,36 @@ use crate::clock::{days_from_civil, Utc};
 const DAY_MS: i64 = 86_400_000;
 /// `MAX_RANGE_DAYS`.
 const MAX_RANGE_DAYS: i64 = 366;
+/// The 403 for [`Narrow::admin_only`].
+pub(super) const ADMIN_ONLY: &str = "This calendar filter requires administrator permission.";
 
-/// The filters `parseCalendarQuery` returns, as far as they apply.
+/// The filters that are numbers and booleans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Narrow {
+    /// `serverId`; ids start at 0.
+    pub(super) server_id: Option<i64>,
+    pub(super) is4k: Option<bool>,
+    /// `includeEpisodes=false`: of the episodes, only season premieres.
+    pub(super) premieres_only: bool,
+    /// `includeUnmonitored`.
+    pub(super) unmonitored: bool,
+}
+
+impl Narrow {
+    /// Whether it holds a filter only administrators may use.
+    pub(super) const fn admin_only(self) -> bool {
+        self.server_id.is_some() || self.unmonitored
+    }
+}
+
+/// The filters `parseCalendarQuery` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Query {
     pub(super) start: i64,
     pub(super) end: i64,
+    /// The range for all-day entries (see [`wall_clock`]).
+    pub(super) days: (i64, i64),
+    pub(super) narrow: Narrow,
     pub(super) all: bool,
     pub(super) media_type: Option<String>,
     pub(super) source: Option<String>,
@@ -50,11 +74,12 @@ pub(super) fn parse(query: &Map<String, Value>, admin: bool) -> Parsed {
     if start.is_empty() || end.is_empty() {
         return Parsed::Refuse(400, "start and end are required ISO dates or timestamps.");
     }
+    let days = (wall_clock(start), wall_clock(end));
     let (start, end) = match (date_value(start), date_value(end)) {
         (Ok(start), Ok(end)) => (start, end),
         (Err(why), _) | (_, Err(why)) => return Parsed::Unported(why),
     };
-    let (Some(start), Some(end)) = (start, end) else {
+    let (Some(start), Some(end), (Some(first_day), Some(end_day))) = (start, end, days) else {
         return Parsed::Refuse(400, "start and end must define a valid, non-empty range.");
     };
     if end <= start {
@@ -66,8 +91,17 @@ pub(super) fn parse(query: &Map<String, Value>, admin: bool) -> Parsed {
     let scope = single(query, "scope").unwrap_or("mine");
     let media_type = single(query, "mediaType").filter(|v| !v.is_empty());
     let source = single(query, "source").filter(|v| !v.is_empty());
-    let server_id = single(query, "serverId").filter(|v| !v.is_empty());
-    let include_unmonitored = single(query, "includeUnmonitored") == Some("true");
+    let flag = |key: &str| query.get(key).and_then(Value::as_bool);
+    let narrow = Narrow {
+        // No server has the id -1, so a number that isn't an id finds nothing.
+        server_id: query
+            .get("serverId")
+            .and_then(Value::as_number)
+            .map(|n| n.as_i64().unwrap_or(-1)),
+        is4k: flag("is4k"),
+        premieres_only: flag("includeEpisodes") == Some(false),
+        unmonitored: flag("includeUnmonitored") == Some(true),
+    };
     if scope != "mine" && scope != "all" {
         return Parsed::Refuse(400, "scope must be mine or all.");
     }
@@ -77,11 +111,8 @@ pub(super) fn parse(query: &Map<String, Value>, admin: bool) -> Parsed {
     if source.is_some_and(|s| s != "sonarr" && s != "radarr") {
         return Parsed::Refuse(400, "source must be sonarr or radarr.");
     }
-    if !admin && (server_id.is_some() || include_unmonitored) {
-        return Parsed::Refuse(
-            403,
-            "This calendar filter requires administrator permission.",
-        );
+    if !admin && narrow.admin_only() {
+        return Parsed::Refuse(403, ADMIN_ONLY);
     }
     if ["serverId", "is4k", "includeEpisodes", "includeUnmonitored"]
         .iter()
@@ -92,6 +123,8 @@ pub(super) fn parse(query: &Map<String, Value>, admin: bool) -> Parsed {
     Parsed::Query(Query {
         start,
         end,
+        days: (first_day, end_day),
+        narrow,
         all: scope == "all",
         media_type: media_type.map(str::to_owned),
         source: source.map(str::to_owned),
@@ -164,6 +197,16 @@ fn day_ms(text: &str) -> Option<i64> {
     Some((days_from_civil(year, month, 1) + day - 1) * DAY_MS)
 }
 
+/// A bound as its own UTC offset writes it: `2026-08-01T00:00:00+09:00` is
+/// 1 August, whatever day it is in UTC. All-day entries belong to a day in
+/// every time zone, so their range is the days the viewer asked for.
+pub(super) fn wall_clock(text: &str) -> Option<i64> {
+    text.get(..19).map_or_else(
+        || date_only(text),
+        |moment| date_time(&format!("{moment}Z")),
+    )
+}
+
 /// `YYYY-MM-DD`: UTC midnight.
 fn date_only(text: &str) -> Option<i64> {
     day_ms(text)
@@ -232,7 +275,7 @@ fn offset_ms(zone: &str) -> Option<i64> {
 mod tests {
     use serde_json::{json, Map, Value};
 
-    use super::{date_value, parse, Parsed, Query};
+    use super::{date_value, parse, wall_clock, Narrow, Parsed, Query};
 
     /// `new Date(text).getTime()` as Bun 1.4.1 printed it.
     #[test]
@@ -302,20 +345,64 @@ mod tests {
     }
 
     #[test]
-    fn parses_like_node() {
+    fn applies_the_coerced_filters() {
         let base = json!({"start": "2024-01-02", "end": "2024-01-03", "scope": "mine",
-            "includeEpisodes": true, "includeUnmonitored": false, "serverId": 3});
+            "includeEpisodes": true, "includeUnmonitored": false, "is4k": true});
+        let wanted = Query {
+            start: 1_704_153_600_000,
+            end: 1_704_240_000_000,
+            days: (1_704_153_600_000, 1_704_240_000_000),
+            narrow: Narrow {
+                is4k: Some(true),
+                ..Narrow::default()
+            },
+            all: false,
+            media_type: None,
+            source: None,
+        };
         assert_eq!(
             parse(&query(&base), false),
-            Parsed::Query(Query {
-                start: 1_704_153_600_000,
-                end: 1_704_240_000_000,
-                all: false,
-                media_type: None,
-                source: None,
-            }),
-            "coerced filters don't apply"
+            Parsed::Query(wanted.clone()),
+            "4K only"
         );
+        let server = json!({"start": "2024-01-02", "end": "2024-01-03", "scope": "mine",
+            "includeEpisodes": false, "includeUnmonitored": true, "serverId": 0});
+        assert_eq!(
+            parse(&query(&server), true),
+            Parsed::Query(Query {
+                narrow: Narrow {
+                    server_id: Some(0),
+                    is4k: None,
+                    premieres_only: true,
+                    unmonitored: true,
+                },
+                ..wanted
+            }),
+            "the first server, unmonitored entries, premieres"
+        );
+        assert_eq!(
+            parse(&query(&server), false),
+            Parsed::Refuse(403, super::ADMIN_ONLY),
+            "administrators only"
+        );
+    }
+
+    #[test]
+    fn all_day_ranges_are_the_written_days() {
+        let first_of_august = wall_clock("2026-08-01");
+        assert!(first_of_august.is_some(), "a day");
+        for text in [
+            "2026-08-01T00:00:00Z",
+            "2026-08-01T00:00:00+09:00",
+            "2026-08-01T00:00:00-05:00",
+        ] {
+            assert_eq!(wall_clock(text), first_of_august, "{text}");
+        }
+        assert_eq!(wall_clock("2026-13-01T00:00:00Z"), None, "no month 13");
+    }
+
+    #[test]
+    fn parses_like_node() {
         let array = json!({"start": ["1", "2"], "end": "2024-01-02", "scope": "mine"});
         assert_eq!(
             parse(&query(&array), true),
