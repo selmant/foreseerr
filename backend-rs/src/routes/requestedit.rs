@@ -749,6 +749,7 @@ mod tests {
             media: None,
             requested_by: None,
             modified_by: None,
+            replaced: 0,
         })
     }
 

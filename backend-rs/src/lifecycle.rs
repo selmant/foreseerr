@@ -9,9 +9,10 @@
 //! one object: a nested save (marking a request `FAILED` or `COMPLETED`)
 //! changes what the outer steps and the route's answer see.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -24,6 +25,7 @@ use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
 use crate::media::js_string;
 use crate::notify::{self, Kind, Payload, Person, RequestInfo};
+use crate::routes::requestcreate::REQUEST_LOCK;
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -59,6 +61,46 @@ pub struct Lc {
     pub settings: Arc<Settings>,
 }
 
+/// Which selection of an ongoing request counts while Sonarr is slow: it
+/// can be replaced, under the same id, before the earlier one is sent.
+#[derive(Debug, Default)]
+pub struct Sends(Mutex<HashMap<i64, Sending>>);
+
+#[derive(Debug, Default)]
+struct Sending {
+    /// How often the request was replaced since the start.
+    replaced: u64,
+    /// Held during an add, so that the newest selection is sent last.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Sends {
+    fn replaced(&self, request_id: i64) -> u64 {
+        crate::sync::lock(&self.0)
+            .get(&request_id)
+            .map_or(0, |s| s.replaced)
+    }
+
+    fn turn(&self, request_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            &crate::sync::lock(&self.0)
+                .entry(request_id)
+                .or_default()
+                .turn,
+        )
+    }
+
+    /// The request was replaced and the new selection is about to be sent:
+    /// copies loaded before no longer speak for it. Called under
+    /// [`REQUEST_LOCK`], once the replacement is committed.
+    pub fn supersede(&self, request_id: i64) {
+        crate::sync::lock(&self.0)
+            .entry(request_id)
+            .or_default()
+            .replaced += 1;
+    }
+}
+
 /// A user relation as loaded.
 pub type UserRel = (UserRecord, Option<UserSettingsRecord>);
 
@@ -73,6 +115,8 @@ pub struct Entity {
     pub requested_by: Option<UserRel>,
     /// `modifiedBy`.
     pub modified_by: Option<UserRel>,
+    /// How often the request had been replaced when this was loaded.
+    pub replaced: u64,
 }
 
 impl Entity {
@@ -116,6 +160,7 @@ impl Lc {
     /// Fails on database errors.
     pub async fn load(&self, id: i64) -> Result<Option<Entity>> {
         let db = &self.state.db;
+        let replaced = self.state.sends.replaced(id);
         let Some(row) = db.request_by_id(id).await? else {
             return Ok(None);
         };
@@ -136,7 +181,14 @@ impl Lc {
             media,
             requested_by,
             modified_by,
+            replaced,
         }))
+    }
+
+    /// Whether a newer selection took over the request since `e` was
+    /// loaded.
+    fn superseded(&self, e: &Entity) -> bool {
+        self.state.sends.replaced(e.row.id) != e.replaced
     }
 
     fn main_locale(&self) -> String {
@@ -159,6 +211,22 @@ impl Lc {
             }
             Ok(())
         })
+    }
+
+    /// [`Self::save`] unless the request was replaced meanwhile; whether it
+    /// still was this one.
+    async fn save_unless_superseded(&self, e: &mut Entity) -> Result<bool> {
+        // A replacement holds the lock from reading the request to its commit.
+        let guard = REQUEST_LOCK.lock().await;
+        if self.superseded(e) {
+            return Ok(false);
+        }
+        let changed = self.write(e, true).await?;
+        drop(guard);
+        if changed {
+            self.after_update(e).await;
+        }
+        Ok(true)
     }
 
     /// The writes of a save ([`write_request`]); whether the request row
@@ -610,8 +678,9 @@ impl Lc {
         );
         if e.row.status != FAILED {
             e.row.status = FAILED;
-            self.save(e).await?;
-            self.send_request_notification(e, media, Kind::MediaFailed);
+            if self.save_unless_superseded(e).await? {
+                self.send_request_notification(e, media, Kind::MediaFailed);
+            }
         }
         Ok(false)
     }
@@ -789,30 +858,42 @@ impl Lc {
                 Ok(completed) => return Ok(completed),
                 Err(err) => err,
             };
+            if self.superseded(e) {
+                log_superseded(e, Some(&err));
+                return Ok(false);
+            }
             tracing::warn!("Failed to send series request to Sonarr due to connection or configuration error, marking status as FAILED: {err:#}");
             let media = match e.row.media_id {
                 Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
                 None => None,
             };
             if let Some(media) = media {
-                e.row.status = FAILED;
-                self.mark_failed_quietly(e.row.id).await?;
-                self.send_request_notification(e, media, Kind::MediaFailed);
+                if self.mark_failed_quietly(e).await? {
+                    self.send_request_notification(e, media, Kind::MediaFailed);
+                }
             }
             Ok(false)
         })
     }
 
-    /// `requestRepository.update(id, { status: FAILED })`: no hooks.
-    async fn mark_failed_quietly(&self, id: i64) -> Result<()> {
+    /// `requestRepository.update(id, { status: FAILED })`: no hooks. Not
+    /// when the request was replaced meanwhile: the failure isn't the new
+    /// selection's. Whether it was marked.
+    async fn mark_failed_quietly(&self, e: &mut Entity) -> Result<bool> {
+        // A replacement holds the lock from reading the request to its commit.
+        let _guard = REQUEST_LOCK.lock().await;
+        if self.superseded(e) {
+            return Ok(false);
+        }
+        e.row.status = FAILED;
         self.state
             .db
             .execute(
                 r#"UPDATE "media_request" SET "status" = ?1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2"#,
-                &[Bind::Int(FAILED), Bind::Int(id)],
+                &[Bind::Int(FAILED), Bind::Int(e.row.id)],
             )
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn send_to_sonarr_inner(&self, e: &mut Entity) -> Result<bool> {
@@ -995,6 +1076,14 @@ impl Lc {
                 server: &server,
                 timeout,
             };
+            // One add at a time for a request, or the parts of an older and
+            // a newer one mix in Sonarr.
+            let turn = lc.state.sends.turn(snapshot.row.id);
+            let _turn = turn.lock().await;
+            if lc.superseded(&snapshot) {
+                log_superseded(&snapshot, None);
+                return;
+            }
             let tmdb_id = media.tmdb_id;
             let result = async {
                 let aired = crate::episodeorder::Tvdb(&lc.state.outbound);
@@ -1045,20 +1134,23 @@ impl Lc {
                     if may_complete && episodes_done(&entity.row.episodes) == EpisodesDone::Complete
                     {
                         entity.row.status = COMPLETED;
-                        lc.save(&mut entity).await?;
+                        lc.save_unless_superseded(&mut entity).await?;
                     }
                 }
                 anyhow::Ok(())
             }
             .await;
             if let Err(err) = result {
+                if lc.superseded(&snapshot) {
+                    log_superseded(&snapshot, Some(&err));
+                    return;
+                }
                 tracing::warn!("Something went wrong sending series request to Sonarr, marking status as FAILED: {err:#}");
                 let mut failed = snapshot;
-                if failed.row.status != FAILED {
-                    failed.row.status = FAILED;
-                    if let Err(err) = lc.mark_failed_quietly(failed.row.id).await {
-                        tracing::error!("Failed to mark request as FAILED: {err:#}");
-                    }
+                match lc.mark_failed_quietly(&mut failed).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => tracing::error!("Failed to mark request as FAILED: {err:#}"),
                 }
                 lc.send_request_notification(&failed, media, Kind::MediaFailed);
             }
@@ -1101,6 +1193,17 @@ impl Lc {
             e.row.id
         );
         Ok(())
+    }
+}
+
+/// An older selection's send ended, or was left out, after the request was
+/// replaced.
+fn log_superseded(e: &Entity, err: Option<&anyhow::Error>) {
+    let id = e.row.id;
+    if let Some(err) = err {
+        tracing::warn!("Sending an earlier selection of request {id} to Sonarr failed; the request was replaced since and keeps its status: {err:#}");
+    } else {
+        tracing::info!("Request {id} was replaced; its earlier selection isn't sent to Sonarr");
     }
 }
 
@@ -2104,6 +2207,7 @@ mod tests {
             media: None,
             requested_by: None,
             modified_by: None,
+            replaced: 0,
         })
     }
 
