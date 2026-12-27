@@ -521,29 +521,18 @@ impl Db {
     ///
     /// Fails on database errors.
     pub async fn blocklist(&self, query: &BlocklistQuery) -> Result<(Vec<BlocklistRow>, i64)> {
-        let mut filter = String::from(" WHERE 1 = 1");
-        match query.tagged {
-            Some(true) => filter.push_str(r#" AND b."blocklistedTags" IS NOT NULL"#),
-            Some(false) => filter.push_str(r#" AND b."blocklistedTags" IS NULL"#),
-            None => {}
-        }
+        let filter = blocklist_where(query, self.is_postgres());
         let pattern = query.search.as_ref().map(|s| format!("%{s}%"));
-        let (ph_search, ph_take, ph_skip) = match self {
+        let (ph_take, ph_skip) = match self {
             Self::Sqlite(_) => (
-                "?1",
                 if pattern.is_some() { "?2" } else { "?1" },
                 if pattern.is_some() { "?3" } else { "?2" },
             ),
             Self::Postgres(_) => (
-                "$1",
                 if pattern.is_some() { "$2" } else { "$1" },
                 if pattern.is_some() { "$3" } else { "$2" },
             ),
         };
-        if pattern.is_some() {
-            filter.push_str(r#" AND b."title" like "#);
-            filter.push_str(ph_search);
-        }
         let (columns, dates) = match self {
             Self::Sqlite(_) => (
                 format!(
@@ -2371,8 +2360,15 @@ fn env_or_file(name: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The options no setting changes. `PgBouncer` refuses a connection that
+/// sets `extra_float_digits`, which `SQLx` does for a text format of floats
+/// that isn't used here.
+fn postgres_defaults() -> PgConnectOptions {
+    PgConnectOptions::new().extra_float_digits(None)
+}
+
 fn postgres_options() -> Result<PgConnectOptions> {
-    let mut o = PgConnectOptions::new()
+    let mut o = postgres_defaults()
         .database(&std::env::var("DB_NAME").unwrap_or_else(|_| String::from("seerr")));
     if let Ok(user) = std::env::var("DB_USER") {
         o = o.username(&user);
@@ -2400,13 +2396,22 @@ fn postgres_options() -> Result<PgConnectOptions> {
         std::env::var("DB_SSL_REJECT_UNAUTHORIZED").ok().as_deref(),
     ));
     if use_ssl {
-        if let Some(ca) = env_or_file("DB_SSL_CA")? {
+        // Without a CA of its own the connection trusts the extra ones, as
+        // every other outgoing connection does.
+        let ca = env_or_file("DB_SSL_CA")?.or_else(|| {
+            crate::env::extra_ca_file()
+                .and_then(|path| crate::tls::ExtraCa::load(&path))
+                .map(|extra| extra.pem)
+        });
+        let cert = env_or_file("DB_SSL_CERT")?;
+        let key = env_or_file("DB_SSL_KEY")?;
+        if let Some(ca) = ca {
             o = o.ssl_root_cert_from_pem(ca);
         }
-        if let Some(cert) = env_or_file("DB_SSL_CERT")? {
+        if let Some(cert) = cert {
             o = o.ssl_client_cert_from_pem(cert);
         }
-        if let Some(key) = env_or_file("DB_SSL_KEY")? {
+        if let Some(key) = key {
             o = o.ssl_client_key_from_pem(key);
         }
     }
@@ -2617,6 +2622,25 @@ const fn user_sort_key(sort: UserSort) -> &'static str {
             r#"CASE WHEN u."id" = 1 THEN 0 WHEN (u."permissions" & 2) != 0 THEN 1 ELSE 2 END"#
         }
     }
+}
+
+/// `WHERE` for `GET /blocklist`, with the title search as parameter 1.
+fn blocklist_where(query: &BlocklistQuery, postgres: bool) -> String {
+    let mut filter = String::from(" WHERE 1 = 1");
+    match query.tagged {
+        Some(true) => filter.push_str(r#" AND b."blocklistedTags" IS NOT NULL"#),
+        Some(false) => filter.push_str(r#" AND b."blocklistedTags" IS NULL"#),
+        None => {}
+    }
+    if query.search.is_some() {
+        // Only SQLite's LIKE ignores case.
+        filter.push_str(if postgres {
+            r#" AND b."title" ILIKE $1"#
+        } else {
+            r#" AND b."title" LIKE ?1"#
+        });
+    }
+    filter
 }
 
 /// `WHERE` for `GET /user`, with the search as parameter 1 and the ids
@@ -3989,6 +4013,40 @@ pub(crate) fn pg_json_row(
 #[cfg(test)]
 mod failure_tests {
     use super::*;
+
+    /// `SQLite`'s LIKE ignores case by itself; Postgres needs ILIKE.
+    #[tokio::test]
+    async fn blocklist_search_ignores_case() -> Result<()> {
+        let query = BlocklistQuery {
+            take: 10,
+            skip: 0,
+            tagged: None,
+            search: Some(String::from("matrix")),
+        };
+        assert_eq!(
+            blocklist_where(&query, true),
+            r#" WHERE 1 = 1 AND b."title" ILIKE $1"#,
+            "Postgres"
+        );
+        let scratch = crate::dbtx::scratch::sqlite("blocklist-search").await?;
+        crate::dbtx::scratch::run(
+            &scratch.db,
+            &[r#"INSERT INTO "blocklist" ("mediaType", "title", "tmdbId") VALUES ('movie', 'The Matrix', 603), ('movie', 'Alien', 348)"#],
+        )
+        .await?;
+        let (rows, total) = scratch.db.blocklist(&query).await?;
+        assert_eq!((rows.len(), total), (1, 1), "SQLite");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_connections_suit_pgbouncer() {
+        let options = format!("{:?}", postgres_defaults());
+        assert!(
+            options.contains("extra_float_digits: None"),
+            "no startup parameter PgBouncer refuses: {options}"
+        );
+    }
 
     #[test]
     fn postgres_tls_only_runs_when_enabled() {

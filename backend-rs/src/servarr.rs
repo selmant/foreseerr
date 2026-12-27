@@ -244,22 +244,11 @@ impl ServarrClient {
             .request(method.clone(), &url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
         if let Some(body) = &body {
             request = request.body(body.to_string());
         }
-        let response = request
-            .send()
+        let bytes = answer(request, timeout)
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(outbound::redact)
-            .with_context(|| format!("{method} {path}"))?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(outbound::redact)
             .with_context(|| format!("{method} {path}"))?;
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -273,28 +262,27 @@ impl ServarrClient {
     }
 
     async fn fetch(&self, url: &str, timeout: Option<Duration>) -> Result<Value> {
-        let mut request = self
+        let request = self
             .client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
         // The URL carries the API key.
-        let value = request
-            .send()
+        let bytes = answer(request, timeout)
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(outbound::redact)
-            .with_context(|| format!("GET {}", outbound::redact_url(url)))?
-            .bytes()
-            .await
-            .map_err(outbound::redact)
-            .with_context(|| format!("GET {}", outbound::redact_url(url)))
-            .map(|bytes| axios_data(&bytes))?;
-        Ok(value)
+            .with_context(|| format!("GET {}", outbound::redact_url(url)))?;
+        Ok(axios_data(&bytes))
     }
+}
+
+/// The body of a successful answer. `timeout` bounds each wait for the
+/// server, not the download: a large library may take longer than that.
+async fn answer(request: reqwest::RequestBuilder, timeout: Option<Duration>) -> Result<Vec<u8>> {
+    let response = outbound::send_within(request, timeout)
+        .await?
+        .error_for_status()
+        .map_err(outbound::redact)?;
+    outbound::body(response, timeout).await
 }
 
 /// axios's `transformResponse`: the parsed JSON, or the text as it came
@@ -377,5 +365,37 @@ mod tests {
             "https://h:443/api/v3",
             "no baseUrl, no key"
         );
+    }
+
+    #[tokio::test]
+    async fn a_large_answer_may_take_longer_than_the_timeout() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0_u8; 1024];
+                assert!(stream.read(&mut request).await.is_ok(), "request");
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n";
+                stream.write_all(head.as_bytes()).await.ok();
+                for part in ["[1", ",2", ",3", ",4", ",5]"] {
+                    stream.write_all(part.as_bytes()).await.ok();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+        let radarr = json!({"hostname": "127.0.0.1", "port": port, "apiKey": "k"});
+        let client = ServarrClient::new(reqwest::Client::builder().no_proxy().build()?);
+        let timeout = Some(Duration::from_millis(700));
+        let movies = client
+            .call(&radarr, reqwest::Method::GET, "/movie", &[], None, timeout)
+            .await?;
+        assert_eq!(movies, json!([1, 2, 3, 4, 5]), "the scan's list");
+        assert_eq!(
+            client.tags(&radarr, timeout).await?,
+            json!([1, 2, 3, 4, 5]),
+            "the settings' lists"
+        );
+        Ok(())
     }
 }

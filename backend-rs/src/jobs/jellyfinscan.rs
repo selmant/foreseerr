@@ -108,20 +108,20 @@ struct JfClient {
 impl JfClient {
     async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
         let url = axios_url(&self.base, path, params);
-        let value: Value = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, &self.auth)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| anyhow!("{e}"))?
-            .error_for_status()
-            .map_err(anyhow::Error::new)?
-            .json()
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
+        let value: Value = crate::outbound::send(
+            self.http
+                .get(&url)
+                .header(AUTHORIZATION, &self.auth)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json"),
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .error_for_status()
+        .map_err(anyhow::Error::new)?
+        .json()
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
         Ok(value)
     }
 

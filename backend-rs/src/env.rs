@@ -1,7 +1,6 @@
 //! Process configuration, read from the same environment variables the Node
 //! server used, so existing container definitions keep working.
 
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -9,8 +8,11 @@ use anyhow::{Context, Result};
 /// Everything read from the environment at startup.
 #[derive(Debug, Clone)]
 pub struct Env {
-    /// Where clients connect (`HOST`/`PORT`, default all interfaces, 5055).
-    pub listen: SocketAddr,
+    /// The address or host name to listen on (`HOST`, default every
+    /// interface).
+    pub host: Option<String>,
+    /// The port to listen on (`PORT`, default 5055).
+    pub port: u16,
     /// The config directory holding settings.json and the `SQLite` DB.
     pub config_dir: PathBuf,
     /// Directory with package.json and committag.json.
@@ -28,7 +30,7 @@ impl Env {
     ///
     /// # Errors
     ///
-    /// Fails when `PORT` or `HOST` can't be parsed.
+    /// Fails when `PORT` isn't a port.
     pub fn from_env() -> Result<Self> {
         let runtime =
             crate::runtime::is_plugin_flag(std::env::var("FORESEERR_PLUGIN").ok().as_deref())
@@ -36,18 +38,16 @@ impl Env {
         let port = match std::env::var("PORT") {
             // The managed runtimes read `Number(PORT)` and bind loopback.
             p if runtime => crate::runtime::node_port(p.ok().as_deref())?,
-            Ok(p) => p
+            Ok(p) if !p.trim().is_empty() => p
+                .trim()
                 .parse::<u16>()
                 .with_context(|| format!("PORT={p} is not a port"))?,
-            Err(_) => 5055,
+            Ok(_) | Err(_) => 5055,
         };
         let host = match std::env::var("HOST") {
-            _ if runtime => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            Ok(h) if !h.trim().is_empty() => h
-                .trim()
-                .parse::<IpAddr>()
-                .with_context(|| format!("HOST={h} is not an IP address"))?,
-            Ok(_) | Err(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            _ if runtime => Some(String::from("127.0.0.1")),
+            Ok(h) if !h.trim().is_empty() => Some(h.trim().to_owned()),
+            Ok(_) | Err(_) => None,
         };
         let app_root = std::env::var_os("FORESEERR_APP_ROOT").map_or_else(
             || std::env::current_dir().unwrap_or_default(),
@@ -58,14 +58,23 @@ impl Env {
         let plugin_mode = std::env::var("FORESEERR_PLUGIN")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Ok(Self {
-            listen: SocketAddr::new(host, port),
+            host,
+            port,
             config_dir,
             app_root,
             plugin_mode,
             desktop_runtime: std::env::var("FORESEERR_RUNTIME").is_ok_and(|v| v == "desktop"),
-            extra_ca_file: std::env::var_os("SHADOW_CA_FILE")
-                .or_else(|| std::env::var_os("NODE_EXTRA_CA_CERTS"))
-                .map(PathBuf::from),
+            extra_ca_file: extra_ca_file(),
         })
     }
+}
+
+/// `SHADOW_CA_FILE` or `NODE_EXTRA_CA_CERTS`; an empty value is no file.
+#[must_use]
+pub fn extra_ca_file() -> Option<PathBuf> {
+    ["SHADOW_CA_FILE", "NODE_EXTRA_CA_CERTS"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|path| !path.is_empty())
+        .map(PathBuf::from)
 }

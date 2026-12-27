@@ -353,7 +353,7 @@ pub(super) enum Upstream {
 
 /// Send a GET and classify the result as axios would.
 pub(super) async fn upstream_get(request: reqwest::RequestBuilder) -> Upstream {
-    let response = match request.send().await {
+    let response = match crate::outbound::send(request).await {
         Ok(response) => response,
         Err(e) => return Upstream::Network(e),
     };

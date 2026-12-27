@@ -386,16 +386,16 @@ impl Sync<'_> {
             r#"MediaBrowser Client="Foreseerr", Device="Foreseerr", DeviceId="{device}", Version="{version}"{token_part}"#
         );
         let base = hostname(settings);
-        let info = self
-            .job
-            .state
-            .outbound
-            .get(format!("{base}/System/Info"))
-            .header(reqwest::header::AUTHORIZATION, &auth)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .send()
-            .await;
+        let info = crate::outbound::send(
+            self.job
+                .state
+                .outbound
+                .get(format!("{base}/System/Info"))
+                .header(reqwest::header::AUTHORIZATION, &auth)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::CONTENT_TYPE, "application/json"),
+        )
+        .await;
         let failure = match info {
             Ok(r) if r.status().is_success() => None,
             Ok(r) => Some(r.status().as_u16()),

@@ -163,21 +163,17 @@ impl ArrServer<'_> {
             .request(method.clone(), &url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if timeout_ms > 0 {
-            request = request.timeout(Duration::from_millis(timeout_ms));
-        }
         if let Some(body) = &body {
             request = request.body(body.to_string());
         }
-        let response = request
-            .send()
+        let wait = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
+        let response = crate::outbound::send_within(request, wait)
             .await
-            .map_err(|e| ArrError::Transport(transport_message(&e)))?;
+            .map_err(|e| ArrError::Transport(crate::outbound::describe_any(&e)))?;
         let status = response.status();
-        let bytes = response
-            .bytes()
+        let bytes = crate::outbound::body(response, wait)
             .await
-            .map_err(|e| ArrError::Transport(transport_message(&e)))?;
+            .map_err(|e| ArrError::Transport(crate::outbound::describe_any(&e)))?;
         let data = axios_data(&bytes);
         if status.is_success() {
             Ok(match api {
@@ -311,11 +307,6 @@ fn axios_data(bytes: &[u8]) -> Value {
         |_| Value::String(String::from_utf8_lossy(bytes).into_owned()),
         js_numbers,
     )
-}
-
-/// The message for a request that got no answer.
-pub(super) fn transport_message(e: &reqwest::Error) -> String {
-    crate::outbound::describe(e)
 }
 
 #[cfg(test)]
