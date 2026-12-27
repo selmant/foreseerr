@@ -259,3 +259,45 @@ pub(super) async fn recommendation_page(
         total_results: Some(count),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::traktpages::tests::{run_for, Outage};
+    use super::*;
+
+    #[tokio::test]
+    async fn a_tmdb_outage_leaves_the_pool_to_classify_again() -> anyhow::Result<()> {
+        let outage = Outage::start("trakt-recs-outage").await?;
+        let ctx = outage.ready();
+        let run = run_for(&ctx, Browse::Anime);
+        let show = |id: i64| json!({"mediaType": "tv", "tmdbId": id});
+        let key = "recommendations:outage-test";
+        let shared = Arc::new(tokio::sync::Mutex::new(Pool {
+            raw: vec![show(990_101), show(990_102), show(990_103)],
+            kept: Vec::new(),
+            cursor: 0,
+            complete: false,
+        }));
+        let mut pool = shared.lock().await;
+        let down = advance(&run, &mut pool, Browse::Anime, 20, key, &shared).await;
+        assert!(down.is_err(), "the page says so");
+        assert_eq!((pool.cursor, pool.complete), (0, false), "not walked past");
+        assert!(pool_get(key).is_none(), "nothing stored");
+
+        for (id, keyword) in [(990_101, 1), (990_102, 210_024), (990_103, 1)] {
+            crate::tmdb::remember_for_tests(
+                &format!("/tv/{id}/keywords"),
+                &[],
+                json!({"results": [{"id": keyword}]}),
+            );
+        }
+        let up = advance(&run, &mut pool, Browse::Anime, 20, key, &shared).await;
+        assert!(up.is_ok(), "TMDB is back");
+        assert_eq!(pool.kept, [show(990_102)], "the anime is found");
+        assert!(pool.complete, "all classified");
+        drop(pool);
+        Ok(())
+    }
+}
