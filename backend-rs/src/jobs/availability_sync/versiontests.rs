@@ -410,10 +410,14 @@ async fn a_missing_answer_takes_nothing_away() -> Result<()> {
     {
         let kit = seeded(&format!("sync-failed-{n}"), true, moved.clone()).await?;
         kit.jellyfin.fail(text, status);
-        // The client takes a 500 for an empty answer while the sync runs.
         run(&kit.job()?).await?;
         assert_eq!(kit.titles().await?, kept(), "{text} answered {status}");
     }
+    // Only the named versions are listed, and the stored items don't answer.
+    let kit = seeded("sync-failed-stored", true, dubbed).await?;
+    kit.jellyfin.fail("ids=", 500);
+    run(&kit.job()?).await?;
+    assert_eq!(kit.titles().await?, kept(), "a fault isn't an answer");
     Ok(())
 }
 

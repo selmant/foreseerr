@@ -327,15 +327,11 @@ impl Named {
         four_k: bool,
         key: &str,
     ) -> Result<Found, String> {
-        let stored = match client.whole_items(&[key.to_owned()]).await {
-            Ok(items) => items.into_iter().next(),
-            // As without named servers, when it doesn't have the id.
-            Err(JfError::Failed {
-                status: Some(500), ..
-            }) => None,
-            Err(e) => return Err(message(e)),
-        };
-        let stored = stored.as_ref();
+        let stored = client
+            .whole_items(&[key.to_owned()])
+            .await
+            .map_err(message)?;
+        let stored = stored.first();
         if media.media_type == "movie" {
             let exists = self.movie_beside(client, media, four_k, stored).await?;
             return Ok(Found {
