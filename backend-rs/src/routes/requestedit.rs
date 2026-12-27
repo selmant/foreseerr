@@ -879,13 +879,18 @@ fn edited_json(
 /// request managers any. The media and its seasons fall back afterwards.
 fn remove<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
-        let withdraw = match ctx.req.uri.query() {
-            Some("pendingGroup=true") => true,
-            Some("pendingGroup=false") => false,
-            _ => {
-                forward_on_err!(ctx.no_query());
-                false
-            }
+        let query = super::params::query(ctx).unwrap_or_else(|| {
+            crate::openapi::request::parse_query(ctx.req.uri.query().unwrap_or_default())
+        });
+        if query.keys().any(|key| key != "pendingGroup") {
+            return ctx.error(400, "Unknown query parameter");
+        }
+        let withdraw = match query.get("pendingGroup") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(flag)) if flag == "true" => true,
+            Some(Value::String(flag)) if flag == "false" => false,
+            _ => return ctx.error(400, "pendingGroup must be a boolean"),
         };
         let user = forward_on_err!(ctx.authenticated(0));
         let id = forward_on_err!(super::params::path_int(ctx, 0));
@@ -1283,7 +1288,7 @@ mod tests {
         let withdraw = |user| {
             kit.call(
                 remove,
-                (Method::DELETE, "/api/v1/request/1?pendingGroup=true"),
+                (Method::DELETE, "/api/v1/request/1?pendingGroup=%74rue&"),
                 Some(user),
                 None,
             )
