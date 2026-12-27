@@ -68,6 +68,7 @@ pub mod sonarrv5;
 pub mod standalone;
 pub mod state;
 pub mod sync;
+pub mod tls;
 pub mod tmdb;
 pub mod trakt;
 pub mod traktbridge;

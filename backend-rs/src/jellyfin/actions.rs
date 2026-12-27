@@ -8,6 +8,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Map, Value};
 
 use super::{axios_url, JellyfinClient, BROWSE_ITEM_FIELDS, LIBRARY_TIMEOUT};
+use crate::outbound;
 
 /// A failed call (Node's `ApiError`, message `''`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,21 +22,23 @@ async fn get(
     params: &[(&str, String)],
 ) -> Result<Value, Option<u16>> {
     let url = axios_url(&client.base, path, params);
-    let res = client
+    let req = client
         .http
         .get(&url)
         .header(AUTHORIZATION, client.auth.clone())
         .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT, "application/json")
-        .timeout(LIBRARY_TIMEOUT)
-        .send()
+        .header(ACCEPT, "application/json");
+    let res = outbound::send_within(req, Some(LIBRARY_TIMEOUT))
         .await
         .map_err(|_| None)?;
     if !res.status().is_success() {
         return Err(Some(res.status().as_u16()));
     }
-    let text = res.text().await.map_err(|_| None)?;
-    Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+    let body = outbound::body(res, Some(LIBRARY_TIMEOUT))
+        .await
+        .map_err(|_| None)?;
+    Ok(serde_json::from_slice::<Value>(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned())))
 }
 
 /// `response.Items` as a list (`?? []` when `missing_ok`; a missing list
@@ -178,13 +181,11 @@ pub async fn set_played(
     } else {
         client.http.delete(&url)
     };
-    let res = req
+    let req = req
         .header(AUTHORIZATION, client.auth.clone())
         .header(ACCEPT, "application/json")
-        .timeout(LIBRARY_TIMEOUT)
-        .send()
-        .await
-        .map_err(|_| Failed)?;
+        .timeout(LIBRARY_TIMEOUT);
+    let res = outbound::send(req).await.map_err(|_| Failed)?;
     if res.status().is_success() {
         Ok(())
     } else {

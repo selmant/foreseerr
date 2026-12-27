@@ -104,8 +104,7 @@ async fn post(env: &Env, url: &str, body: &Value, headers: &[(String, String)]) 
         |_| String::from("(an invalid URL)"),
         |u| u.origin().ascii_serialization(),
     );
-    request
-        .send()
+    crate::outbound::send(request)
         .await
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("POST {origin}"))?

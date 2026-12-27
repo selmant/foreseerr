@@ -319,6 +319,12 @@ fn unknown_migrations(known: &[&Migration], executed: Vec<String>) -> Vec<String
         .collect()
 }
 
+/// Whether the Overseerr merge records `name`: such a database has these
+/// next to the regular `SQLite` list, whichever list the process uses.
+fn recorded_by_overseerr_merge(name: &str) -> bool {
+    name == sqlite::SEERR_MIGRATION.name || JELLYSEERR_MIGRATIONS.iter().any(|(_, n)| *n == name)
+}
+
 /// `assertSupportedDatabaseSchema`: refuse a database migrated by a newer
 /// Foreseerr than this one.
 ///
@@ -349,7 +355,10 @@ pub async fn assert_supported_schema(db: &Db, known: &[&'static Migration]) -> R
             return Err(e).context("reading the migrations table");
         }
     };
-    let unknown = unknown_migrations(known, executed);
+    let mut unknown = unknown_migrations(known, executed);
+    if !db.is_postgres() {
+        unknown.retain(|name| !recorded_by_overseerr_merge(name));
+    }
     if unknown.is_empty() {
         return Ok(());
     }

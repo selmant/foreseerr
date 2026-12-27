@@ -32,13 +32,19 @@ pub(crate) struct Merge {
     pub(crate) merged: bool,
 }
 
-/// `checkOverseerrMerge()` up to the media status remap.
+/// `checkOverseerrMerge()` up to the media status remap. `production` runs
+/// the migrations.
 ///
 /// # Errors
 ///
 /// Where Node exits: unreadable settings, a database that can't take the
 /// migration records, a failing migration, settings that can't be saved.
-pub(crate) async fn check(path: &Path, db: &Db, ctx: MigrationCtx<'_>) -> Result<Merge> {
+pub(crate) async fn check(
+    path: &Path,
+    db: &Db,
+    ctx: MigrationCtx<'_>,
+    production: bool,
+) -> Result<Merge> {
     // `new Settings().load(undefined, true)`: no migrations, keys generated.
     let mut settings = settingsfile::load(path, true, ctx).await?;
     let server_type = settings
@@ -55,6 +61,10 @@ pub(crate) async fn check(path: &Path, db: &Db, ctx: MigrationCtx<'_>) -> Result
         bail!("the Overseerr merge only supports SQLite databases");
     };
     let migrations = dbmigrate::overseerr_merge_migrations();
+    // A newer database is refused before the merge changes it.
+    dbmigrate::assert_supported_schema(db, &migrations)
+        .await
+        .map_err(crate::runtime::process::schema_error)?;
     let values: Vec<String> = JELLYSEERR_MIGRATIONS
         .iter()
         .map(|(timestamp, name)| format!("({timestamp}, '{name}')"))
@@ -73,7 +83,7 @@ pub(crate) async fn check(path: &Path, db: &Db, ctx: MigrationCtx<'_>) -> Result
         );
         bail!("Failed to insert migration records: {e}");
     }
-    if super::production() {
+    if production {
         dbmigrate::run(db, &migrations).await?;
     }
     for column in [

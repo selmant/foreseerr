@@ -80,26 +80,44 @@ fn text_is_v6(text: &str) -> Option<bool> {
     Some(text.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
-/// `req.ip` as Node computes it behind this server: `getClientIp` takes
-/// the first address in `X-Forwarded-For`, to which the proxy here
-/// appends the peer, so there always is one.
+/// `req.ip`: the peer's address, or behind a trusted proxy the first
+/// address in `X-Forwarded-For`, which anyone else could make up.
 pub(super) fn client_ip(ctx: &Ready<'_>) -> Result<String, String> {
     let peer = ctx
         .req
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
+        .map(|c| c.0.ip().to_canonical())
         .ok_or_else(|| String::from("no peer address"))?;
-    let combined = match ctx
+    let forwarded = ctx
         .req
         .headers
         .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
+        .and_then(|v| v.to_str().ok());
+    let trusted = crate::runtime::session::trust_proxy(ctx.state);
+    address(peer, forwarded.filter(|_| trusted))
+}
+
+/// The client's address, given the header of a trusted proxy.
+fn address(peer: IpAddr, forwarded: Option<&str>) -> Result<String, String> {
+    let combined = match forwarded {
         Some(existing) if !existing.is_empty() => format!("{existing}, {peer}"),
         Some(_) | None => peer.to_string(),
     };
     first_ip(&combined).ok_or_else(|| String::from("an unsupported X-Forwarded-For entry"))
+}
+
+/// Log a refused sign-in in the form the documented Fail2ban filter
+/// (`docs/extending-seerr/fail2ban.mdx`) looks for. `how` continues the
+/// message; `account` is the name that was tried.
+pub(super) fn log_refused_sign_in(ctx: &Ready<'_>, how: &str, account: &str) {
+    let ip = client_ip(ctx).unwrap_or_default();
+    tracing::warn!(
+        label = "Auth",
+        ip = ip.as_str(),
+        account,
+        "Failed sign-in attempt {how}"
+    );
 }
 
 /// `findIp(header.split(','))`; `None` when an entry is ambiguous.
@@ -590,24 +608,27 @@ impl<'a> Jellyfin<'a> {
         if let Some(body) = body {
             req = req.body(serde_json::to_vec(body).unwrap_or_default());
         }
-        if let Some(timeout) = self.timeout {
-            req = req.timeout(timeout);
-        }
-        axios_send(req).await
+        axios_send_within(req, self.timeout).await
     }
 }
 
 /// Send a request and read the answer the way axios does.
 pub(super) async fn axios_send(req: reqwest::RequestBuilder) -> Result<Value, CallError> {
-    let res = req
-        .send()
+    axios_send_within(req, None).await
+}
+
+/// [`axios_send`] with axios's `timeout`.
+async fn axios_send_within(
+    req: reqwest::RequestBuilder,
+    timeout: Option<Duration>,
+) -> Result<Value, CallError> {
+    let res = crate::outbound::send_within(req, timeout)
         .await
-        .map_err(|e| CallError::NoResponse(crate::outbound::describe(&e)))?;
+        .map_err(|e| CallError::NoResponse(crate::outbound::describe_any(&e)))?;
     let status = res.status();
-    let bytes = res
-        .bytes()
+    let bytes = crate::outbound::body(res, timeout)
         .await
-        .map_err(|e| CallError::NoResponse(crate::outbound::describe(&e)))?;
+        .map_err(|e| CallError::NoResponse(crate::outbound::describe_any(&e)))?;
     if !status.is_success() {
         return Err(CallError::Status(status.as_u16()));
     }
@@ -727,6 +748,43 @@ mod tests {
             Some("5.6.7.8"),
             "leading zeros"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_trusted_proxy_names_the_client() -> anyhow::Result<()> {
+        let peer = IpAddr::from([192, 0, 2, 7]);
+        assert_eq!(
+            address(peer, Some("203.0.113.9, 10.0.0.1")),
+            Ok(String::from("203.0.113.9")),
+            "the proxy's client"
+        );
+        assert_eq!(address(peer, None), Ok(peer.to_string()), "no header");
+
+        // The proxy setting is off unless an admin turns it on.
+        let scratch = crate::dbtx::scratch::sqlite("client-ip").await?;
+        let kit = crate::routes::testkit::Kit::new("client-ip", scratch.db.clone(), json!({}))?;
+        let (parts, ()) = axum::http::Request::builder()
+            .header("X-Forwarded-For", "203.0.113.9")
+            .extension(ConnectInfo(SocketAddr::from((
+                std::net::Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped(),
+                1,
+            ))))
+            .body(())?
+            .into_parts();
+        let ready = Ready {
+            state: &kit.state,
+            shared: std::sync::Arc::clone(&kit.state),
+            settings: std::sync::Arc::clone(&kit.settings),
+            user: None,
+            req: &parts,
+            body: None,
+        };
+        assert_eq!(
+            client_ip(&ready),
+            Ok(String::from("192.0.2.7")),
+            "a made-up header is ignored"
+        );
+        Ok(())
     }
 
     #[test]

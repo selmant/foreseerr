@@ -316,10 +316,47 @@ impl<S: Subscriber> Layer<S> for FileLayer {
     }
 }
 
+/// The machine log being written in `dir`: the newest dated file. The link
+/// isn't used, as Windows has none and one left by Node may be stale.
+///
+/// # Errors
+///
+/// Fails when there is no such file or it can't be read.
+pub fn read_machine_log(dir: &Path) -> std::io::Result<Vec<u8>> {
+    let newest = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (date, index) = parse_name(&MACHINE, name.to_str()?)?;
+            Some((date, index, entry.path()))
+        })
+        .max()
+        .map_or_else(|| dir.join(MACHINE.link), |(_, _, path)| path);
+    fs::read(newest)
+}
+
+/// The date and index [`file_name`] put into `name`.
+fn parse_name(family: &Family, name: &str) -> Option<(chrono::NaiveDate, u32)> {
+    let rest = name
+        .strip_prefix(family.stem)?
+        .strip_prefix('-')?
+        .strip_suffix(family.ext)?;
+    let (date, index) = match rest.split_once('.') {
+        Some((date, index)) => (date, index.parse().ok()?),
+        None => (rest, 0),
+    };
+    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    Some((date, index))
+}
+
 /// `LOG_DIRECTORY`, or `<config>/logs`.
 #[must_use]
 pub fn directory(config_dir: &Path) -> PathBuf {
-    std::env::var_os("LOG_DIRECTORY")
+    directory_or(std::env::var_os("LOG_DIRECTORY"), config_dir)
+}
+
+fn directory_or(configured: Option<std::ffi::OsString>, config_dir: &Path) -> PathBuf {
+    configured
         .filter(|d| !d.is_empty())
         .map_or_else(|| config_dir.join("logs"), PathBuf::from)
 }
@@ -355,6 +392,13 @@ pub fn layer(dir: PathBuf) -> FileLayer {
         }
     }));
     FileLayer { lines }
+}
+
+/// A layer whose formatted text lines a test reads back.
+#[cfg(test)]
+pub(crate) fn capture() -> (FileLayer, mpsc::Receiver<(String, String, String)>) {
+    let (lines, written) = mpsc::channel();
+    (FileLayer { lines }, written)
 }
 
 #[cfg(test)]
@@ -396,6 +440,43 @@ mod tests {
             machine_line(ts, "info", &meta),
             r#"{"alpha":"a","level":"info","message":"Starting scheduled job: Download Sync","timestamp":"2026-10-11T17:01:00.005Z","zeta":1}"#
         );
+    }
+
+    #[test]
+    fn reads_the_newest_machine_log() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-logs-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        fs::create_dir_all(&dir)?;
+        assert!(read_machine_log(&dir).is_err(), "none yet");
+        for (name, text) in [
+            // Left behind by an older install.
+            (".machinelogs.json", "stale"),
+            (".machinelogs-2026-10-10.json", "yesterday"),
+            (".machinelogs-2026-10-11.json", "first"),
+            (".machinelogs-2026-10-11.9.json", "ninth"),
+            (".machinelogs-2026-10-11.10.json", "tenth"),
+            ("seerr-2026-10-12.log", "another family"),
+        ] {
+            fs::write(dir.join(name), text)?;
+        }
+        assert_eq!(read_machine_log(&dir)?, b"tenth", "by date, then number");
+        fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn log_directory_setting() {
+        let config = Path::new("/config");
+        assert_eq!(
+            directory_or(Some("/var/log/foreseerr".into()), config),
+            Path::new("/var/log/foreseerr"),
+            "set"
+        );
+        for unset in [None, Some("".into())] {
+            assert_eq!(directory_or(unset, config), Path::new("/config/logs"));
+        }
     }
 
     #[test]

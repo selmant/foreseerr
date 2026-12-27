@@ -1089,19 +1089,19 @@ async fn jellyfin_users(
     device: Option<&str>,
 ) -> anyhow::Result<Vec<Value>> {
     let url = format!("{}/Users", jellyfin_hostname(ctx));
-    let res = ctx
-        .state
-        .outbound
-        .get(url)
-        .header(
-            "Authorization",
-            jellyfin_authorization(ctx, Some(api_key), device),
-        )
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .send()
-        .await?
-        .error_for_status()?;
+    let res = crate::outbound::send(
+        ctx.state
+            .outbound
+            .get(url)
+            .header(
+                "Authorization",
+                jellyfin_authorization(ctx, Some(api_key), device),
+            )
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json"),
+    )
+    .await?
+    .error_for_status()?;
     match res.json::<Value>().await? {
         Value::Array(users) => Ok(users),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => {

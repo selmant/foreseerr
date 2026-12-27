@@ -58,4 +58,12 @@ Replace `/path/to/my-ca.pem` with the actual path to your CA certificate on the 
 The certificate must be in PEM format. Open it in a text editor — if it starts with `-----BEGIN CERTIFICATE-----`, it is PEM. If it contains binary data, convert it with `openssl x509 -inform DER -in cert.cer -out cert.pem`.
 :::
 
-The file may hold several certificates one after another. Restart Foreseerr after changing it.
+The file may hold several certificates one after another. Restart Foreseerr after changing it. A file that is missing or cannot be read is reported in the log and ignored.
+
+The certificates also apply to email (SMTP) and to a PostgreSQL connection with `DB_USE_SSL="true"` and no `DB_SSL_CA` of its own.
+
+## Use the Server's Own Certificate
+
+The file may also hold the certificate a server made for itself, for example with `openssl req -x509`. Foreseerr then accepts exactly that certificate, while it has not expired and only for the host name in it: a DNS name in its subject alternative names or, if it has none, its common name (`CN`). A server you reach by IP address needs that address in the subject alternative names.
+
+An SMTP server's own certificate is the exception: unless it is a regular server certificate with a subject alternative name, turn on **Allow Self-Signed Certificates** in the email settings instead.

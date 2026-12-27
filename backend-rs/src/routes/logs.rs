@@ -3,11 +3,10 @@
 //! legacy `X-RateLimit-*` headers).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 
 use axum::body::Body;
-use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderValue, Method, Response, StatusCode};
 use serde_json::{Map, Number, Value};
 
@@ -364,30 +363,12 @@ fn peek(key: &str, now_ms: i64) -> i64 {
         .map_or(1, |c| c.hits + 1)
 }
 
-/// The limiter's key: `ipKeyGenerator(req.ip)`, with `trust proxy` as
-/// Express set it at startup. Trusted, `req.ip` is the leftmost forwarded
-/// address, else the peer's.
+/// The limiter's key: `ipKeyGenerator(req.ip)`.
 fn limiter_key(ctx: &Ready<'_>) -> Result<String, String> {
-    let trusted = ctx.state.trust_proxy_at_startup();
-    let forwarded = ctx
-        .req
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|first| trusted && !first.is_empty());
-    let ip = match forwarded {
-        Some(first) => first
-            .parse::<IpAddr>()
-            .map_err(|_| String::from("a forwarded address that isn't an IP"))?,
-        None => ctx
-            .req
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip().to_canonical())
-            .ok_or_else(|| String::from("no peer address"))?,
-    };
+    let ip = super::authcommon::client_ip(ctx)?
+        .parse::<IpAddr>()
+        .map_err(|e| format!("the client's address: {e}"))?
+        .to_canonical();
     Ok(match ip {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => {
@@ -460,13 +441,9 @@ fn logs<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
             let client = increment(&key, now);
             return Outcome::Done(too_many(client, now));
         }
-        let path = ctx
-            .state
-            .env
-            .config_dir
-            .join("logs")
-            .join(".machinelogs.json");
-        let text = match tokio::fs::read(&path).await {
+        let dir = crate::logfile::directory(&ctx.state.env.config_dir);
+        let read = tokio::task::spawn_blocking(move || crate::logfile::read_machine_log(&dir));
+        let text = match read.await.map_err(std::io::Error::other).flatten() {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => Some(text),
                 Err(_) => return Outcome::forward(String::from("a log file that isn't UTF-8")),
@@ -573,6 +550,32 @@ mod tests {
         assert_eq!(js_number(&Number::from(5)), "5", "int");
         assert!(matches("caf\u{c9}", "\u{e9}"), "non-ASCII folds");
         assert!(!matches("\u{17f}", "s"), "no fold onto ASCII");
+    }
+
+    #[tokio::test]
+    async fn shows_the_current_log_without_the_link() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("logs-route").await?;
+        let kit = crate::routes::testkit::Kit::new("logs-route", scratch.db.clone(), json!({}))?;
+        let dir = crate::logfile::directory(&kit.state.env.config_dir);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join(".machinelogs-2026-10-11.json"),
+            r#"{"timestamp":"t1","level":"info","label":"Server","message":"hello"}"#,
+        )?;
+        let (status, body) = kit
+            .call(
+                logs,
+                (Method::GET, "/api/v1/settings/logs?take=10&skip=0"),
+                Some((1, 2)),
+                None,
+            )
+            .await?;
+        assert_eq!(
+            (status, body.pointer("/results/0/message")),
+            (200, Some(&json!("hello"))),
+            "{body}"
+        );
+        Ok(())
     }
 
     #[test]

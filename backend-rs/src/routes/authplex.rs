@@ -10,8 +10,9 @@ use axum::http::Method;
 use serde_json::Value;
 
 use super::authcommon::{
-    default_permissions, error_body, finish, media_server_type, signed_in, start_jobs, update_user,
-    user_count, Entity, Native, NewUser, Step, NOT_CONFIGURED, PLEX, USER_PLEX,
+    default_permissions, error_body, finish, log_refused_sign_in, media_server_type, signed_in,
+    start_jobs, update_user, user_count, Entity, Native, NewUser, Step, NOT_CONFIGURED, PLEX,
+    USER_PLEX,
 };
 use super::{Ready, Table, ADMIN};
 use crate::db::Bind;
@@ -252,7 +253,11 @@ async fn existing(ctx: &Ready<'_>, account: &Account, token: &str, user: Option<
         || (account.email == main.email && main.plex_id.unwrap_or_default() == 0)
         || check_user_access(ctx, &main.plex_token, account.id).await?;
     if !access {
-        tracing::warn!("Failed sign-in attempt by Plex user without access to the media server");
+        log_refused_sign_in(
+            ctx,
+            "by Plex user without access to the media server",
+            &account.username,
+        );
         return Ok(ctx.error(403, "Access denied."));
     }
     if let Some(mut entity) = user {
@@ -283,8 +288,10 @@ async fn existing(ctx: &Ready<'_>, account: &Account, token: &str, user: Option<
         return respond(ctx, &entity).await;
     }
     if !truthy(ctx.settings.get("/main/newPlexLogin")) {
-        tracing::warn!(
-            "Failed sign-in attempt by unimported Plex user with access to the media server"
+        log_refused_sign_in(
+            ctx,
+            "by unimported Plex user with access to the media server",
+            &account.username,
         );
         return Ok(ctx.error(403, "Access denied."));
     }

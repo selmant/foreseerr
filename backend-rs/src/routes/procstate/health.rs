@@ -408,14 +408,14 @@ impl TraktMe<'_> {
             Some(self.device),
             self.version,
         );
-        let sent = self
-            .client
-            .get(format!("{}/Trakt/me", self.host))
-            .timeout(JELLYFIN_TIMEOUT)
-            .header(reqwest::header::AUTHORIZATION, header)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await;
+        let sent = crate::outbound::send(
+            self.client
+                .get(format!("{}/Trakt/me", self.host))
+                .timeout(JELLYFIN_TIMEOUT)
+                .header(reqwest::header::AUTHORIZATION, header)
+                .header(reqwest::header::ACCEPT, "application/json"),
+        )
+        .await;
         let status = match sent {
             Ok(res) if res.status().is_success() => {
                 let data: Value = res.json().await.unwrap_or(Value::Null);

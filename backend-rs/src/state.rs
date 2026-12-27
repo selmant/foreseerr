@@ -111,7 +111,8 @@ impl AppState {
     pub fn for_tests(db: Db, config_dir: &std::path::Path) -> Result<Self> {
         crate::install_tls_provider();
         let env = Env {
-            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            host: Some(String::from("127.0.0.1")),
+            port: 0,
             config_dir: config_dir.to_owned(),
             app_root: config_dir.to_owned(),
             plugin_mode: false,
