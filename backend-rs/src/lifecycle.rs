@@ -244,19 +244,39 @@ impl Lc {
             .state
             .db
             .scalar(
-                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" <> ?2"#,
-                &[Bind::Int(e.row.id), Bind::Int(DECLINED)],
+                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" NOT IN (?2, ?3)"#,
+                &[Bind::Int(e.row.id), Bind::Int(DECLINED), Bind::Int(COMPLETED)],
             )
             .await?;
         if open > 0 {
+            if let Slot::Service(id) = e.row.slot() {
+                let key = serviceslot::retirement_key(&e.row.request_type, id);
+                if self.state.settings.current().await?.data().get(&key) == Some(&Value::Bool(true))
+                {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         }
         tracing::info!(
-            "Request {} was declined or deleted, or its server deleted, while it was being sent; it is not sent",
+            "Request {} was closed or deleted, while it was being sent; it is not sent",
             e.row.id
         );
         e.row.status = DECLINED;
         Ok(true)
+    }
+
+    // Drain an in-flight add before removing a copy or retiring its server.
+    async fn delivery_guard(e: &Entity) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        if let Slot::Service(id) = e.row.slot() {
+            Some(
+                serviceslot::server_lock(&e.row.request_type, id)
+                    .read_owned()
+                    .await,
+            )
+        } else {
+            None
+        }
     }
 
     /// [`Self::closed`], asked right before another server is.
@@ -1023,6 +1043,7 @@ impl Lc {
                 server: &server,
                 timeout,
             };
+            let _server = Self::delivery_guard(&snapshot).await;
             let result = match lc.closed_by_now(&mut snapshot).await {
                 Ok(true) => return,
                 Ok(false) => arr.add_movie(&options).await,
@@ -1330,6 +1351,7 @@ impl Lc {
                 log_superseded(&snapshot, None);
                 return;
             }
+            let _server = Self::delivery_guard(&snapshot).await;
             let series_turn = arr.series_turn(&options).await;
             let closed = lc.closed_by_now(&mut snapshot).await;
             if matches!(closed, Ok(true)) {

@@ -1233,3 +1233,32 @@ fn a_request_with_a_season_that_came_in_isnt_declined() {
         "nothing is left: declined unless something came in"
     );
 }
+
+#[tokio::test]
+async fn approval_during_confirmation_keeps_the_new_season_waiting() -> Result<()> {
+    let kit = Kit::new("labelled-confirm-approval").await?;
+    kit.row(3, 3, Some(r#"{"1":3,"2":3}"#)).await?;
+    kit.request(1, 3, true, APPROVED, &[1]).await?;
+    kit.request(2, 3, true, PENDING, &[2]).await?;
+    kit.dub
+        .set_titles(vec![series(31, TVDB, &[(0, false), (0, false)])]);
+    let _alone = ARR_SCANS.lock().await;
+    let gate = kit.dub.hold("/series?tvdbId=");
+    let job = kit.job()?;
+    let run = tokio::spawn(async move { run_sonarr(&job).await });
+    eventually("confirmation", || async { Ok(kit.dub.holding()) }).await?;
+    let db = &kit.scratch.db;
+    db.execute(r#"UPDATE "media_request" SET "status"=2 WHERE "id"=2"#, &[])
+        .await?;
+    gate.add_permits(1);
+    run.await??;
+    assert_eq!(ints(db, REQUESTS).await?, [DECLINED, APPROVED]);
+    let rows = db.media_by_ids(&[3], false).await?;
+    assert_eq!(
+        rows.first()
+            .and_then(|m| m.service(1))
+            .and_then(|s| s.season_statuses.get(&2)),
+        Some(&PROCESSING)
+    );
+    Ok(())
+}
