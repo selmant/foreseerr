@@ -17,6 +17,9 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Row};
 
+use crate::dbtx::Exec;
+use crate::serviceslot::{self, ServiceStatusRow, Slot};
+
 /// A pool for whichever database is configured.
 #[derive(Debug, Clone)]
 pub enum Db {
@@ -220,6 +223,7 @@ impl Db {
 
     /// `getQuota`'s movie count: non-declined movie requests by the user
     /// that count towards the quota, within the window when there is one.
+    /// Those made together, one per copy of the movie, count once.
     /// `TypeORM` writes the window as `BETWEEN` two `UTC` strings on `SQLite`.
     ///
     /// # Errors
@@ -229,7 +233,7 @@ impl Db {
         let (sql, bounds) = match self {
             Self::Sqlite(_) => (
                 format!(
-                    r#"SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = ?1 AND r."type" = 'movie' AND r."status" != 3 AND r."ignoreQuota" = 0{}"#,
+                    r#"SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = ?1 AND r."type" = 'movie' AND r."status" != 3 AND r."ignoreQuota" = 0{}"#,
                     if window.is_some() {
                         r#" AND r."createdAt" BETWEEN ?2 AND ?3"#
                     } else {
@@ -245,7 +249,7 @@ impl Db {
             ),
             Self::Postgres(_) => (
                 format!(
-                    r#"SELECT COUNT(*)::bigint FROM "media_request" r WHERE r."requestedById" = $1 AND r."type" = 'movie' AND r."status" != 3 AND r."ignoreQuota" = false{}"#,
+                    r#"SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT)))::bigint FROM "media_request" r WHERE r."requestedById" = $1 AND r."type" = 'movie' AND r."status" != 3 AND r."ignoreQuota" = false{}"#,
                     if window.is_some() {
                         r#" AND r."createdAt" BETWEEN $2::timestamptz AND $3::timestamptz"#
                     } else {
@@ -279,28 +283,31 @@ impl Db {
     /// `T` sorts after the column's space, and so missed the requests of the
     /// window's first day.
     ///
+    /// Requests made together, one per copy of the series, count each season
+    /// once.
+    ///
     /// # Errors
     ///
     /// Fails on database errors.
     pub async fn tv_quota_used(&self, user_id: i64, window: Option<QuotaWindow>) -> Result<i64> {
-        let sql = match self {
-            Self::Sqlite(_) => format!(
-                r#"SELECT COALESCE(SUM(r."tvQuotaUnits"), 0) FROM "media_request" r WHERE r."type" = 'tv' AND r."requestedById" = ?1 AND r."status" != 3 AND r."ignoreQuota" = 0{}"#,
-                if window.is_some() {
-                    r#" AND r."createdAt" > ?2"#
-                } else {
-                    ""
-                }
-            ),
-            Self::Postgres(_) => format!(
-                r#"SELECT COALESCE(SUM(r."tvQuotaUnits"), 0)::bigint FROM "media_request" r WHERE r."type" = 'tv' AND r."requestedById" = $1 AND r."status" != 3 AND r."ignoreQuota" = false{}"#,
-                if window.is_some() {
-                    r#" AND r."createdAt" > $2::timestamptz"#
-                } else {
-                    ""
-                }
-            ),
+        let (user, off, after) = match self {
+            Self::Sqlite(_) => ("?1", "0", r#" AND r."createdAt" > ?2"#),
+            Self::Postgres(_) => ("$1", "false", r#" AND r."createdAt" > $2::timestamptz"#),
         };
+        let counted = format!(
+            r#"r."type" = 'tv' AND r."requestedById" = {user} AND r."status" != 3 AND r."ignoreQuota" = {off}{}"#,
+            if window.is_some() { after } else { "" }
+        );
+        // The same units as `requestcreate::press_units`.
+        let sql = format!(
+            r#"SELECT CAST(COALESCE(SUM(u."units"), 0) AS BIGINT) FROM (
+                SELECT r."tvQuotaUnits" AS "units" FROM "media_request" r WHERE {counted} AND r."requestGroup" IS NULL
+                UNION ALL
+                SELECT CASE WHEN MAX(r."tvQuotaUnits") > COUNT(DISTINCT s."seasonNumber") THEN MAX(r."tvQuotaUnits") ELSE COUNT(DISTINCT s."seasonNumber") END
+                FROM "media_request" r LEFT JOIN "season_request" s ON s."requestId" = r."id"
+                WHERE {counted} AND r."requestGroup" IS NOT NULL GROUP BY r."requestGroup"
+            ) u"#
+        );
         let start = window.map(|w| match self {
             Self::Sqlite(_) => w.start.typeorm_string(),
             Self::Postgres(_) => w.start.iso_string(),
@@ -677,8 +684,9 @@ impl Db {
         Ok((media, total))
     }
 
-    /// One page of `GET /request` and the total, with each request's season
-    /// and episode rows in the order `MediaRequest.sortChildren` leaves
+    /// One page of `GET /request` and the total, requests made together being
+    /// one entry (see [`Self::requests_in_groups`] for the others), with each
+    /// request's season and episode rows in the order `MediaRequest.sortChildren` leaves
     /// them. Ordered like `getManyAndCount`: the sort column, then id
     /// ascending.
     ///
@@ -766,25 +774,80 @@ impl Db {
         Ok(requests.pop())
     }
 
+    /// The requests of these groups (`requestGroup`), by id, with their
+    /// seasons and episodes.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database errors.
+    pub async fn requests_in_groups(&self, groups: &[String]) -> Result<Vec<RequestRow>> {
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list =
+            |ph: fn(usize) -> String| (1..=groups.len()).map(ph).collect::<Vec<_>>().join(", ");
+        let mut requests = match self {
+            Self::Sqlite(p) => {
+                let sql = format!(
+                    r#"SELECT {REQUEST_COLUMNS_SQLITE} FROM "media_request" r WHERE r."requestGroup" IN ({}) ORDER BY r."id" ASC"#,
+                    list(sqlite_ph)
+                );
+                let mut query = sqlx::query(AssertSqlSafe(sql));
+                for group in groups {
+                    query = query.bind(group.as_str());
+                }
+                query
+                    .fetch_all(p)
+                    .await?
+                    .iter()
+                    .map(|r| request_from_row(r, true))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            Self::Postgres(p) => {
+                let sql = format!(
+                    r#"SELECT {REQUEST_COLUMNS_PG} FROM "media_request" r WHERE r."requestGroup" IN ({}) ORDER BY r."id" ASC"#,
+                    list(pg_ph)
+                );
+                let mut query = sqlx::query(AssertSqlSafe(sql));
+                for group in groups {
+                    query = query.bind(group.as_str());
+                }
+                query
+                    .fetch_all(p)
+                    .await?
+                    .iter()
+                    .map(|r| request_from_row(r, false))
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+        self.attach_request_children(&mut requests).await?;
+        Ok(requests)
+    }
+
     /// `GET /request/count`: the nine counts over requests that still have
-    /// their media row.
+    /// their media row. Requests made together count once wherever one of
+    /// them does, as the list shows them.
     ///
     /// # Errors
     ///
     /// Fails on database errors.
     pub async fn request_counts(&self) -> Result<RequestCounts> {
-        let processing = r#"r."status" = 2 AND ((r."is4k" = false AND m."status" != 5) OR (r."is4k" = true AND m."status4k" != 5))"#;
-        let available = r#"r."status" = 2 AND ((r."is4k" = false AND m."status" = 5) OR (r."is4k" = true AND m."status4k" = 5))"#;
+        let copy = requested_copy_status("r");
+        let processing = &format!(r#"r."status" = 2 AND {copy} != 5"#);
+        let available = &format!(r#"r."status" = 2 AND {copy} = 5"#);
         let cast = if matches!(self, Self::Sqlite(_)) {
             ""
         } else {
             "::bigint"
         };
         let count = |cond: &str, name: &str| {
-            format!(r#"COUNT(CASE WHEN {cond} THEN 1 END){cast} AS "{name}""#)
+            format!(
+                r#"COUNT(DISTINCT CASE WHEN {cond} THEN COALESCE(r."requestGroup", CAST(r."id" AS TEXT)) END){cast} AS "{name}""#
+            )
         };
         let sql = format!(
-            r#"SELECT COUNT(*){cast} AS "total", {}, {}, {}, {}, {}, {}, {}, {} FROM "media_request" r INNER JOIN "media" m ON m."id" = r."mediaId""#,
+            r#"SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} FROM "media_request" r INNER JOIN "media" m ON m."id" = r."mediaId""#,
+            count("1 = 1", "total"),
             count(r#"r."type" = 'movie'"#, "movie"),
             count(r#"r."type" = 'tv'"#, "tv"),
             count(r#"r."status" = 1"#, "pending"),
@@ -863,7 +926,26 @@ impl Db {
                 }
             }
         }
+        self.attach_services(&mut media).await?;
         Ok(media)
+    }
+
+    /// Load the status rows of these media on labelled servers into them.
+    async fn attach_services(&self, media: &mut [MediaRow]) -> Result<()> {
+        if media.is_empty() {
+            return Ok(());
+        }
+        let ids = media
+            .iter()
+            .map(|m| m.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (media_id, row) in serviceslot::of_media(&mut Exec::Db(self), &ids).await? {
+            if let Some(owner) = media.iter_mut().find(|m| m.id == media_id) {
+                owner.services.push(row);
+            }
+        }
+        Ok(())
     }
 
     /// Load the season and episode rows of these requests into them.
@@ -1150,7 +1232,8 @@ impl Db {
     }
 
     /// `GET /user/{id}/requests`: the user's requests newest first, with
-    /// their children, and the total.
+    /// their children, and the total. Those made together are one entry, as
+    /// in [`Self::request_list`].
     ///
     /// # Errors
     ///
@@ -1164,7 +1247,7 @@ impl Db {
         let (mut requests, total) = match self {
             Self::Sqlite(p) => {
                 let page = format!(
-                    r#"SELECT {REQUEST_COLUMNS_SQLITE} FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = ?1 ORDER BY r."id" DESC LIMIT ?2 OFFSET ?3"#
+                    r#"SELECT {REQUEST_COLUMNS_SQLITE} FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = ?1 AND NOT EXISTS (SELECT 1 FROM "media_request" o WHERE o."requestGroup" = r."requestGroup" AND o."id" < r."id" AND o."requestedById" = r."requestedById") ORDER BY r."id" DESC LIMIT ?2 OFFSET ?3"#
                 );
                 let rows = sqlx::query(AssertSqlSafe(page))
                     .bind(user_id)
@@ -1177,7 +1260,7 @@ impl Db {
                     .map(|r| request_from_row(r, true))
                     .collect::<Result<Vec<_>>>()?;
                 let total: i64 = sqlx::query_scalar(
-                    r#"SELECT COUNT(*) FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = ?1"#,
+                    r#"SELECT COUNT(*) FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = ?1 AND NOT EXISTS (SELECT 1 FROM "media_request" o WHERE o."requestGroup" = r."requestGroup" AND o."id" < r."id" AND o."requestedById" = r."requestedById")"#,
                 )
                 .bind(user_id)
                 .fetch_one(p)
@@ -1186,7 +1269,7 @@ impl Db {
             }
             Self::Postgres(p) => {
                 let page = format!(
-                    r#"SELECT {REQUEST_COLUMNS_PG} FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = $1 ORDER BY r."id" DESC LIMIT $2 OFFSET $3"#
+                    r#"SELECT {REQUEST_COLUMNS_PG} FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = $1 AND NOT EXISTS (SELECT 1 FROM "media_request" o WHERE o."requestGroup" = r."requestGroup" AND o."id" < r."id" AND o."requestedById" = r."requestedById") ORDER BY r."id" DESC LIMIT $2 OFFSET $3"#
                 );
                 let rows = sqlx::query(AssertSqlSafe(page))
                     .bind(user_id)
@@ -1199,7 +1282,7 @@ impl Db {
                     .map(|r| request_from_row(r, false))
                     .collect::<Result<Vec<_>>>()?;
                 let total: i64 = sqlx::query_scalar(
-                    r#"SELECT COUNT(*)::bigint FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = $1"#,
+                    r#"SELECT COUNT(*)::bigint FROM "media_request" r LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE rb."id" = $1 AND NOT EXISTS (SELECT 1 FROM "media_request" o WHERE o."requestGroup" = r."requestGroup" AND o."id" < r."id" AND o."requestedById" = r."requestedById")"#,
                 )
                 .bind(user_id)
                 .fetch_one(p)
@@ -1211,7 +1294,8 @@ impl Db {
         Ok((requests, total))
     }
 
-    /// `GET /settings/about`: rows in `media` and `media_request`.
+    /// `GET /settings/about`: rows in `media`, and requests, those made
+    /// together counting once.
     ///
     /// # Errors
     ///
@@ -1222,7 +1306,7 @@ impl Db {
                 sqlx::query_scalar(r#"SELECT COUNT(*) FROM "media""#)
                     .fetch_one(p)
                     .await?,
-                sqlx::query_scalar(r#"SELECT COUNT(*) FROM "media_request""#)
+                sqlx::query_scalar(r#"SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r"#)
                     .fetch_one(p)
                     .await?,
             )),
@@ -1230,7 +1314,7 @@ impl Db {
                 sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "media""#)
                     .fetch_one(p)
                     .await?,
-                sqlx::query_scalar(r#"SELECT COUNT(*)::bigint FROM "media_request""#)
+                sqlx::query_scalar(r#"SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT)))::bigint FROM "media_request" r"#)
                     .fetch_one(p)
                     .await?,
             )),
@@ -1274,6 +1358,8 @@ impl Db {
             return Ok(None);
         };
         media.seasons = self.seasons_of(&media.id.to_string()).await?;
+        self.attach_services(std::slice::from_mut(&mut media))
+            .await?;
         Ok(Some(media))
     }
 
@@ -1488,7 +1574,8 @@ impl Db {
         Ok(related)
     }
 
-    /// The media ids among these with a pending or approved request.
+    /// The media ids among these with a pending or approved request. Not one
+    /// for the copy on a labelled server: the title itself wasn't asked for.
     ///
     /// # Errors
     ///
@@ -1505,7 +1592,7 @@ impl Db {
         let ids = match self {
             Self::Sqlite(p) => {
                 let sql = format!(
-                    r#"SELECT DISTINCT r."mediaId" FROM "media_request" r WHERE r."mediaId" IN ({list}) AND r."status" IN (1, 2)"#
+                    r#"SELECT DISTINCT r."mediaId" FROM "media_request" r WHERE r."mediaId" IN ({list}) AND r."status" IN (1, 2) AND r."isServiceRequest" = false"#
                 );
                 sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
                     .fetch_all(p)
@@ -1513,7 +1600,7 @@ impl Db {
             }
             Self::Postgres(p) => {
                 let sql = format!(
-                    r#"SELECT DISTINCT r."mediaId"::bigint FROM "media_request" r WHERE r."mediaId" IN ({list}) AND r."status" IN (1, 2)"#
+                    r#"SELECT DISTINCT r."mediaId"::bigint FROM "media_request" r WHERE r."mediaId" IN ({list}) AND r."status" IN (1, 2) AND r."isServiceRequest" = false"#
                 );
                 sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
                     .fetch_all(p)
@@ -1828,7 +1915,7 @@ impl Db {
     ///
     /// Fails on database errors.
     pub async fn login_account(&self, email: &str) -> Result<Option<LoginAccount>> {
-        const SQL: &str = r#"SELECT CAST(u."id" AS BIGINT) AS "id", u."email", u."password", CAST(u."plexId" AS BIGINT) AS "plexId", (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount" FROM "user" u WHERE u."email" = ?1 LIMIT 1"#;
+        const SQL: &str = r#"SELECT CAST(u."id" AS BIGINT) AS "id", u."email", u."password", CAST(u."plexId" AS BIGINT) AS "plexId", (SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount" FROM "user" u WHERE u."email" = ?1 LIMIT 1"#;
         let read = |r: &dyn LoginRow| r.account();
         match self {
             Self::Sqlite(p) => {
@@ -2124,6 +2211,7 @@ where
         created_at: date("createdAt")?,
         updated_at: date("updatedAt")?,
         plex_id: r.try_get("plexId")?,
+        request_targets: r.try_get("requestTargets")?,
         request_count: r.try_get("requestCount")?,
         settings,
     })
@@ -2216,7 +2304,9 @@ pub struct UserProfile {
     pub updated_at: Option<String>,
     /// `user.plexId`.
     pub plex_id: Option<i64>,
-    /// Rows in `media_request` requested by the user.
+    /// `user.requestTargets` JSON text (`crate::requesttargets`).
+    pub request_targets: Option<String>,
+    /// The user's requests, those made together counting once.
     pub request_count: i64,
     /// The `user_settings` row, if any.
     pub settings: Option<UserSettingsRow>,
@@ -2259,7 +2349,7 @@ const PROFILE_SQLITE: &str = concat!(
     r#"SELECT u."id" AS "id", u."email" AS "email", u."username" AS "username",
     u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."avatar" AS "avatar",
     u."permissions" AS "permissions", u."userType" AS "userType", u."plexId" AS "plexId",
-    s."id" AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
+    u."requestTargets" AS "requestTargets", s."id" AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
     s."streamingRegion" AS "streamingRegion", s."originalLanguage" AS "originalLanguage",
     s."notificationTypes" AS "notificationTypes", s."watchlistSyncMovies" AS "watchlistSyncMovies",
     s."watchlistSyncTv" AS "watchlistSyncTv",
@@ -2270,7 +2360,7 @@ const PROFILE_SQLITE: &str = concat!(
     s."showAdultContent" AS "showAdultContent","#,
     r#" u."createdAt" AS "createdAt", u."updatedAt" AS "updatedAt",
     s."servarrInterventionsSeenAt" AS "servarrInterventionsSeenAt",
-    (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount"
+    (SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount"
     FROM "user" u LEFT JOIN "user_settings" s ON s."userId" = u."id" WHERE u."id" = ?1"#
 );
 
@@ -2279,7 +2369,7 @@ const PROFILE_PG: &str = concat!(
     r#"SELECT u."id"::bigint AS "id", u."email" AS "email", u."username" AS "username",
     u."plexUsername" AS "plexUsername", u."jellyfinUsername" AS "jellyfinUsername", u."avatar" AS "avatar",
     u."permissions"::bigint AS "permissions", u."userType"::bigint AS "userType", u."plexId"::bigint AS "plexId",
-    s."id"::bigint AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
+    u."requestTargets" AS "requestTargets", s."id"::bigint AS "settingsId", s."locale" AS "locale", s."discoverRegion" AS "discoverRegion",
     s."streamingRegion" AS "streamingRegion", s."originalLanguage" AS "originalLanguage",
     s."notificationTypes" AS "notificationTypes", s."watchlistSyncMovies" AS "watchlistSyncMovies",
     s."watchlistSyncTv" AS "watchlistSyncTv",
@@ -2291,7 +2381,7 @@ const PROFILE_PG: &str = concat!(
     r#" to_char(u."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
     to_char(u."updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "updatedAt",
     to_char(s."servarrInterventionsSeenAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "servarrInterventionsSeenAt",
-    (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id")::bigint AS "requestCount"
+    (SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id")::bigint AS "requestCount"
     FROM "user" u LEFT JOIN "user_settings" s ON s."userId" = u."id" WHERE u."id" = $1"#
 );
 
@@ -2488,11 +2578,13 @@ pub struct UserRecord {
     pub tv_quota_limit: Option<i64>,
     /// `tvQuotaDays`.
     pub tv_quota_days: Option<i64>,
+    /// `requestTargets` JSON text (`crate::requesttargets`).
+    pub request_targets: Option<String>,
     /// `createdAt` as ISO 8601 UTC.
     pub created_at: Option<String>,
     /// `updatedAt` as ISO 8601 UTC.
     pub updated_at: Option<String>,
-    /// Rows in `media_request` requested by the user.
+    /// The user's requests, those made together counting once.
     pub request_count: i64,
 }
 
@@ -2579,18 +2671,18 @@ pub struct UserListQuery {
 
 const USER_COLUMNS_SQLITE: &str = r#"u."id", u."email", u."plexUsername", u."jellyfinUsername", u."username",
     u."recoveryLinkExpirationDate", u."userType", u."plexId", u."jellyfinUserId", u."permissions", u."avatar",
-    u."avatarETag", u."avatarVersion", u."movieQuotaLimit", u."movieQuotaDays", u."tvQuotaLimit", u."tvQuotaDays",
+    u."avatarETag", u."avatarVersion", u."movieQuotaLimit", u."movieQuotaDays", u."tvQuotaLimit", u."tvQuotaDays", u."requestTargets",
     u."createdAt", u."updatedAt",
-    (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount""#;
+    (SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id") AS "requestCount""#;
 
 const USER_COLUMNS_PG: &str = r#"u."id"::bigint AS "id", u."email", u."plexUsername", u."jellyfinUsername", u."username",
     to_char(u."recoveryLinkExpirationDate" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "recoveryLinkExpirationDate",
     u."userType"::bigint AS "userType", u."plexId"::bigint AS "plexId", u."jellyfinUserId", u."permissions"::bigint AS "permissions", u."avatar",
     u."avatarETag", u."avatarVersion", u."movieQuotaLimit"::bigint AS "movieQuotaLimit", u."movieQuotaDays"::bigint AS "movieQuotaDays",
-    u."tvQuotaLimit"::bigint AS "tvQuotaLimit", u."tvQuotaDays"::bigint AS "tvQuotaDays",
+    u."tvQuotaLimit"::bigint AS "tvQuotaLimit", u."tvQuotaDays"::bigint AS "tvQuotaDays", u."requestTargets",
     to_char(u."createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
     to_char(u."updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "updatedAt",
-    (SELECT COUNT(*) FROM "media_request" r WHERE r."requestedById" = u."id")::bigint AS "requestCount""#;
+    (SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id")::bigint AS "requestCount""#;
 
 const SETTINGS_COLUMNS_SQLITE: &str = r#"s."id" AS "settingsId", s."locale", s."discoverRegion", s."streamingRegion", s."originalLanguage",
     s."pgpKey", s."discordIds", s."pushbulletAccessToken", s."pushoverApplicationToken", s."pushoverUserKey", s."pushoverSound",
@@ -2618,7 +2710,7 @@ const fn user_sort_key(sort: UserSort) -> &'static str {
         UserSort::UserType => r#"u."userType""#,
         UserSort::Id => r#"u."id""#,
         UserSort::Requests => {
-            r#"(SELECT COUNT(r."id") FROM "media_request" r WHERE r."requestedById" = u."id")"#
+            r#"(SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."requestedById" = u."id")"#
         }
         UserSort::DisplayName => {
             r#"CASE WHEN (u."username" IS NULL OR u."username" = '') THEN (
@@ -2734,6 +2826,7 @@ where
         movie_quota_days: hydrated_int(r, "movieQuotaDays")?,
         tv_quota_limit: hydrated_int(r, "tvQuotaLimit")?,
         tv_quota_days: hydrated_int(r, "tvQuotaDays")?,
+        request_targets: r.try_get("requestTargets")?,
         created_at: date("createdAt")?,
         updated_at: date("updatedAt")?,
         request_count: r.try_get("requestCount")?,
@@ -2996,6 +3089,10 @@ pub struct MediaRow {
     pub jellyfin_media_id4k: Option<String>,
     /// The eager `seasons` relation, by id.
     pub seasons: Vec<SeasonRow>,
+    /// The `media_service_status` rows, by server: the copies on labelled
+    /// servers. Loaded by id and by TMDB id only, and never saved with the
+    /// row.
+    pub services: Vec<ServiceStatusRow>,
 }
 
 const MEDIA_COLUMNS_SQLITE: &str = r#"m."id", m."mediaType", m."tmdbId", m."tvdbId", m."imdbId", m."status", m."status4k",
@@ -3124,6 +3221,52 @@ impl MediaRow {
         self.plex_rating_keys = Some(keys);
         true
     }
+
+    /// The status row of a labelled server's copy.
+    #[must_use]
+    pub fn service(&self, server_id: i64) -> Option<&ServiceStatusRow> {
+        self.services.iter().find(|s| s.service_id == server_id)
+    }
+
+    /// The `MediaStatus` of one copy; `UNKNOWN` (1) for a labelled server
+    /// without a status row.
+    #[must_use]
+    pub fn status_in(&self, slot: Slot) -> i64 {
+        match slot {
+            Slot::Standard => self.status,
+            Slot::Uhd => self.status4k,
+            Slot::Service(id) => self.service(id).map_or(1, |s| s.status),
+        }
+    }
+
+    /// The seasons recorded for one copy, each with its `MediaStatus`.
+    #[must_use]
+    pub fn seasons_in(&self, slot: Slot) -> Vec<(i64, i64)> {
+        let stored = |status: fn(&SeasonRow) -> i64| {
+            self.seasons
+                .iter()
+                .map(|s| (s.season_number, status(s)))
+                .collect()
+        };
+        match slot {
+            Slot::Standard => stored(|s| s.status),
+            Slot::Uhd => stored(|s| s.status4k),
+            Slot::Service(id) => self
+                .service(id)
+                .map(|s| s.season_statuses.iter().map(|(n, v)| (*n, *v)).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The `MediaStatus` of a season of one copy, `None` when it has no
+    /// such season.
+    #[must_use]
+    pub fn season_status_in(&self, slot: Slot, number: i64) -> Option<i64> {
+        self.seasons_in(slot)
+            .into_iter()
+            .find(|(n, _)| *n == number)
+            .map(|(_, status)| status)
+    }
 }
 
 fn media_from_row<R: Row>(r: &R, sqlite_dates: bool) -> Result<MediaRow>
@@ -3157,6 +3300,7 @@ where
         jellyfin_media_id: r.try_get("jellyfinMediaId")?,
         jellyfin_media_id4k: r.try_get("jellyfinMediaId4k")?,
         seasons: Vec::new(),
+        services: Vec::new(),
     })
 }
 
@@ -3267,7 +3411,8 @@ where
 pub struct RequestListQuery {
     /// `request.status` values to keep.
     pub statuses: Vec<i64>,
-    /// `media.status` (or `status4k` for 4K requests) values to keep.
+    /// Status values of the requested copy to keep: `media.status`,
+    /// `status4k`, or its labelled server's.
     pub media_statuses: Vec<i64>,
     /// Sort column.
     pub sort: RequestSort,
@@ -3292,6 +3437,15 @@ pub enum RequestSort {
     CreatedAt,
     /// `modified`: by `updatedAt`, then id.
     UpdatedAt,
+}
+
+/// SQL for the `MediaStatus` of the copy a request (`request`, the alias of
+/// its row) of media `m` asks for: `UNKNOWN` (1) while its labelled server
+/// has no status row.
+pub(crate) fn requested_copy_status(request: &str) -> String {
+    format!(
+        r#"(CASE WHEN {request}."isServiceRequest" = true THEN COALESCE((SELECT s."status" FROM "media_service_status" s WHERE s."mediaId" = {request}."mediaId" AND s."serviceId" = {request}."serverId"), 1) WHEN {request}."is4k" = true THEN m."status4k" ELSE m."status" END)"#
+    )
 }
 
 /// The page and count statements of `request_list`, with the values to
@@ -3321,25 +3475,41 @@ impl RequestSql {
                 .join(", ")
         };
         let statuses = list(&query.statuses);
-        let plain = list(&query.media_statuses);
-        let four_k = list(&query.media_statuses);
-        let user_clause = query
-            .requested_by
-            .map(|user| format!(r#" AND rb."id" = {}"#, ph(Bind::Int(user))))
-            .unwrap_or_default();
+        let media_statuses = list(&query.media_statuses);
+        let user = query.requested_by.map(|user| ph(Bind::Int(user)));
         let type_clause = query
             .media_type
             .as_ref()
             .map(|kind| format!(r#" AND r."type" = {}"#, ph(Bind::Text(kind.clone()))))
             .unwrap_or_default();
+        let selects = |request: &str| {
+            format!(
+                r#"{request}."status" IN ({statuses}) AND {} IN ({media_statuses})"#,
+                requested_copy_status(request)
+            )
+        };
+        let of_user = |column: &str| {
+            user.as_ref()
+                .map(|user| format!(" AND {column} = {user}"))
+                .unwrap_or_default()
+        };
+        // Requests made together are one entry: the first of them the query
+        // selects, which is the standard copy's when that is one.
         let from = format!(
-            r#"FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE r."status" IN ({statuses}) AND ((r."is4k" = false AND m."status" IN ({plain})) OR (r."is4k" = true AND m."status4k" IN ({four_k}))){user_clause}{type_clause}"#
+            r#"FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" LEFT JOIN "user" rb ON rb."id" = r."requestedById" WHERE {}{}{type_clause} AND NOT EXISTS (SELECT 1 FROM "media_request" o WHERE o."requestGroup" = r."requestGroup" AND o."id" < r."id" AND {}{})"#,
+            selects("r"),
+            of_user(r#"rb."id""#),
+            selects("o"),
+            of_user(r#"o."requestedById""#),
         );
         let direction = if query.ascending { "ASC" } else { "DESC" };
         let order = match query.sort {
             RequestSort::Id => format!(r#"r."id" {direction}"#),
             RequestSort::CreatedAt => format!(r#"r."createdAt" {direction}, r."id" {direction}"#),
-            RequestSort::UpdatedAt => format!(r#"r."updatedAt" {direction}, r."id" {direction}"#),
+            // An entry changed when any of its requests did.
+            RequestSort::UpdatedAt => format!(
+                r#"COALESCE((SELECT MAX(g."updatedAt") FROM "media_request" g WHERE g."requestGroup" = r."requestGroup"), r."updatedAt") {direction}, r."id" {direction}"#
+            ),
         };
         let columns = if sqlite {
             REQUEST_COLUMNS_SQLITE
@@ -3451,6 +3621,10 @@ pub struct EpisodeRequestRow {
 
 /// A `media_request` row with its children; the related media and users
 /// are loaded separately.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per boolean column of the table"
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestRow {
     /// `id`.
@@ -3479,6 +3653,11 @@ pub struct RequestRow {
     pub tv_quota_units: i64,
     /// `is4k`.
     pub is4k: bool,
+    /// `isServiceRequest`: for the copy on the labelled server `serverId`.
+    pub is_service_request: bool,
+    /// `requestGroup`: shared by the requests one press of the button made,
+    /// one per copy; none for a request made alone.
+    pub request_group: Option<String>,
     /// `serverId`.
     pub server_id: Option<i64>,
     /// `profileId`.
@@ -3508,9 +3687,21 @@ pub struct RequestRow {
     pub episodes: Vec<EpisodeRequestRow>,
 }
 
+impl RequestRow {
+    /// The copy of the title this request asks for.
+    #[must_use]
+    pub fn slot(&self) -> Slot {
+        if self.is_service_request {
+            Slot::Service(self.server_id.unwrap_or(serviceslot::NO_SERVER))
+        } else {
+            Slot::quality(self.is4k)
+        }
+    }
+}
+
 const REQUEST_COLUMNS_SQLITE: &str = r#"r."id", r."status", r."createdAt", r."updatedAt", r."type", r."episodeSelectionType",
     r."episodeStartTvdbId", r."episodeEndTvdbId", r."watchAheadCount", r."watchAheadInactiveAt", r."ongoingEpisodeRequestKey", r."tvQuotaUnits", r."is4k",
-    r."serverId", r."profileId", r."rootFolder", r."languageProfileId", r."metadataLanguageId", r."tags", r."isAutoRequest", r."ignoreQuota",
+    r."isServiceRequest", r."requestGroup", r."serverId", r."profileId", r."rootFolder", r."languageProfileId", r."metadataLanguageId", r."tags", r."isAutoRequest", r."ignoreQuota",
     r."mediaId", r."requestedById", r."modifiedById""#;
 
 const REQUEST_COLUMNS_PG: &str = r#"r."id"::bigint AS "id", r."status"::bigint AS "status",
@@ -3520,7 +3711,7 @@ const REQUEST_COLUMNS_PG: &str = r#"r."id"::bigint AS "id", r."status"::bigint A
     r."episodeEndTvdbId"::bigint AS "episodeEndTvdbId", r."watchAheadCount"::bigint AS "watchAheadCount",
     to_char(r."watchAheadInactiveAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "watchAheadInactiveAt",
     r."ongoingEpisodeRequestKey", r."tvQuotaUnits"::bigint AS "tvQuotaUnits", r."is4k",
-    r."serverId"::bigint AS "serverId", r."profileId"::bigint AS "profileId", r."rootFolder",
+    r."isServiceRequest", r."requestGroup", r."serverId"::bigint AS "serverId", r."profileId"::bigint AS "profileId", r."rootFolder",
     r."languageProfileId"::bigint AS "languageProfileId",
     r."metadataLanguageId"::bigint AS "metadataLanguageId", r."tags", r."isAutoRequest", r."ignoreQuota",
     r."mediaId"::bigint AS "mediaId", r."requestedById"::bigint AS "requestedById", r."modifiedById"::bigint AS "modifiedById""#;
@@ -3552,6 +3743,8 @@ where
         ongoing_episode_request_key: r.try_get("ongoingEpisodeRequestKey")?,
         tv_quota_units: r.try_get("tvQuotaUnits")?,
         is4k: r.try_get("is4k")?,
+        is_service_request: r.try_get("isServiceRequest")?,
+        request_group: r.try_get("requestGroup")?,
         server_id: r.try_get::<Option<i64>, _>("serverId")?,
         profile_id: r.try_get::<Option<i64>, _>("profileId")?,
         root_folder: r.try_get("rootFolder")?,
@@ -4197,6 +4390,20 @@ mod stored_date_tests {
             0,
             "before the window"
         );
+        // The dub of season 1, asked for by the same press.
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "requestGroup" = 'a', "tvQuotaUnits" = 1, "createdAt" = '2026-12-20 23:00:00'"#],
+        )
+        .await?;
+        for (start, used) in [("2026-12-20T10:00:00Z", 1), ("2026-12-20T23:30:00Z", 0)] {
+            assert_eq!(
+                db.tv_quota_used(1, from(start)).await?,
+                used,
+                "a press for two copies since {start}"
+            );
+        }
         Ok(())
     }
 }

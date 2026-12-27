@@ -819,7 +819,7 @@ async fn work(
         .await
         .map_err(db_err)?;
     person.excluded.extend(
-        retrieve::hidden_keys(state, settings, request.availability)
+        retrieve::hidden_keys(state, settings, user.id, request.availability)
             .await
             .map_err(db_err)?,
     );

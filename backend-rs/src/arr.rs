@@ -1,6 +1,7 @@
 //! `RadarrAPI.addMovie`, `SonarrAPI.addSeries` and the calls they make,
 //! with the same request bodies and fallbacks.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -8,8 +9,12 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 
 use crate::episodeorder::{self, AiredSource};
-use crate::servarr::ServarrClient;
+use crate::routes::procstate::KeyLock;
+use crate::servarr::{build_url, ServarrClient};
 use crate::sonarrv5::ApiVersion;
+
+/// Sonarr URL and TVDB id → the lock [`Arr::add_series`] runs under.
+static SERIES_ADDS: LazyLock<KeyLock<(String, i64)>> = LazyLock::new(KeyLock::default);
 
 /// `RadarrMovieOptions`.
 #[derive(Debug, Clone)]
@@ -521,6 +526,9 @@ impl Arr<'_> {
     /// `SonarrAPI.addSeries`. `aired` gives the aired order of a series
     /// Sonarr numbers in another one.
     ///
+    /// Requests for one series approved together take turns: the second has
+    /// to find what the first added, or Sonarr refuses it as a duplicate.
+    ///
     /// # Errors
     ///
     /// `Failed to add series` when any step fails.
@@ -529,6 +537,8 @@ impl Arr<'_> {
         o: &SeriesOptions,
         aired: &dyn AiredSource,
     ) -> Result<SeriesAdded> {
+        let key = (build_url(self.server, ""), o.tvdb_id);
+        let _turn = SERIES_ADDS.acquire(key).await;
         self.add_series_inner(o, aired)
             .await
             .map_err(|e| e.context("Failed to add series"))
@@ -1103,6 +1113,42 @@ mod tests {
         );
         let seen = crate::sync::lock(&seen).clone();
         Ok((seen, added.left_out_seasons))
+    }
+
+    #[tokio::test]
+    async fn two_adds_of_one_series_take_turns() -> Result<()> {
+        crate::install_tls_provider();
+        let fake = crate::fakearr::FakeArr::start(Vec::new()).await?;
+        let client = ServarrClient::new(reqwest::Client::new());
+        let server = fake.entry(0, None);
+        let arr = Arr {
+            client: &client,
+            server: &server,
+            timeout: None,
+        };
+        let aired = aired_order();
+        for tvdb_id in 1..=5 {
+            let season = |n: i64| SeriesOptions {
+                tvdb_id,
+                ..options(vec![n], None)
+            };
+            let (first, second) = (season(1), season(2));
+            let (first, second) = tokio::join!(
+                arr.add_series(&first, &aired),
+                arr.add_series(&second, &aired)
+            );
+            assert_eq!(
+                first?.series.get("id"),
+                second?.series.get("id"),
+                "the second finds what the first added"
+            );
+        }
+        assert_eq!(
+            fake.writes(),
+            ["POST /series", "PUT /series"].repeat(5),
+            "added once, then updated"
+        );
+        Ok(())
     }
 
     /// The error text of a failed add.

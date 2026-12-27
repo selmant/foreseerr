@@ -13,11 +13,13 @@ use serde_json::{Map, Value};
 
 use super::arrcall::{ArrError, ArrServer};
 use super::mediasave::{self, MediaEdit, M_AVAILABLE, M_DELETED, M_PARTIAL};
-use super::{Outcome, Ready, Table, ADMIN};
+use super::{params, Fallback, Outcome, Ready, Table, ADMIN};
 use crate::db::{Bind, Db, MediaRow};
+use crate::dbtx::Exec;
 use crate::downloads::Downloads;
 use crate::jobs::syncutil::Tx;
 use crate::media::{js_string, tracks_downloads};
+use crate::serviceslot::{self, button_label, default_servers, opted_in};
 use crate::settings::public::truthy;
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -188,21 +190,43 @@ fn is4k_query(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// The `serviceId` of that query: the labelled server whose copy to delete.
+///
+/// Read from the query itself, so that a query nobody could make sense of
+/// is refused rather than taken for the default copy's.
+fn service_query(raw: Option<&str>) -> Result<Option<i64>, Fallback> {
+    let mut service = None;
+    let mut other = false;
+    for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "serviceId" => {
+                let id = params::integer(value).filter(|_| service.is_none());
+                service = Some(
+                    id.ok_or_else(|| Fallback::status(400, "serviceId must be one integer."))?,
+                );
+            }
+            "is4k" => {}
+            _ => other = true,
+        }
+    }
+    if service.is_some() && other {
+        return Err(Fallback::from("a query the validator has to judge"));
+    }
+    Ok(service)
+}
+
 /// The Radarr or Sonarr server a media item's files are deleted from: the
 /// item's own server when it has one (server 0 included), else the default
 /// for the quality. A recorded server that no longer exists gives `None`
-/// rather than falling back to another server's copy.
+/// rather than falling back to another server's copy, and so does a
+/// labelled one, whose files are not the ones `media` describes.
 fn file_server(
     settings: &crate::settings::Settings,
     media: &MediaRow,
     is4k: bool,
 ) -> Option<Value> {
-    let section = if media.media_type == "movie" {
-        "/radarr"
-    } else {
-        "/sonarr"
-    };
-    let servers = settings.get(section).and_then(Value::as_array)?;
+    let servers = default_servers(settings, serviceslot::section(&media.media_type));
     let mut server = servers
         .iter()
         .find(|s| truthy(s.get("isDefault")) && s.get("is4k") == Some(&Value::Bool(is4k)));
@@ -242,12 +266,23 @@ async fn remove_from_arr(arr: &ArrServer<'_>, lookup: &str, kind: &str) -> Resul
         tracing::info!("[{}] Title not in library, nothing to remove", arr.api_name);
         return Ok(());
     };
+    delete_title(arr, &js_string(Some(arr_id)), kind, true).await
+}
+
+/// Delete a title of an Arr, together with its folder (`delete_files`) or
+/// not; one it no longer has is fine.
+async fn delete_title(
+    arr: &ArrServer<'_>,
+    arr_id: &str,
+    kind: &str,
+    delete_files: bool,
+) -> Result<(), ArrError> {
     match arr
         .request(
             Method::DELETE,
-            &format!("/{kind}/{}", js_string(Some(arr_id))),
+            &format!("/{kind}/{arr_id}"),
             &[
-                ("deleteFiles", String::from("true")),
+                ("deleteFiles", delete_files.to_string()),
                 ("addImportExclusion", String::from("false")),
             ],
             None,
@@ -260,15 +295,386 @@ async fn remove_from_arr(arr: &ArrServer<'_>, lookup: &str, kind: &str) -> Resul
     }
 }
 
+/// A movie or episode file an Arr manages.
+#[derive(Debug)]
+struct ArrFile {
+    id: i64,
+    /// Without its folders; empty when the Arr doesn't say.
+    name: String,
+    size: i64,
+}
+
+impl ArrFile {
+    /// Whether two servers mean one file on disk. Each may see it under a
+    /// path of its own, so only its name and size can tell; without a size
+    /// the name alone says too little. Case is ignored, as for `folders`.
+    fn same(&self, other: &Self) -> bool {
+        self.size > 0
+            && self.size == other.size
+            && !self.name.is_empty()
+            && self.name.to_lowercase() == other.name.to_lowercase()
+    }
+}
+
+/// A title in the library of an Arr.
+#[derive(Debug)]
+struct ArrTitle {
+    id: i64,
+    path: Vec<String>,
+    files: Vec<ArrFile>,
+}
+
+/// The folders of a path an Arr gave, to compare it with another's.
+///
+/// Slashes are taken either way round and case is ignored: on some disks
+/// two spellings are one file, and refusing to delete is the safe error.
+fn folders(path: Option<&str>) -> Vec<String> {
+    path.unwrap_or_default()
+        .split(['/', '\\'])
+        .filter(|part| !matches!(*part, "" | "."))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// What to call a server.
+fn name_of(server: &Value) -> &str {
+    button_label(server)
+        .or_else(|| server.get("name").and_then(Value::as_str))
+        .unwrap_or("another server")
+}
+
+/// A title on the Radarr or Sonarr servers, about to be removed from one.
+struct Removal<'a> {
+    ctx: &'a Ready<'a>,
+    media: &'a MediaRow,
+    movie: bool,
+    /// The TMDB id of a movie, the TVDB id of a series.
+    title_id: i64,
+}
+
+impl<'a> Removal<'a> {
+    async fn new(ctx: &'a Ready<'a>, media: &'a MediaRow) -> Result<Self, String> {
+        let movie = media.media_type == "movie";
+        let title_id = if movie {
+            media.tmdb_id
+        } else {
+            series_tvdb(ctx, media).await?
+        };
+        Ok(Self {
+            ctx,
+            media,
+            movie,
+            title_id,
+        })
+    }
+
+    fn arr(&self, server: &'a Value) -> ArrServer<'a> {
+        ArrServer {
+            client: &self.ctx.state.outbound,
+            server,
+            timeout_ms: timeout_ms(&self.ctx.settings),
+            api_name: if self.movie { "Radarr" } else { "Sonarr" },
+        }
+    }
+
+    const fn kind(&self) -> &'static str {
+        if self.movie {
+            "movie"
+        } else {
+            "series"
+        }
+    }
+
+    /// Where the files of this kind of title are listed, and the field that
+    /// names their title.
+    const fn files_at(&self) -> (&'static str, &'static str) {
+        if self.movie {
+            ("/moviefile", "movieId")
+        } else {
+            ("/episodefile", "seriesId")
+        }
+    }
+
+    /// The title as `server` has it, `None` when it isn't in its library.
+    ///
+    /// An answer that isn't what was asked for is an error: taken for "no
+    /// files", it would let files be deleted or forgotten.
+    async fn on(&self, server: &'a Value) -> Result<Option<ArrTitle>, String> {
+        let arr = self.arr(server);
+        let list = async |path: &str, key: &str, id: i64| match arr
+            .get(path, &[(key, id.to_string())])
+            .await
+        {
+            Ok(Value::Array(items)) => Ok(items),
+            Ok(_) => Err(format!("{path} answered something other than a list")),
+            Err(e) => Err(e.message()),
+        };
+        let int = |v: &Value, key: &str| v.get(key).and_then(Value::as_i64);
+        let text = |v: &Value, key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let key = if self.movie { "tmdbId" } else { "tvdbId" };
+        let titles = list(&format!("/{}", self.kind()), key, self.title_id).await?;
+        let Some(title) = titles.iter().find(|t| int(t, key) == Some(self.title_id)) else {
+            return Ok(None);
+        };
+        let id = int(title, "id").ok_or("a title without an id")?;
+        let (path, owner) = self.files_at();
+        let files = list(path, owner, id)
+            .await?
+            .iter()
+            // Should a server ignore the query, other titles' files are
+            // none of ours.
+            .filter(|f| int(f, owner).is_none_or(|of| of == id))
+            .map(|f| {
+                let path = text(f, "relativePath")
+                    .or_else(|| text(f, "path"))
+                    .unwrap_or_default();
+                Ok(ArrFile {
+                    id: int(f, "id").ok_or("a file without an id")?,
+                    name: path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    size: int(f, "size").unwrap_or(0),
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Some(ArrTitle {
+            id,
+            path: folders(text(title, "path").as_deref()),
+            files,
+        }))
+    }
+
+    /// Whether `server` has to answer before anything is deleted: the
+    /// default servers and those `media` names hold the copies it describes,
+    /// and a labelled one may be known to have the title.
+    fn matters(&self, server: &Value) -> bool {
+        let id = server.get("id").and_then(Value::as_i64);
+        truthy(server.get("isDefault"))
+            || id.is_some_and(|id| {
+                [self.media.service_id, self.media.service_id4k].contains(&Some(id))
+                    || self
+                        .media
+                        .service(id)
+                        .is_some_and(|copy| !matches!(copy.status, M_UNKNOWN | M_DELETED))
+            })
+    }
+
+    /// Why the `title` of `server` can't be deleted beside the copies the
+    /// `others` have; otherwise whether all of them said they have none.
+    ///
+    /// `same_folder` refuses for a server that keeps it in the same folder
+    /// too.
+    async fn beside(
+        &self,
+        server: &Value,
+        title: &ArrTitle,
+        others: &[&'a Value],
+        same_folder: bool,
+    ) -> Result<bool, String> {
+        let name = name_of(server);
+        let mut alone = true;
+        for &other in others {
+            let other_name = name_of(other);
+            let copy = match self.on(other).await {
+                Ok(Some(copy)) => copy,
+                Ok(None) => continue,
+                Err(why) if self.matters(other) => {
+                    tracing::error!(
+                        "Asking {other_name} for its files of {} failed: {why}",
+                        self.title_id
+                    );
+                    return Err(unanswered(other_name));
+                }
+                Err(why) => {
+                    alone = false;
+                    tracing::warn!(
+                        "Removing {} from {name} without asking {other_name}: {why}",
+                        self.title_id
+                    );
+                    continue;
+                }
+            };
+            alone = false;
+            let shared = title
+                .files
+                .iter()
+                .find(|file| copy.files.iter().any(|theirs| file.same(theirs)));
+            if let Some(file) = shared {
+                return Err(format!(
+                    "{name} and {other_name} both manage the file \"{}\", so removing it from one would delete it for the other too. Nothing was deleted.",
+                    file.name
+                ));
+            }
+            if same_folder && !title.path.is_empty() && copy.path.starts_with(&title.path) {
+                return Err(format!("{other_name} keeps this title in the same folder as {name}, so removing it from {name} would delete that server's files too. Nothing was deleted. Give the two servers separate root folders first."));
+            }
+        }
+        Ok(alone)
+    }
+}
+
+/// The refusal while a server that matters can't be asked.
+fn unanswered(name: &str) -> String {
+    format!("{name} can't be asked which files it has for this title. Nothing was deleted. Try again once it can be reached.")
+}
+
+/// `DELETE /media/{id}/file?serviceId=`: the copy on labelled server `id`
+/// goes, with nothing written to the media row or its seasons, which
+/// describe the other copies.
+///
+/// Its files are deleted one by one, never its folder: another server may
+/// keep files in there too.
+async fn delete_labelled(ctx: &Ready<'_>, media: MediaRow, id: i64) -> Outcome {
+    let api_name = if media.media_type == "movie" {
+        "Radarr"
+    } else {
+        "Sonarr"
+    };
+    let servers = section_servers(ctx, &media);
+    let Some(server) = serviceslot::labelled(servers, id) else {
+        return ctx.error(
+            409,
+            &format!("No {api_name} server with a version name has the ID {id}"),
+        );
+    };
+    let failed = |why: String| {
+        tracing::error!(
+            "Something went wrong deleting media file of {} on server {id}: {why}",
+            media.id
+        );
+        ctx.error(500, "Failed to delete media file")
+    };
+    let removal = match Removal::new(ctx, &media).await {
+        Ok(removal) => removal,
+        Err(why) => return failed(why),
+    };
+    match removal.on(server).await {
+        Ok(Some(title)) => {
+            // Without files there is nothing two servers could share.
+            if !title.files.is_empty() {
+                let others: Vec<&Value> = servers
+                    .iter()
+                    .filter(|s| !std::ptr::eq(*s, server))
+                    .collect();
+                if let Err(refused) = removal.beside(server, &title, &others, false).await {
+                    return ctx.error(409, &refused);
+                }
+            }
+            if let Err(e) = delete_copy(&removal, server, &title).await {
+                return failed(e.message());
+            }
+        }
+        Ok(None) => tracing::info!("[{api_name}] Title not in library, nothing to remove"),
+        Err(why) => {
+            tracing::error!("Asking {} failed: {why}", name_of(server));
+            return ctx.error(409, &unanswered(name_of(server)));
+        }
+    }
+    let written = async {
+        serviceslot::mark_gone(&mut Exec::Db(&ctx.state.db), media.id, id).await?;
+        mediasave::complete_removed(&mediasave::lc_of(ctx), media.id, id).await
+    };
+    match written.await {
+        Ok(()) => Ready::no_content(),
+        Err(e) => failed(format!("{e:#}")),
+    }
+}
+
+/// Delete the files of `title` and, once they are gone, the title itself.
+/// The first file that can't be deleted ends it, so that the server still
+/// knows what is left; one that is gone already is off its list next time.
+async fn delete_copy(
+    removal: &Removal<'_>,
+    server: &Value,
+    title: &ArrTitle,
+) -> Result<(), ArrError> {
+    let arr = removal.arr(server);
+    let (files, _) = removal.files_at();
+    for file in &title.files {
+        let path = format!("{files}/{}", file.id);
+        arr.request(Method::DELETE, &path, &[], None, arr.timeout_ms)
+            .await?;
+    }
+    delete_title(&arr, &title.id.to_string(), removal.kind(), false).await
+}
+
+/// The Radarr or Sonarr servers, whichever `media` is for.
+fn section_servers<'a>(ctx: &'a Ready<'_>, media: &MediaRow) -> &'a [Value] {
+    ctx.settings
+        .get(serviceslot::section(&media.media_type))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// What the labelled servers mean for removing the default or 4K copy.
+enum Beside {
+    /// None has the title: the copy goes as ever, with its whole folder.
+    Alone,
+    /// One has it, or may: the copy's own files are gone, and it with them.
+    Removed,
+    /// It would take files of theirs.
+    Refused(String),
+}
+
+/// Remove the default or 4K copy from `server` beside the labelled servers.
+/// Without one nothing is asked.
+///
+/// Its folder stays when one of them has the title: two servers can see one
+/// folder under different paths, so their paths can't rule out that the
+/// other's files are in there.
+async fn remove_beside(
+    ctx: &Ready<'_>,
+    media: &MediaRow,
+    server: &Value,
+) -> Result<Beside, String> {
+    let labelled: Vec<&Value> = section_servers(ctx, media)
+        .iter()
+        .filter(|s| opted_in(s))
+        .collect();
+    if labelled.is_empty() {
+        return Ok(Beside::Alone);
+    }
+    let removal = Removal::new(ctx, media).await?;
+    let title = match removal.on(server).await {
+        Ok(Some(title)) => title,
+        Ok(None) => return Ok(Beside::Alone),
+        Err(why) => {
+            tracing::error!("Asking {} failed: {why}", name_of(server));
+            return Ok(Beside::Refused(unanswered(name_of(server))));
+        }
+    };
+    match removal.beside(server, &title, &labelled, true).await {
+        Ok(true) => Ok(Beside::Alone),
+        Ok(false) => delete_copy(&removal, server, &title)
+            .await
+            .map(|()| Beside::Removed)
+            .map_err(|e| e.message()),
+        Err(refused) => Ok(Beside::Refused(refused)),
+    }
+}
+
 /// `DELETE /media/{id}/file`.
 fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.authenticated(MANAGE_REQUESTS));
-        let is4k = try_forward!(is4k_query(ctx.req.uri.query()));
+        let query = ctx.req.uri.query();
+        let service = try_forward!(service_query(query));
+        let is4k = service.is_none() && try_forward!(is4k_query(query));
         let id = try_forward!(ctx.path_id(1));
         let Some(media) = try_forward!(load_media(ctx, id).await) else {
             return ctx.error(404, "Media not found");
         };
+        if let Some(server) = service {
+            return delete_labelled(ctx, media, server).await;
+        }
         let movie = media.media_type == "movie";
         let Some(server) = file_server(&ctx.settings, &media, is4k) else {
             let name = format!(
@@ -282,6 +688,10 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 &format!("No {name} server configured to delete media files"),
             );
         };
+        let beside = remove_beside(ctx, &media, &server).await;
+        if let Ok(Beside::Refused(refused)) = &beside {
+            return ctx.error(409, refused);
+        }
         let arr = ArrServer {
             client: &ctx.state.outbound,
             server: &server,
@@ -289,16 +699,26 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             api_name: if movie { "Radarr" } else { "Sonarr" },
         };
         let mut edit = MediaEdit::new(media);
-        let removed = if movie {
-            remove_from_arr(&arr, &format!("tmdb:{}", edit.after.tmdb_id), "movie")
-                .await
-                .map_err(|e| e.message())
-        } else {
-            remove_series(ctx, &arr, &mut edit, is4k).await
+        let removed = match beside {
+            Err(why) => Err(why),
+            Ok(Beside::Alone) if movie => {
+                remove_from_arr(&arr, &format!("tmdb:{}", edit.after.tmdb_id), "movie")
+                    .await
+                    .map_err(|e| e.message())
+            }
+            Ok(Beside::Alone) => remove_series(ctx, &arr, &edit.after).await,
+            Ok(Beside::Removed | Beside::Refused(_)) => Ok(()),
         };
         if let Err(why) = removed {
             tracing::error!("Something went wrong deleting media file of {id}: {why}");
             return ctx.error(500, "Failed to delete media file");
+        }
+        for season in &mut edit.after.seasons {
+            if is4k {
+                season.status4k = M_DELETED;
+            } else {
+                season.status = M_DELETED;
+            }
         }
         if is4k {
             edit.after.status4k = M_DELETED;
@@ -314,14 +734,8 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     })
 }
 
-/// The series half of `DELETE /media/{id}/file`: TVDB id from TMDB (or
-/// the row), Sonarr's copy removed, every season marked deleted.
-async fn remove_series(
-    ctx: &Ready<'_>,
-    arr: &ArrServer<'_>,
-    edit: &mut MediaEdit,
-    is4k: bool,
-) -> Result<(), String> {
+/// A series' TVDB id, from TMDB or else its row.
+async fn series_tvdb(ctx: &Ready<'_>, media: &MediaRow) -> Result<i64, String> {
     let locale = match ctx.settings.str("/main/locale") {
         "" => "en",
         other => other,
@@ -329,27 +743,27 @@ async fn remove_series(
     let series = ctx
         .state
         .tmdb
-        .tv(edit.after.tmdb_id, locale)
+        .tv(media.tmdb_id, locale)
         .await
         .map_err(|e| format!("{e:#}"))?;
     let tvdb = match series.pointer("/external_ids/tvdb_id") {
-        None | Some(Value::Null) => edit.after.tvdb_id,
+        None | Some(Value::Null) => media.tvdb_id,
         Some(v) => v.as_i64(),
     };
-    let Some(tvdb) = tvdb.filter(|t| *t != 0) else {
-        return Err(String::from("TVDB ID not found"));
-    };
+    tvdb.filter(|t| *t != 0)
+        .ok_or_else(|| String::from("TVDB ID not found"))
+}
+
+/// The series half of `DELETE /media/{id}/file`: Sonarr's copy removed.
+async fn remove_series(
+    ctx: &Ready<'_>,
+    arr: &ArrServer<'_>,
+    media: &MediaRow,
+) -> Result<(), String> {
+    let tvdb = series_tvdb(ctx, media).await?;
     remove_from_arr(arr, &format!("tvdb:{tvdb}"), "series")
         .await
-        .map_err(|e| e.message())?;
-    for season in &mut edit.after.seasons {
-        if is4k {
-            season.status4k = M_DELETED;
-        } else {
-            season.status = M_DELETED;
-        }
-    }
-    Ok(())
+        .map_err(|e| e.message())
 }
 
 /// JavaScript's `value == n` for a Tautulli field.
@@ -531,6 +945,7 @@ fn watch_data<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 mod tests {
     use super::*;
     use crate::dbtx::scratch::{self, ints, PENDING_SEASON_ONE};
+    use crate::fakearr::{default_copies, service_rows, FakeArr};
     use serde_json::json;
 
     #[test]
@@ -591,6 +1006,30 @@ mod tests {
             None,
             "a removed server is not swapped for the default"
         );
+    }
+
+    #[test]
+    fn a_labelled_servers_files_are_never_the_medias() -> anyhow::Result<()> {
+        let settings = crate::settings::Settings::from_file_value(
+            json!({"radarr": [
+                {"id": 0, "isDefault": true, "is4k": false},
+                {"id": 1, "isDefault": false, "is4k": false, "buttonLabel": "Dub"},
+                {"id": 2, "isDefault": false, "is4k": false}
+            ]}),
+            None,
+        )?;
+        let id = |service_id: Option<i64>| {
+            let media = MediaRow {
+                media_type: String::from("movie"),
+                service_id,
+                ..MediaRow::default()
+            };
+            file_server(&settings, &media, false).and_then(|s| s.get("id").cloned())
+        };
+        assert_eq!(id(Some(1)), None, "a stale id: no server, not the dub");
+        assert_eq!(id(Some(2)), Some(json!(2)), "an ordinary second server");
+        assert_eq!(id(None), Some(json!(0)), "the default");
+        Ok(())
     }
 
     #[test]
@@ -657,6 +1096,631 @@ mod tests {
         scratch::run(db, &[r#"DROP TRIGGER "refuse_media""#]).await?;
         remove_media(db, 1).await?;
         assert!(ints(db, seasons).await?.is_empty(), "removed together");
+        Ok(())
+    }
+
+    /// TMDB ids of these tests alone, and the show's TVDB id.
+    const FILM: i64 = 9_930_001;
+    const SHOW: i64 = 9_930_002;
+    const TVDB: i64 = 9_930_102;
+
+    /// A movie (media 1) and a series (media 2) with both copies, on a
+    /// default server (0) and a labelled one (1), a request of each kind for
+    /// each, and one that failed for the labelled server.
+    async fn two_copies(
+        tag: &str,
+    ) -> anyhow::Result<(
+        scratch::Scratch,
+        FakeArr,
+        FakeArr,
+        crate::routes::testkit::Kit,
+    )> {
+        let seasons = json!([{ "season_number": 1, "episode_count": 10 }]);
+        for (kind, id, title) in [
+            (
+                "movie",
+                FILM,
+                json!({ "id": FILM, "title": "Film", "release_date": "1999-10-15" }),
+            ),
+            (
+                "tv",
+                SHOW,
+                json!({
+                    "id": SHOW, "name": "Show", "first_air_date": "2011-04-17",
+                    "external_ids": { "tvdb_id": TVDB }, "seasons": seasons,
+                }),
+            ),
+        ] {
+            crate::tmdb::remember_title_for_tests(kind, id, "en", title);
+        }
+        let scratch = scratch::sqlite(tag).await?;
+        let db = &scratch.db;
+        let media = format!(
+            r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "tvdbId", "status", "serviceId", "externalServiceId", "jellyfinMediaId", "updatedAt") VALUES
+                (1, 'movie', {FILM}, NULL, 5, 0, 11, 'jf-film', '2020-01-01 00:00:00'),
+                (2, 'tv', {SHOW}, {TVDB}, 5, 0, 12, 'jf-show', '2020-01-01 00:00:00')"#
+        );
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                &media,
+                r#"INSERT INTO "season" ("seasonNumber", "status", "mediaId", "updatedAt") VALUES (1, 5, 2, '2020-01-01 00:00:00')"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES
+                    (1, 2, 'movie', 1, 1, false, 0), (2, 2, 'movie', 1, 1, true, 1), (3, 4, 'movie', 1, 1, true, 1),
+                    (4, 2, 'tv', 2, 1, false, 0), (5, 2, 'tv', 2, 1, true, 1), (6, 1, 'tv', 2, 1, true, 1)"#,
+                r#"INSERT INTO "season_request" ("seasonNumber", "status", "requestId") VALUES (1, 2, 4), (1, 2, 5), (1, 1, 6)"#,
+                r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status", "externalServiceId", "seasonStatuses") VALUES (1, 1, 5, 21, NULL), (2, 1, 5, 22, '{"1":5}')"#,
+            ],
+        )
+        .await?;
+        let library = |first: i64, root: &str| {
+            vec![
+                json!({ "id": first, "tmdbId": FILM, "path": format!("{root}/Film"), "hasFile": true }),
+                json!({ "id": first + 1, "tvdbId": TVDB, "path": format!("{root}/Show") }),
+            ]
+        };
+        let original = FakeArr::start(library(11, "/uhd")).await?;
+        original.set_files(files(11, "uhd", 4_000));
+        let dub = FakeArr::start(library(21, "/dub")).await?;
+        dub.set_files(files(21, "dub", 1_000));
+        let servers = json!([original.entry(0, None), dub.entry(1, Some("Dub"))]);
+        let kit = crate::routes::testkit::Kit::new(
+            tag,
+            db.clone(),
+            json!({ "radarr": servers, "sonarr": servers }),
+        )?;
+        Ok((scratch, original, dub, kit))
+    }
+
+    /// The files of the film `first` and of the two episodes of the show
+    /// after it, named after their `release` and of about this `size`.
+    fn files(first: i64, release: &str, size: i64) -> Vec<Value> {
+        let show = first + 1;
+        vec![
+            json!({ "id": first * 100, "movieId": first, "relativePath": format!("Film.{release}.mkv"), "size": size }),
+            json!({ "id": show * 100, "seriesId": show, "relativePath": format!("Season 01/S01E01.{release}.mkv"), "size": size + 1 }),
+            json!({ "id": show * 100 + 1, "seriesId": show, "relativePath": format!("Season 01/S01E02.{release}.mkv"), "size": size + 2 }),
+        ]
+    }
+
+    /// A server's settings `entry` with another value for `key`.
+    fn with(mut entry: Value, key: &str, value: bool) -> Value {
+        if let Some(entry) = entry.as_object_mut() {
+            entry.insert(key.to_owned(), Value::Bool(value));
+        }
+        entry
+    }
+
+    /// Set the Radarr and Sonarr servers to these.
+    fn serve(kit: &mut crate::routes::testkit::Kit, servers: &[Value]) -> anyhow::Result<()> {
+        kit.settings = std::sync::Arc::new(crate::settings::Settings::from_file_value(
+            json!({ "radarr": servers, "sonarr": servers }),
+            None,
+        )?);
+        Ok(())
+    }
+
+    /// The status of a removal and the message it came with.
+    async fn removal(
+        kit: &crate::routes::testkit::Kit,
+        media: i64,
+        query: &str,
+    ) -> anyhow::Result<(u16, String)> {
+        let uri = format!("/api/v1/media/{media}/file{query}");
+        let user = Some((1, MANAGE_REQUESTS));
+        let (status, body) = kit
+            .call(delete_file, (Method::DELETE, &uri), user, None)
+            .await?;
+        let message = body.get("message").and_then(Value::as_str);
+        Ok((status, message.unwrap_or_default().to_owned()))
+    }
+
+    async fn delete_files(
+        kit: &crate::routes::testkit::Kit,
+        media: i64,
+        query: &str,
+    ) -> anyhow::Result<u16> {
+        Ok(removal(kit, media, query).await?.0)
+    }
+
+    const REQUESTS: &str = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+
+    #[tokio::test]
+    async fn a_dub_is_removed_from_its_server_alone() -> anyhow::Result<()> {
+        let (scratch, original, dub, kit) = two_copies("mediawrite-dub").await?;
+        let db = &scratch.db;
+        let before = default_copies(db).await?;
+        // `is4k` doesn't matter beside `serviceId`.
+        for (media, query) in [(1, "?serviceId=1"), (2, "?is4k=false&serviceId=1")] {
+            assert_eq!(delete_files(&kit, media, query).await?, 204, "{query}");
+        }
+        assert_eq!(
+            dub.writes(),
+            [
+                "DELETE /moviefile/2100",
+                "DELETE /movie/21?deleteFiles=false&addImportExclusion=false",
+                "DELETE /episodefile/2200",
+                "DELETE /episodefile/2201",
+                "DELETE /series/22?deleteFiles=false&addImportExclusion=false"
+            ],
+            "the labelled server's own files, then its titles; never a folder"
+        );
+        assert!(original.writes().is_empty(), "nothing on the default one");
+        assert_eq!(
+            default_copies(db).await?,
+            before,
+            "the originals are untouched"
+        );
+        assert_eq!(service_rows(db).await?, ["1:1=7", "2:1=7"], "both deleted");
+        assert_eq!(
+            ints(db, REQUESTS).await?,
+            [2, 5, 5, 2, 5, 1],
+            "its approved and failed requests are done, a pending one can still be approved"
+        );
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "status" FROM "season_request" ORDER BY "requestId""#
+            )
+            .await?,
+            [2, 5, 1],
+            "their seasons too"
+        );
+        // Again: it has nothing any more, which is fine.
+        assert_eq!(delete_files(&kit, 1, "?serviceId=1").await?, 204, "again");
+        assert_eq!(dub.writes().len(), 5, "nothing left to delete");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_original_is_removed_from_the_default_server_alone() -> anyhow::Result<()> {
+        let (scratch, original, dub, kit) = two_copies("mediawrite-original").await?;
+        let db = &scratch.db;
+        let before = service_rows(db).await?;
+        for (media, query) in [(1, ""), (2, "?is4k=false")] {
+            assert_eq!(delete_files(&kit, media, query).await?, 204, "{query}");
+        }
+        assert_eq!(
+            original.writes(),
+            [
+                "DELETE /moviefile/1100",
+                "DELETE /movie/11?deleteFiles=false&addImportExclusion=false",
+                "DELETE /episodefile/1200",
+                "DELETE /episodefile/1201",
+                "DELETE /series/12?deleteFiles=false&addImportExclusion=false"
+            ],
+            "the default server's own files: the dub may be in the same folder"
+        );
+        assert!(dub.writes().is_empty(), "nothing on the labelled one");
+        assert_eq!(service_rows(db).await?, before, "the dubs are still there");
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "status" FROM "media" UNION ALL SELECT "status" FROM "season""#
+            )
+            .await?,
+            [7, 7, 7],
+            "the originals are deleted"
+        );
+        assert_eq!(
+            ints(db, REQUESTS).await?,
+            [5, 2, 4, 5, 2, 1],
+            "only the requests for them are done"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_other_server_can_be_named() -> anyhow::Result<()> {
+        let (scratch, original, dub, kit) = two_copies("mediawrite-refused").await?;
+        let db = &scratch.db;
+        let before = (default_copies(db).await?, service_rows(db).await?);
+        for media in [1, 2] {
+            for (query, status) in [
+                ("?serviceId=0", 409),
+                ("?serviceId=7", 409),
+                ("?serviceId=-1", 409),
+                ("?serviceId=x", 400),
+                ("?serviceId=", 400),
+                ("?serviceId", 400),
+                ("?serviceId=1.0", 400),
+                ("?serviceId=1&serviceId=0", 400),
+                ("?serviceId=1&other=1", 400),
+                ("?service%49d=1", 400),
+            ] {
+                assert_eq!(delete_files(&kit, media, query).await?, status, "{query}");
+            }
+        }
+        assert!(
+            original.calls().is_empty(),
+            "the default server isn't asked"
+        );
+        assert!(dub.calls().is_empty(), "nor the labelled one");
+        assert_eq!(
+            (default_copies(db).await?, service_rows(db).await?),
+            before,
+            "nothing changed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_a_labelled_server_a_removal_is_as_ever() -> anyhow::Result<()> {
+        let (_scratch, original, dub, mut kit) = two_copies("mediawrite-plain").await?;
+        serve(&mut kit, &[original.entry(0, None), dub.entry(1, None)])?;
+        assert_eq!(delete_files(&kit, 1, "?is4k=false").await?, 204, "removed");
+        let calls: Vec<String> = original
+            .calls()
+            .into_iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                format!("GET /movie/lookup?term=tmdb:{FILM}"),
+                String::from("DELETE /movie/11?deleteFiles=true&addImportExclusion=false")
+            ],
+            "the same two calls"
+        );
+        assert!(dub.calls().is_empty(), "the other server isn't asked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_two_servers_manage_is_kept() -> anyhow::Result<()> {
+        let (scratch, original, dub, mut kit) = two_copies("mediawrite-shared").await?;
+        let db = &scratch.db;
+        let before = (default_copies(db).await?, service_rows(db).await?);
+        let third = FakeArr::start(Vec::new()).await?;
+        third.set_titles(vec![
+            json!({ "id": 31, "tmdbId": FILM, "path": "/films/Film" }),
+            json!({ "id": 32, "tvdbId": TVDB, "path": "/shows/Show" }),
+        ]);
+        // Mounted elsewhere, so under another path, and a single episode.
+        let shared = |id: i64| {
+            vec![
+                json!({ "id": 901, "movieId": id, "path": "D:\\Films\\Film.dub.mkv", "size": 1_000 }),
+                json!({ "id": 902, "seriesId": id + 1, "relativePath": "S1/S01E02.dub.mkv", "size": 1_002 }),
+            ]
+        };
+        for (label, scans) in [(None, true), (Some("Other dub"), true), (None, false)] {
+            let entry = with(third.entry(2, label), "syncEnabled", scans);
+            serve(
+                &mut kit,
+                &[original.entry(0, None), dub.entry(1, Some("Dub")), entry],
+            )?;
+            third.set_files(shared(31));
+            for (media, file) in [(1, "Film.dub.mkv"), (2, "S01E02.dub.mkv")] {
+                let (status, message) = removal(&kit, media, "?serviceId=1").await?;
+                assert_eq!(status, 409, "{label:?}, media {media}: {message}");
+                let name = label.unwrap_or("Server 2");
+                assert!(
+                    message.contains(name) && message.contains(file),
+                    "names the server and the file: {message}"
+                );
+            }
+        }
+        third.set_files(Vec::new());
+        original.set_files(shared(11));
+        for media in [1, 2] {
+            let (status, message) = removal(&kit, media, "?serviceId=1").await?;
+            assert_eq!(status, 409, "the default server's, media {media}");
+            assert!(message.contains("Server 0"), "named: {message}");
+        }
+        for server in [&original, &dub, &third] {
+            assert!(server.writes().is_empty(), "nothing was deleted");
+        }
+        assert_eq!(
+            (default_copies(db).await?, service_rows(db).await?),
+            before,
+            "nothing changed"
+        );
+        Ok(())
+    }
+
+    /// Only the files can tell: a path means something inside its own
+    /// container alone, and a name without a size nothing at all.
+    #[tokio::test]
+    async fn the_same_path_isnt_the_same_file() -> anyhow::Result<()> {
+        let (scratch, original, dub, kit) = two_copies("mediawrite-path").await?;
+        let db = &scratch.db;
+        let before = default_copies(db).await?;
+        original.set_titles(vec![
+            json!({ "id": 11, "tmdbId": FILM, "path": "/dub/Film" }),
+            json!({ "id": 12, "tvdbId": TVDB, "path": "/dub/Show" }),
+        ]);
+        let mut of_original = files(11, "dub", 4_000);
+        of_original.push(json!({ "id": 7, "movieId": 11, "relativePath": "extra.mkv", "size": 0 }));
+        original.set_files(of_original);
+        let mut of_dub = files(21, "dub", 1_000);
+        of_dub.push(json!({ "id": 8, "movieId": 21, "relativePath": "extra.mkv", "size": 0 }));
+        dub.set_files(of_dub);
+        for media in [1, 2] {
+            assert_eq!(
+                delete_files(&kit, media, "?serviceId=1").await?,
+                204,
+                "files of another size, media {media}"
+            );
+        }
+        assert!(dub.files().is_empty(), "all of the labelled server's");
+        assert!(original.writes().is_empty(), "and only those");
+        assert_eq!(default_copies(db).await?, before, "the originals stay");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cant_be_deleted_keeps_the_title() -> anyhow::Result<()> {
+        let (scratch, original, dub, kit) = two_copies("mediawrite-stuck").await?;
+        let db = &scratch.db;
+        let before = (default_copies(db).await?, service_rows(db).await?);
+        dub.fail("/moviefile/2100");
+        dub.fail("/episodefile/2200");
+        for media in [1, 2] {
+            assert_eq!(
+                delete_files(&kit, media, "?serviceId=1").await?,
+                500,
+                "media {media}"
+            );
+        }
+        assert_eq!(
+            dub.writes(),
+            ["DELETE /moviefile/2100", "DELETE /episodefile/2200"],
+            "it stopped there"
+        );
+        assert_eq!(
+            (default_copies(db).await?, service_rows(db).await?),
+            before,
+            "nothing changed"
+        );
+        dub.recover();
+        dub.fail("/moviefile?");
+        assert_eq!(
+            delete_files(&kit, 1, "?serviceId=1").await?,
+            409,
+            "without its list of files nothing is deleted either"
+        );
+        assert_eq!(dub.writes().len(), 2, "not even the title");
+        dub.recover();
+        for media in [1, 2] {
+            assert_eq!(delete_files(&kit, media, "?serviceId=1").await?, 204);
+        }
+        assert!(dub.files().is_empty(), "the second try finished it");
+        assert!(original.writes().is_empty(), "the originals stay");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dub_without_files_is_only_taken_off_its_server() -> anyhow::Result<()> {
+        let (_scratch, original, dub, kit) = two_copies("mediawrite-empty").await?;
+        dub.set_files(Vec::new());
+        for media in [1, 2] {
+            assert_eq!(delete_files(&kit, media, "?serviceId=1").await?, 204);
+        }
+        assert_eq!(
+            dub.writes(),
+            [
+                "DELETE /movie/21?deleteFiles=false&addImportExclusion=false",
+                "DELETE /series/22?deleteFiles=false&addImportExclusion=false"
+            ],
+            "the titles alone"
+        );
+        assert!(original.writes().is_empty(), "the originals stay");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_original_stays_while_a_dub_shares_its_files() -> anyhow::Result<()> {
+        let (scratch, original, dub, mut kit) = two_copies("mediawrite-original-shared").await?;
+        let db = &scratch.db;
+        let before = (default_copies(db).await?, service_rows(db).await?);
+        let refused = async |why: &str| -> anyhow::Result<()> {
+            for media in [1, 2] {
+                let (status, message) = removal(&kit, media, "?is4k=false").await?;
+                assert_eq!(status, 409, "{why}, media {media}: {message}");
+                assert!(message.contains("Dub"), "named: {message}");
+            }
+            Ok(())
+        };
+        dub.set_files(files(21, "uhd", 4_000));
+        refused("the same files").await?;
+        dub.set_files(files(21, "dub", 1_000));
+        for (root, end) in [("/uhd", ""), ("/uhd/", "/"), ("/UHD", ""), ("/uhd", "/Dub")] {
+            dub.set_titles(vec![
+                json!({ "id": 21, "tmdbId": FILM, "path": format!("{root}/Film{end}") }),
+                json!({ "id": 22, "tvdbId": TVDB, "path": format!("{root}/Show{end}") }),
+            ]);
+            refused("its folder").await?;
+        }
+        for server in [&original, &dub] {
+            assert!(server.writes().is_empty(), "nothing was deleted");
+        }
+        assert_eq!(
+            (default_copies(db).await?, service_rows(db).await?),
+            before,
+            "nothing changed"
+        );
+
+        // The 4K copy is no different.
+        let uhd = with(original.entry(3, None), "is4k", true);
+        let uhd = with(uhd, "isDefault", true);
+        serve(&mut kit, &[uhd, dub.entry(1, Some("Dub"))])?;
+        assert_eq!(delete_files(&kit, 1, "?is4k=true").await?, 409, "in 4K");
+
+        // A name that only starts the same is another folder.
+        dub.set_titles(vec![
+            json!({ "id": 21, "tmdbId": FILM, "path": "/uhd/Film 2" }),
+        ]);
+        assert_eq!(delete_files(&kit, 1, "?is4k=true").await?, 204, "its own");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_server_that_matters_has_to_answer() -> anyhow::Result<()> {
+        let (scratch, original, dub, mut kit) = two_copies("mediawrite-down").await?;
+        let db = &scratch.db;
+        let down = FakeArr::start(Vec::new()).await?;
+        down.fail("/");
+        let before = (default_copies(db).await?, service_rows(db).await?);
+        let refused = async |kit: &crate::routes::testkit::Kit,
+                             query: &str,
+                             name: &str|
+               -> anyhow::Result<()> {
+            for media in [1, 2] {
+                let (status, message) = removal(kit, media, query).await?;
+                assert_eq!(status, 409, "{name}, media {media}: {message}");
+                assert!(message.contains(name), "{name} is named: {message}");
+            }
+            Ok(())
+        };
+        serve(&mut kit, &[down.entry(0, None), dub.entry(1, Some("Dub"))])?;
+        refused(&kit, "?serviceId=1", "Server 0").await?;
+        refused(&kit, "", "Server 0").await?;
+        serve(
+            &mut kit,
+            &[
+                original.entry(0, None),
+                dub.entry(1, Some("Dub")),
+                down.entry(2, None),
+            ],
+        )?;
+        for column in ["serviceId", "serviceId4k"] {
+            db.execute(&format!(r#"UPDATE "media" SET "{column}" = 2"#), &[])
+                .await?;
+            refused(&kit, "?serviceId=1", "Server 2").await?;
+            db.execute(
+                r#"UPDATE "media" SET "serviceId" = 0, "serviceId4k" = NULL"#,
+                &[],
+            )
+            .await?;
+        }
+        for server in [&original, &dub, &down] {
+            assert!(server.writes().is_empty(), "nothing was deleted");
+        }
+        assert_eq!(
+            (default_copies(db).await?, service_rows(db).await?),
+            before,
+            "nothing changed"
+        );
+
+        serve(
+            &mut kit,
+            &[
+                original.entry(0, None),
+                dub.entry(1, Some("Dub")),
+                down.entry(2, Some("Other dub")),
+                with(down.entry(3, None), "syncEnabled", false),
+            ],
+        )?;
+        for query in ["?serviceId=1", ""] {
+            for media in [1, 2] {
+                assert_eq!(
+                    delete_files(&kit, media, query).await?,
+                    204,
+                    "nothing says the others have it: {query}, media {media}"
+                );
+            }
+        }
+        assert!(dub.files().is_empty(), "the dubs are gone");
+        assert!(original.files().is_empty(), "and then the originals");
+        Ok(())
+    }
+
+    /// What a labelled server is known to have goes with the folder of the
+    /// original, or with a file it shares.
+    #[tokio::test]
+    async fn a_server_known_to_have_the_title_has_to_answer() -> anyhow::Result<()> {
+        let (scratch, original, dub, mut kit) = two_copies("mediawrite-down-known").await?;
+        let db = &scratch.db;
+        let down = FakeArr::start(Vec::new()).await?;
+        down.fail("/");
+        serve(
+            &mut kit,
+            &[
+                original.entry(0, None),
+                dub.entry(1, Some("Dub")),
+                down.entry(2, Some("Other dub")),
+            ],
+        )?;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 2, 5), (2, 2, 5)"#],
+        )
+        .await?;
+        let status = async |status: i64| {
+            db.execute(
+                &format!(
+                    r#"UPDATE "media_service_status" SET "status" = {status} WHERE "serviceId" = 2"#
+                ),
+                &[],
+            )
+            .await
+        };
+        for there in [3, 4, 5] {
+            status(there).await?;
+            for query in ["", "?serviceId=1"] {
+                for media in [1, 2] {
+                    let (code, message) = removal(&kit, media, query).await?;
+                    assert_eq!(code, 409, "{there}, {query}, media {media}: {message}");
+                    assert!(message.contains("Other dub"), "named: {message}");
+                }
+            }
+        }
+        for server in [&original, &dub] {
+            assert!(server.writes().is_empty(), "nothing was deleted");
+        }
+        for (gone, query) in [(1, "?serviceId=1"), (7, "")] {
+            status(gone).await?;
+            for media in [1, 2] {
+                assert_eq!(
+                    delete_files(&kit, media, query).await?,
+                    204,
+                    "it has nothing: {gone}, media {media}"
+                );
+            }
+        }
+        assert!(
+            original
+                .writes()
+                .iter()
+                .all(|w| !w.contains("deleteFiles=true")),
+            "still not the folder, as nobody could ask"
+        );
+        Ok(())
+    }
+
+    /// Two containers can mount one disk under paths of their own.
+    #[tokio::test]
+    async fn a_folder_only_goes_when_no_dub_can_be_in_it() -> anyhow::Result<()> {
+        let (_scratch, original, dub, kit) = two_copies("mediawrite-mounts").await?;
+        let titles = |first: i64, root: &str| {
+            vec![
+                json!({ "id": first, "tmdbId": FILM, "path": format!("{root}/Film (2020)") }),
+                json!({ "id": first + 1, "tvdbId": TVDB, "path": format!("{root}/Show") }),
+            ]
+        };
+        original.set_titles(titles(11, "/movies"));
+        dub.set_titles(titles(21, "/data/movies"));
+        assert_eq!(delete_files(&kit, 1, "?is4k=false").await?, 204, "removed");
+        assert_eq!(
+            original.writes(),
+            [
+                "DELETE /moviefile/1100",
+                "DELETE /movie/11?deleteFiles=false&addImportExclusion=false"
+            ],
+            "its own file, not the folder"
+        );
+        original.clear();
+
+        // A dub server without the title keeps nothing in there.
+        dub.set_titles(Vec::new());
+        assert_eq!(delete_files(&kit, 2, "?is4k=false").await?, 204, "removed");
+        assert_eq!(
+            original.writes(),
+            ["DELETE /series/12?deleteFiles=true&addImportExclusion=false"],
+            "as without a labelled server"
+        );
+        assert!(dub.writes().is_empty(), "nothing on the labelled one");
         Ok(())
     }
 }

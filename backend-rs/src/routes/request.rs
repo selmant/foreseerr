@@ -10,8 +10,11 @@ use tokio::task::JoinSet;
 use super::blocklist::plain_integer;
 use super::related::Related;
 use super::{Outcome, Ready};
-use crate::db::{EpisodeRequestRow, RequestListQuery, RequestRow, RequestSort, SeasonRequestRow};
+use crate::db::{
+    EpisodeRequestRow, MediaRow, RequestListQuery, RequestRow, RequestSort, SeasonRequestRow,
+};
 use crate::servarr::api_timeout;
+use crate::serviceslot::{opted_in, Slot};
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
 
@@ -42,7 +45,8 @@ pub(super) struct ServerProfiles {
 }
 
 /// `GET /request`: one page of requests with their media, users and the
-/// quality profile names from every Radarr and Sonarr server.
+/// quality profile names from every Radarr and Sonarr server. Those made
+/// together for several copies are one entry.
 pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         let user = match ctx.require(0) {
@@ -101,6 +105,10 @@ pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(related) => related,
             Err(why) => return Outcome::forward(why),
         };
+        let groups = match groups_of(ctx, &requests).await {
+            Ok(groups) => groups,
+            Err(why) => return Outcome::forward(why),
+        };
         let sonarr = profiles(ctx, "/sonarr").await;
         let radarr = profiles(ctx, "/radarr").await;
         let can_remove = user.has_permission(MANAGE_REQUESTS);
@@ -112,7 +120,7 @@ pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 &sonarr
             };
             match request_json(ctx, &related, request, servers, can_remove) {
-                Ok(json) => results.push(json),
+                Ok(json) => results.push(with_versions(json, request, &related, &groups)),
                 Err(why) => return Outcome::forward(why),
             }
         }
@@ -126,6 +134,57 @@ pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         body.insert(String::from("serviceErrors"), Value::Object(errors));
         ctx.json(&Value::Object(body))
     })
+}
+
+/// Every request of the groups these are entries for.
+async fn groups_of(ctx: &Ready<'_>, entries: &[RequestRow]) -> Result<Vec<RequestRow>, String> {
+    let groups: Vec<String> = entries
+        .iter()
+        .filter_map(|r| r.request_group.clone())
+        .collect();
+    let rows = ctx.state.db.requests_in_groups(&groups).await;
+    rows.map_err(|e| format!("loading the request groups failed: {e:#}"))
+}
+
+/// An entry of a list with the `versions` it stands for, when it is a group
+/// of requests made together; any other entry as it is.
+fn with_versions(
+    mut entry: Value,
+    request: &RequestRow,
+    related: &Related,
+    groups: &[RequestRow],
+) -> Value {
+    let (Some(_), Some(out)) = (&request.request_group, entry.as_object_mut()) else {
+        return entry;
+    };
+    let versions = groups
+        .iter()
+        .filter(|r| r.request_group == request.request_group)
+        .map(|r| {
+            let media = r.media_id.and_then(|id| related.media.get(&id));
+            let mut version = Map::new();
+            version.insert(String::from("requestId"), Value::from(r.id));
+            version.insert(
+                String::from("serviceId"),
+                match r.slot() {
+                    Slot::Service(id) => Value::from(id),
+                    Slot::Standard | Slot::Uhd => Value::Null,
+                },
+            );
+            version.insert(String::from("status"), Value::from(r.status));
+            version.insert(
+                String::from("mediaStatus"),
+                Value::from(media.map_or(MEDIA_UNKNOWN, |m| m.status_in(r.slot()))),
+            );
+            if r.request_type == "tv" {
+                // Each version was only asked for the seasons it lacked.
+                version.insert(String::from("seasons"), seasons_json(&r.seasons));
+            }
+            Value::Object(version)
+        })
+        .collect();
+    out.insert(String::from("versions"), Value::Array(versions));
+    entry
 }
 
 /// One request of a list: the entity spread with `profileName` (when a
@@ -160,22 +219,27 @@ pub(super) fn request_json(
     }
     if can_remove {
         let media = request.media_id.and_then(|id| related.media.get(&id));
-        let service_id = media.and_then(|m| {
-            if request.is4k {
-                m.service_id4k
-            } else {
-                m.service_id
-            }
-        });
-        let configured = servers.iter().any(|s| {
-            s.server
-                .get("id")
-                .and_then(Value::as_i64)
-                .is_some_and(|id| Some(id) == service_id)
-        });
+        let configured = removable(servers, request, media);
         out.insert(String::from("canRemove"), Value::Bool(configured));
     }
     Ok(Value::Object(out))
+}
+
+/// Whether the server holding the requested copy is still configured: the
+/// one recorded for the media, or a service request's own.
+fn removable(servers: &[ServerProfiles], request: &RequestRow, media: Option<&MediaRow>) -> bool {
+    let service_id = match request.slot() {
+        Slot::Service(id) => Some(id),
+        Slot::Uhd => media.and_then(|m| m.service_id4k),
+        Slot::Standard => media.and_then(|m| m.service_id),
+    };
+    servers.iter().any(|s| {
+        s.server
+            .get("id")
+            .and_then(Value::as_i64)
+            .is_some_and(|id| Some(id) == service_id)
+            && opted_in(&s.server) == request.is_service_request
+    })
 }
 
 /// `GET /user/{id}/requests`: the user's requests, newest first, as the
@@ -233,10 +297,14 @@ pub(super) fn of_user<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(related) => related,
             Err(why) => return Outcome::forward(why),
         };
+        let groups = match groups_of(ctx, &requests).await {
+            Ok(groups) => groups,
+            Err(why) => return Outcome::forward(why),
+        };
         let mut results = Vec::with_capacity(requests.len());
         for request in &requests {
             match request_json(ctx, &related, request, &[], false) {
-                Ok(json) => results.push(json),
+                Ok(json) => results.push(with_versions(json, request, &related, &groups)),
                 Err(why) => return Outcome::forward(why),
             }
         }
@@ -459,6 +527,14 @@ pub(super) fn columns(out: &mut Map<String, Value>, r: &RequestRow) {
     );
     out.insert(String::from("tvQuotaUnits"), Value::from(r.tv_quota_units));
     out.insert(String::from("is4k"), Value::Bool(r.is4k));
+    // Only on service requests and those of a group, so an install without
+    // a labelled server answers as it always did.
+    if r.is_service_request {
+        out.insert(String::from("isServiceRequest"), Value::Bool(true));
+    }
+    if let Some(group) = &r.request_group {
+        out.insert(String::from("requestGroup"), Value::from(group.as_str()));
+    }
     out.insert(String::from("serverId"), opt_int(r.server_id));
     out.insert(String::from("profileId"), opt_int(r.profile_id));
     out.insert(String::from("rootFolder"), text(&r.root_folder));
@@ -868,5 +944,253 @@ mod tests {
             json!([{"id": 3, "name": "Radarr 3"}]),
             "fallback name"
         );
+    }
+
+    #[test]
+    fn files_are_removable_while_their_server_is_configured() {
+        let servers = |labelled: i64| -> Vec<ServerProfiles> {
+            [
+                json!({"id": 0, "isDefault": true}),
+                json!({"id": labelled, "buttonLabel": "Dub"}),
+            ]
+            .into_iter()
+            .map(|server| ServerProfiles {
+                server,
+                profiles: None,
+            })
+            .collect()
+        };
+        let service = RequestRow {
+            is_service_request: true,
+            server_id: Some(1),
+            ..RequestRow::default()
+        };
+        // The original sits on server 0; the dub request goes by its own.
+        let media = MediaRow {
+            service_id: Some(0),
+            ..MediaRow::default()
+        };
+        assert!(removable(&servers(1), &service, Some(&media)), "its server");
+        assert!(!removable(&servers(2), &service, Some(&media)), "deleted");
+        let standard = RequestRow {
+            server_id: Some(1),
+            ..RequestRow::default()
+        };
+        assert!(removable(&servers(1), &standard, Some(&media)), "server 0");
+        assert!(
+            !removable(&servers(1), &standard, Some(&MediaRow::default())),
+            "no server recorded"
+        );
+    }
+
+    #[test]
+    fn only_a_service_request_says_so() {
+        let keys = |request: &RequestRow| {
+            let mut out = Map::new();
+            columns(&mut out, request);
+            out
+        };
+        let standard = keys(&RequestRow::default());
+        assert!(
+            !standard.contains_key("isServiceRequest"),
+            "an install without a labelled server answers as before"
+        );
+        let service = keys(&RequestRow {
+            is_service_request: true,
+            server_id: Some(1),
+            ..RequestRow::default()
+        });
+        assert_eq!(service.get("isServiceRequest"), Some(&json!(true)), "sent");
+        assert_eq!(service.get("is4k"), Some(&json!(false)), "beside is4k");
+    }
+
+    use crate::dbtx::scratch;
+    use crate::routes::testkit::Kit;
+
+    /// Two users and, for a movie each has asked for: requests 1 and 2 made
+    /// together (standard and server 1), 3 alone, 4 and 5 together by user
+    /// 2, 6 for server 1 alone.
+    async fn list_kit(tag: &str) -> anyhow::Result<(scratch::Scratch, Kit)> {
+        let scratch = scratch::sqlite(tag).await?;
+        scratch::run(
+            &scratch.db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'admin@example.test', '', 2), (2, 'user@example.test', '', 32)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 11, 5), (2, 'movie', 12, 2), (3, 'tv', 13, 3), (4, 'movie', 14, 5)"#,
+                r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 1, 3), (4, 1, 5)"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId", "requestGroup", "createdAt", "updatedAt") VALUES
+                    (1, 5, 'movie', 1, 1, false, NULL, 'a', '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+                    (2, 2, 'movie', 1, 1, true, 1, 'a', '2026-01-01 00:00:00', '2026-01-09 00:00:00'),
+                    (3, 1, 'movie', 2, 1, false, NULL, NULL, '2026-01-02 00:00:00', '2026-01-02 00:00:00'),
+                    (4, 1, 'tv', 3, 2, false, NULL, 'b', '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (5, 1, 'tv', 3, 2, true, 1, 'b', '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (6, 5, 'movie', 4, 2, true, 1, NULL, '2026-01-04 00:00:00', '2026-01-04 00:00:00')"#,
+                r#"INSERT INTO "season_request" ("id", "seasonNumber", "status", "requestId", "createdAt", "updatedAt") VALUES
+                    (1, 3, 1, 4, '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (2, 1, 1, 5, '2026-01-03 00:00:00', '2026-01-03 00:00:00'),
+                    (3, 3, 1, 5, '2026-01-03 00:00:00', '2026-01-03 00:00:00')"#,
+            ],
+        )
+        .await?;
+        let kit = Kit::new(tag, scratch.db.clone(), json!({}))?;
+        Ok((scratch, kit))
+    }
+
+    /// The ids `GET` answers with, and `pageInfo.results`.
+    async fn ids(
+        kit: &Kit,
+        native: super::super::Native,
+        uri: &str,
+        user: (i64, i64),
+    ) -> anyhow::Result<(Vec<i64>, Option<i64>)> {
+        let call = (axum::http::Method::GET, uri);
+        let (status, answer) = kit.call(native, call, Some(user), None).await?;
+        assert_eq!(status, 200, "{uri}: {answer}");
+        let results = answer.get("results").and_then(Value::as_array);
+        Ok((
+            results
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("id").and_then(Value::as_i64))
+                .collect(),
+            answer.pointer("/pageInfo/results").and_then(Value::as_i64),
+        ))
+    }
+
+    const ADMIN: (i64, i64) = (1, 2);
+    const USER: (i64, i64) = (2, 32);
+
+    #[tokio::test]
+    async fn requests_made_together_are_one_entry() -> anyhow::Result<()> {
+        let (_scratch, kit) = list_kit("request-groups").await?;
+        for (query, user, expected, total) in [
+            ("", ADMIN, vec![6, 4, 3, 1], 4),
+            ("?take=2", ADMIN, vec![6, 4], 4),
+            ("?take=2&skip=2", ADMIN, vec![3, 1], 4),
+            // Request 2 changed last, and its entry with it.
+            ("?sort=modified", ADMIN, vec![1, 6, 4, 3], 4),
+            (
+                "?sort=modified&sortDirection=asc",
+                ADMIN,
+                vec![3, 4, 6, 1],
+                4,
+            ),
+            ("?filter=pending", ADMIN, vec![4, 3], 2),
+            // Of a group, the request the filter selects.
+            ("?filter=processing", ADMIN, vec![2], 1),
+            ("?filter=approved", ADMIN, vec![2], 1),
+            ("?filter=completed", ADMIN, vec![6, 1], 2),
+            ("?filter=available", ADMIN, vec![6, 1], 2),
+            ("?requestedBy=2", ADMIN, vec![6, 4], 2),
+            ("?mediaType=tv", ADMIN, vec![4], 1),
+            ("", USER, vec![6, 4], 2),
+        ] {
+            let uri = format!("/api/v1/request{query}");
+            assert_eq!(
+                ids(&kit, list, &uri, user).await?,
+                (expected, Some(total)),
+                "{uri} by {}",
+                user.0
+            );
+        }
+        for (query, expected) in [("", vec![6, 4]), ("?take=1&skip=1", vec![4])] {
+            let uri = format!("/api/v1/user/2/requests{query}");
+            assert_eq!(
+                ids(&kit, of_user, &uri, USER).await?,
+                (expected, Some(2)),
+                "{uri}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_entry_names_its_versions() -> anyhow::Result<()> {
+        let (_scratch, kit) = list_kit("request-versions").await?;
+        let call = (axum::http::Method::GET, "/api/v1/request");
+        let (_, answer) = kit.call(list, call, Some(ADMIN), None).await?;
+        let entry = |id: i64| {
+            answer
+                .get("results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|r| r.get("id") == Some(&json!(id)))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            entry(1).get("versions"),
+            Some(&json!([
+                {"requestId": 1, "serviceId": null, "status": 5, "mediaStatus": 5},
+                {"requestId": 2, "serviceId": 1, "status": 2, "mediaStatus": 3}
+            ])),
+            "each with its own status"
+        );
+        let mut series = entry(4).get("versions").cloned().unwrap_or_default();
+        let seasons: Vec<Vec<(Option<i64>, Option<i64>)>> = series
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .filter_map(|version| version.as_object_mut()?.shift_remove("seasons"))
+            .map(|seasons| {
+                let int = |season: &Value, key: &str| season.get(key).and_then(Value::as_i64);
+                let seasons = seasons.as_array().into_iter().flatten();
+                seasons
+                    .map(|season| (int(season, "seasonNumber"), int(season, "status")))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            seasons,
+            [
+                vec![(Some(3), Some(1))],
+                vec![(Some(1), Some(1)), (Some(3), Some(1))]
+            ],
+            "a series version with the seasons it was asked for"
+        );
+        assert_eq!(
+            series,
+            json!([
+                {"requestId": 4, "serviceId": null, "status": 1, "mediaStatus": 3},
+                {"requestId": 5, "serviceId": 1, "status": 1, "mediaStatus": 1}
+            ]),
+            "nothing recorded on the server is unknown"
+        );
+        assert_eq!(entry(1).get("requestGroup"), Some(&json!("a")), "a group");
+        for id in [3, 6] {
+            let alone = entry(id);
+            assert!(
+                alone.get("versions").is_none() && alone.get("requestGroup").is_none(),
+                "request {id} was made alone: {alone}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counts_match_the_entries_of_each_filter() -> anyhow::Result<()> {
+        let (scratch, kit) = list_kit("request-counts").await?;
+        let call = (axum::http::Method::GET, "/api/v1/request/count");
+        let (_, counts) = kit.call(count, call, Some(ADMIN), None).await?;
+        assert_eq!(
+            counts,
+            json!({
+                "total": 4, "movie": 3, "tv": 1, "pending": 2, "approved": 1, "declined": 0,
+                "processing": 1, "available": 0, "completed": 2
+            }),
+            "a group counts once wherever one of it does"
+        );
+        let users = [1, 2].map(|id| scratch.db.user_record(id));
+        for user in users {
+            let user = user.await?.map(|(user, _)| user.request_count);
+            assert_eq!(user, Some(2), "each user's too");
+        }
+        assert_eq!(
+            scratch.db.media_and_request_counts().await?,
+            (4, 4),
+            "and on the about page"
+        );
+        Ok(())
     }
 }

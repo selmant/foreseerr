@@ -1072,6 +1072,13 @@ fn auth_me_native<'a>(ctx: &'a Ready<'a>) -> Pin<Box<dyn Future<Output = Outcome
                         warnings.push(Value::from("userEmailRequired"));
                     }
                 }
+                let targets = crate::requesttargets::effective_json(
+                    &ctx.settings,
+                    profile.request_targets.as_deref(),
+                );
+                if let (Some(targets), Some(body)) = (targets, body.as_object_mut()) {
+                    body.insert(String::from("effectiveRequestTargets"), targets);
+                }
                 ctx.json(&body)
             }
             Err(why) => Outcome::forward(why.to_owned()),
@@ -1277,15 +1284,19 @@ pub(super) mod testkit {
             user: Option<(i64, i64)>,
             body: Option<Value>,
         ) -> anyhow::Result<(u16, Value)> {
-            let (parts, ()) = axum::http::Request::builder()
+            let mut request = axum::http::Request::builder()
                 .method(method)
                 .uri(uri)
                 .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
                     [192, 0, 2, 7],
                     40_000,
-                ))))
-                .body(())?
-                .into_parts();
+                ))));
+            if let Some(body) = &body {
+                request = request
+                    .header("content-type", "application/json")
+                    .header("content-length", body.to_string().len());
+            }
+            let (parts, ()) = request.body(())?.into_parts();
             let ready = Ready {
                 state: &self.state,
                 shared: Arc::clone(&self.state),

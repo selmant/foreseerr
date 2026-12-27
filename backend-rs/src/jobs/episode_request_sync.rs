@@ -31,6 +31,7 @@ use crate::lifecycle::{
     FAILED,
 };
 use crate::notify::Kind;
+use crate::serviceslot::opted_in;
 use crate::settings::public::truthy;
 
 /// `DEFAULT_WATCH_AHEAD_EPISODE_COUNT` and its bounds.
@@ -324,7 +325,7 @@ async fn sync(job: &JobCtx) -> Result<()> {
         .state
         .db
         .rows(
-            r#"SELECT CAST("id" AS BIGINT) AS "id" FROM "media_request" WHERE "type" = 'tv' AND "status" = ?1 AND "episodeSelectionType" IS NOT NULL ORDER BY "id" ASC"#,
+            r#"SELECT CAST("id" AS BIGINT) AS "id" FROM "media_request" WHERE "type" = 'tv' AND "status" = ?1 AND "episodeSelectionType" IS NOT NULL AND "isServiceRequest" = false ORDER BY "id" ASC"#,
             &[Bind::Int(APPROVED)],
         )
         .await?;
@@ -417,12 +418,14 @@ async fn sonarr_context(
     } else {
         media.external_service_id
     };
-    let servers = job
+    let mut servers = job
         .settings
         .get("/sonarr")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // A labelled server holds a copy this request isn't for.
+    servers.retain(|s| !opted_in(s));
     let id_of = |s: &Value| s.get("id").and_then(Value::as_i64);
     let server = request_server(&servers, request.row.server_id, service_id, four_k);
     let Some(server) = server.cloned() else {
@@ -1092,7 +1095,7 @@ async fn monitor_and_search(
     save_child_dates(&job.state.db, "searchTriggeredAt", &searched).await
 }
 
-/// Whether another approved request is for the same series, 4K or not as
+/// Whether another approved request is for the same copy of the series as
 /// this one. Sonarr's monitor flag is shared: an episode this request is
 /// done with may be one the other still waits for, so it is left alone.
 async fn shared_series(db: &Db, row: &RequestRow) -> Result<bool> {
@@ -1101,10 +1104,12 @@ async fn shared_series(db: &Db, row: &RequestRow) -> Result<bool> {
     };
     let others = db
         .scalar(
-            r#"SELECT COUNT(*) FROM "media_request" WHERE "mediaId" = ?1 AND "is4k" = ?2 AND "status" = ?3 AND "id" != ?4"#,
+            &format!(
+                r#"SELECT COUNT(*) FROM "media_request" r WHERE r."mediaId" = ?1 AND {} AND r."status" = ?2 AND r."id" != ?3"#,
+                row.slot().sql("r")
+            ),
             &[
                 Bind::Int(media_id),
-                Bind::Bool(row.is4k),
                 Bind::Int(APPROVED),
                 Bind::Int(row.id),
             ],
@@ -2481,6 +2486,83 @@ mod tests {
             row.episodes.iter().all(|e| e.unmonitored_at.is_none()),
             "episode cleared"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_service_request_doesnt_share_the_series() -> Result<()> {
+        use crate::dbtx::scratch;
+        use anyhow::Context as _;
+
+        let scratch = scratch::sqlite("episode-sync-service").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(db, &[r#"UPDATE "media_request" SET "status" = 2"#]).await?;
+        let row = db.request_by_id(1).await?.context("request 1")?;
+        assert!(
+            !shared_series(db, &row).await?,
+            "request 2 is in another Sonarr"
+        );
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById") VALUES (3, 2, 'tv', 1, 1)"#],
+        )
+        .await?;
+        assert!(shared_series(db, &row).await?, "request 3 is in the same");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn episode_requests_never_sync_with_a_labelled_server() -> Result<()> {
+        use crate::dbtx::scratch;
+        use anyhow::Context as _;
+
+        let scratch = scratch::sqlite("episode-sync-labelled").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media" SET "tvdbId" = 121361"#,
+                r#"UPDATE "media_request" SET "status" = 2, "serverId" = 1"#,
+            ],
+        )
+        .await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-episode-sync-labelled-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let (port, _) = fake_sonarr().await?;
+        let state = Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?);
+        let lc = |label: &str| -> Result<Lc> {
+            Ok(Lc {
+                state: Arc::clone(&state),
+                settings: Arc::new(crate::settings::Settings::from_file_value(
+                    serde_json::json!({"sonarr": [{
+                        "id": 1, "hostname": "127.0.0.1", "port": port, "apiKey": "k",
+                        "useSsl": false, "baseUrl": "", "is4k": false, "buttonLabel": label,
+                    }]}),
+                    None,
+                )?),
+            })
+        };
+        for (label, asked) in [("Dub", false), ("", true)] {
+            let lc = lc(label)?;
+            let job = JobCtx::new(Arc::clone(&lc.state), Arc::clone(&lc.settings));
+            let mut request = lc.load(1).await?.context("request 1")?;
+            if let Some(media) = &mut request.media {
+                media.service_id = Some(1);
+                media.external_service_id = Some(7);
+            }
+            // The fake lists no episodes, so asking it is an error.
+            let context = sonarr_context(&job, &request, &mut HashMap::new()).await;
+            assert_eq!(!matches!(context, Ok(None)), asked, "label {label:?}");
+        }
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

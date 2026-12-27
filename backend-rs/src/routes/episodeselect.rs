@@ -18,6 +18,7 @@ use crate::jobs::episode_request_sync::{
 };
 use crate::library::{Lib, Link};
 use crate::lifecycle::{COMPLETED, DECLINED};
+use crate::serviceslot::Slot;
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 
@@ -437,12 +438,12 @@ pub(super) fn uncovered(
         .collect()
 }
 
-/// The active requests of one quality (`status` neither declined nor
+/// The active requests of one slot (`status` neither declined nor
 /// completed).
-pub(super) fn active(requests: &[RequestRow], four_k: bool) -> Vec<&RequestRow> {
+pub(super) fn active(requests: &[RequestRow], slot: Slot) -> Vec<&RequestRow> {
     requests
         .iter()
-        .filter(|r| r.is4k == four_k && r.status != DECLINED && r.status != COMPLETED)
+        .filter(|r| r.slot() == slot && r.status != DECLINED && r.status != COMPLETED)
         .collect()
 }
 

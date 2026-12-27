@@ -184,7 +184,9 @@ async fn adds_plex_rating_keys_to_existing_media() -> Result<()> {
     ] {
         db.execute(sql, &[]).await?;
     }
-    let ran = run(&db, &all).await?;
+    // Up to this migration: later ones are not this test's.
+    let through = all.get(..=boundary).context("through the migration")?;
+    let ran = run(&db, through).await?;
     assert_eq!(ran, ["AddMediaPlexRatingKeys1794666022028"], "only it ran");
     let rows = db
         .rows(
@@ -228,6 +230,66 @@ async fn adds_plex_rating_keys_to_existing_media() -> Result<()> {
         .await?;
     let left = db.scalar(r#"SELECT COUNT(*) FROM "season""#, &[]).await?;
     assert_eq!(left, 0, "the season foreign key still cascades");
+    std::fs::remove_dir_all(&dir).context("cleaning up")?;
+    Ok(())
+}
+
+/// `AddPerServiceRequests1798300000000` adds a column and an empty table:
+/// the requests keep what this fork added to them, and none becomes a
+/// service request.
+#[tokio::test]
+async fn adds_service_requests_to_existing_requests() -> Result<()> {
+    let (dir, db) = temp_db("per-service")?;
+    let all = super::migrations(&db);
+    let boundary = all
+        .iter()
+        .position(|m| m.name == "AddPerServiceRequests1798300000000")
+        .context("the migration")?;
+    run(&db, all.get(..boundary).context("earlier migrations")?).await?;
+    for sql in [
+        r#"INSERT INTO "media" ("id", "mediaType", "tmdbId") VALUES (7, 'tv', 1399)"#,
+        r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "serverId", "is4k", "episodeSelectionType", "watchAheadCount", "ongoingEpisodeRequestKey", "tvQuotaUnits", "ignoreQuota", "metadataLanguageId") VALUES (3, 2, 'tv', 7, 1, true, 'watchAhead', 4, '1399:4k', 2, true, 9)"#,
+        r#"INSERT INTO "episode_request" ("requestId", "tvdbId", "seasonNumber", "episodeNumber") VALUES (3, 11, 1, 1)"#,
+    ] {
+        db.execute(sql, &[]).await?;
+    }
+    let through = all.get(..=boundary).context("through the migration")?;
+    let ran = run(&db, through).await?;
+    assert_eq!(ran, ["AddPerServiceRequests1798300000000"], "only it ran");
+    // The rows are read with the latest columns.
+    let rest = run(&db, &all).await?;
+    assert_eq!(rest, ["AddRequestTargets1798400000000"], "one more");
+    let request = db.request_by_id(3).await?.context("the request")?;
+    assert!(!request.is_service_request, "not a service request");
+    assert_eq!(request.request_group, None, "nor made with another");
+    assert_eq!(
+        (
+            request.episode_selection_type.as_deref(),
+            request.watch_ahead_count,
+            request.ongoing_episode_request_key.as_deref(),
+            request.tv_quota_units,
+            request.ignore_quota,
+            request.metadata_language_id,
+            request.server_id,
+            request.is4k,
+        ),
+        (
+            Some("watchAhead"),
+            Some(4),
+            Some("1399:4k"),
+            2,
+            true,
+            Some(9),
+            Some(1),
+            true
+        ),
+        "every other column as it was"
+    );
+    assert_eq!(request.episodes.len(), 1, "with its episode");
+    let rows = db
+        .scalar(r#"SELECT COUNT(*) FROM "media_service_status""#, &[])
+        .await?;
+    assert_eq!(rows, 0, "no status rows");
     std::fs::remove_dir_all(&dir).context("cleaning up")?;
     Ok(())
 }

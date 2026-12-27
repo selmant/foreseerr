@@ -224,6 +224,12 @@
     },
     {
       "type": "index",
+      "name": "IDX_media_request_requestGroup",
+      "tbl_name": "media_request",
+      "sql": "CREATE INDEX \"IDX_media_request_requestGroup\" ON \"media_request\" (\"requestGroup\")"
+    },
+    {
+      "type": "index",
       "name": "IDX_release_date_change_occurrence",
       "tbl_name": "release_date_change",
       "sql": "CREATE INDEX \"IDX_release_date_change_occurrence\" ON \"release_date_change\" (\"occurrenceId\")"
@@ -299,6 +305,12 @@
       "name": "UQ_ai_connection_server",
       "tbl_name": "ai_connection",
       "sql": "CREATE UNIQUE INDEX \"UQ_ai_connection_server\" ON \"ai_connection\" ((1)) WHERE \"userId\" IS NULL"
+    },
+    {
+      "type": "index",
+      "name": "UQ_media_service_status",
+      "tbl_name": "media_service_status",
+      "sql": "CREATE UNIQUE INDEX \"UQ_media_service_status\" ON \"media_service_status\" (\"mediaId\", \"serviceId\")"
     },
     {
       "type": "index",
@@ -436,7 +448,13 @@
       "type": "table",
       "name": "media_request",
       "tbl_name": "media_request",
-      "sql": "CREATE TABLE \"media_request\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"status\" integer NOT NULL, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"type\" varchar NOT NULL, \"mediaId\" integer, \"requestedById\" integer, \"modifiedById\" integer, \"is4k\" boolean NOT NULL DEFAULT (0), \"serverId\" integer, \"profileId\" integer, \"rootFolder\" varchar, \"languageProfileId\" integer, \"tags\" text, \"isAutoRequest\" boolean NOT NULL DEFAULT (0), \"ignoreQuota\" boolean NOT NULL DEFAULT (0), \"episodeSelectionType\" varchar, \"episodeStartTvdbId\" integer, \"episodeEndTvdbId\" integer, \"tvQuotaUnits\" integer NOT NULL DEFAULT (0), \"ongoingEpisodeRequestKey\" varchar, \"watchAheadCount\" integer, \"watchAheadInactiveAt\" datetime, \"metadataLanguageId\" integer, CONSTRAINT \"FK_a1aa713f41c99e9d10c48da75a0\" FOREIGN KEY (\"mediaId\") REFERENCES \"media\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"FK_6997bee94720f1ecb7f31137095\" FOREIGN KEY (\"requestedById\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"FK_f4fc4efa14c3ba2b29c4525fa15\" FOREIGN KEY (\"modifiedById\") REFERENCES \"user\" (\"id\") ON DELETE SET NULL ON UPDATE NO ACTION)"
+      "sql": "CREATE TABLE \"media_request\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"status\" integer NOT NULL, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"type\" varchar NOT NULL, \"mediaId\" integer, \"requestedById\" integer, \"modifiedById\" integer, \"is4k\" boolean NOT NULL DEFAULT (0), \"serverId\" integer, \"profileId\" integer, \"rootFolder\" varchar, \"languageProfileId\" integer, \"tags\" text, \"isAutoRequest\" boolean NOT NULL DEFAULT (0), \"ignoreQuota\" boolean NOT NULL DEFAULT (0), \"episodeSelectionType\" varchar, \"episodeStartTvdbId\" integer, \"episodeEndTvdbId\" integer, \"tvQuotaUnits\" integer NOT NULL DEFAULT (0), \"ongoingEpisodeRequestKey\" varchar, \"watchAheadCount\" integer, \"watchAheadInactiveAt\" datetime, \"metadataLanguageId\" integer, \"isServiceRequest\" boolean NOT NULL DEFAULT (0), \"requestGroup\" varchar, CONSTRAINT \"FK_a1aa713f41c99e9d10c48da75a0\" FOREIGN KEY (\"mediaId\") REFERENCES \"media\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"FK_6997bee94720f1ecb7f31137095\" FOREIGN KEY (\"requestedById\") REFERENCES \"user\" (\"id\") ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"FK_f4fc4efa14c3ba2b29c4525fa15\" FOREIGN KEY (\"modifiedById\") REFERENCES \"user\" (\"id\") ON DELETE SET NULL ON UPDATE NO ACTION)"
+    },
+    {
+      "type": "table",
+      "name": "media_service_status",
+      "tbl_name": "media_service_status",
+      "sql": "CREATE TABLE \"media_service_status\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"serviceId\" integer NOT NULL, \"status\" integer NOT NULL DEFAULT (1), \"externalServiceId\" integer, \"externalServiceSlug\" varchar, \"seasonStatuses\" text, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"mediaId\" integer NOT NULL, CONSTRAINT \"FK_media_service_status_media\" FOREIGN KEY (\"mediaId\") REFERENCES \"media\" (\"id\") ON DELETE CASCADE)"
     },
     {
       "type": "table",
@@ -508,7 +526,7 @@
       "type": "table",
       "name": "user",
       "tbl_name": "user",
-      "sql": "CREATE TABLE \"user\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"email\" varchar NOT NULL, \"username\" varchar, \"plexId\" integer, \"plexToken\" varchar, \"permissions\" integer NOT NULL DEFAULT (0), \"avatar\" varchar NOT NULL, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"password\" varchar, \"userType\" integer NOT NULL DEFAULT (1), \"plexUsername\" varchar, \"resetPasswordGuid\" varchar, \"recoveryLinkExpirationDate\" datetime, \"movieQuotaLimit\" integer, \"movieQuotaDays\" integer, \"tvQuotaLimit\" integer, \"tvQuotaDays\" integer, \"jellyfinUsername\" varchar, \"jellyfinAuthToken\" varchar, \"jellyfinUserId\" varchar, \"jellyfinDeviceId\" varchar, \"avatarETag\" varchar, \"avatarVersion\" varchar, CONSTRAINT \"UQ_e12875dfb3b1d92d7d7c5377e22\" UNIQUE (\"email\"))"
+      "sql": "CREATE TABLE \"user\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"email\" varchar NOT NULL, \"username\" varchar, \"plexId\" integer, \"plexToken\" varchar, \"permissions\" integer NOT NULL DEFAULT (0), \"avatar\" varchar NOT NULL, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"password\" varchar, \"userType\" integer NOT NULL DEFAULT (1), \"plexUsername\" varchar, \"resetPasswordGuid\" varchar, \"recoveryLinkExpirationDate\" datetime, \"movieQuotaLimit\" integer, \"movieQuotaDays\" integer, \"tvQuotaLimit\" integer, \"tvQuotaDays\" integer, \"jellyfinUsername\" varchar, \"jellyfinAuthToken\" varchar, \"jellyfinUserId\" varchar, \"jellyfinDeviceId\" varchar, \"avatarETag\" varchar, \"avatarVersion\" varchar, \"requestTargets\" text, CONSTRAINT \"UQ_e12875dfb3b1d92d7d7c5377e22\" UNIQUE (\"email\"))"
     },
     {
       "type": "table",
@@ -1014,6 +1032,16 @@
       "id": 97,
       "timestamp": 1794666022028,
       "name": "AddMediaPlexRatingKeys1794666022028"
+    },
+    {
+      "id": 98,
+      "timestamp": 1798300000000,
+      "name": "AddPerServiceRequests1798300000000"
+    },
+    {
+      "id": 99,
+      "timestamp": 1798400000000,
+      "name": "AddRequestTargets1798400000000"
     }
   ]
 }
