@@ -1,7 +1,7 @@
 import Header from '@app/components/Common/Header';
 import ListView from '@app/components/Common/ListView';
 import PageTitle from '@app/components/Common/PageTitle';
-import useDiscover, { encodeURIExtraParams } from '@app/hooks/useDiscover';
+import useDiscover from '@app/hooks/useDiscover';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
@@ -30,7 +30,7 @@ const DiscoverTvKeyword = () => {
   } = useDiscover<TvResult, { keywords: TmdbKeyword[] }>(
     `/api/v1/discover/tv`,
     {
-      keywords: encodeURIExtraParams(query.keywords as string),
+      keywords: query.keywords as string,
     }
   );
 

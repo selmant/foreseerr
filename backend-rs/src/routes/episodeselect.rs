@@ -419,11 +419,8 @@ pub(super) fn uncovered(
 }
 
 /// The active requests of one quality (`status` neither declined nor
-/// completed); none when `is4k` was undefined.
-pub(super) fn active(requests: &[RequestRow], four_k: Option<bool>) -> Vec<&RequestRow> {
-    let Some(four_k) = four_k else {
-        return Vec::new();
-    };
+/// completed).
+pub(super) fn active(requests: &[RequestRow], four_k: bool) -> Vec<&RequestRow> {
     requests
         .iter()
         .filter(|r| r.is4k == four_k && r.status != DECLINED && r.status != COMPLETED)

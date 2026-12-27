@@ -563,6 +563,7 @@ impl Anilist {
         let mut req = self
             .client
             .post(GRAPHQL_URL)
+            .timeout(crate::outbound::METADATA_TIMEOUT)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
             .body(body.to_owned());

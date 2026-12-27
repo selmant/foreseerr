@@ -1,4 +1,3 @@
-import { parseAiSlider, editAiSliderPrompt } from '@shared/lib/aiSlider';
 import Button from '@app/components/Common/Button';
 import Tooltip from '@app/components/Common/Tooltip';
 import MdblistListSlider from '@app/components/Discover/MdblistListSlider';
@@ -6,19 +5,20 @@ import TraktListSlider from '@app/components/Discover/TraktListSlider';
 import { sliderTitles } from '@app/components/Discover/constants';
 import MediaSlider from '@app/components/MediaSlider';
 import { WatchProviderSelector } from '@app/components/Selector';
+import {
+  loadCompanyOptions,
+  loadKeywordOptions,
+} from '@app/components/Selector/tmdbSearchOptions';
 import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import defineMessages from '@app/utils/defineMessages';
-import type {
-  TmdbCompanySearchResponse,
-  TmdbGenre,
-  TmdbKeywordSearchResponse,
-} from '@shared/api/themoviedb/interfaces';
+import type { TmdbGenre } from '@shared/api/themoviedb/interfaces';
 import { DiscoverSliderType } from '@shared/constants/discover';
 import type DiscoverSlider from '@shared/entity/DiscoverSlider';
 import type { GenreSliderItem } from '@shared/interfaces/api/discoverInterfaces';
+import { editAiSliderPrompt, parseAiSlider } from '@shared/lib/aiSlider';
 import type { Keyword, ProductionCompany } from '@shared/models/common';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
@@ -303,42 +303,6 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
     }),
   });
 
-  const loadKeywordOptions = async (inputValue: string) => {
-    const results = await axios.get<TmdbKeywordSearchResponse>(
-      '/api/v1/search/keyword',
-      {
-        params: {
-          query: encodeURIExtraParams(inputValue),
-        },
-      }
-    );
-
-    return results.data.results.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
-  };
-
-  const loadCompanyOptions = async (inputValue: string) => {
-    if (inputValue === '') {
-      return [];
-    }
-
-    const results = await axios.get<TmdbCompanySearchResponse>(
-      '/api/v1/search/company',
-      {
-        params: {
-          query: encodeURIExtraParams(inputValue),
-        },
-      }
-    );
-
-    return results.data.results.map((result) => ({
-      label: result.name,
-      value: result.id,
-    }));
-  };
-
   const loadMovieGenreOptions = async () => {
     const results = await axios.get<GenreSliderItem[]>(
       '/api/v1/discover/genreslider/movie'
@@ -384,8 +348,7 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
     if (input.length >= 2 && !looksLikeTraktListReference(input)) {
       try {
         const { data } = await axios.get<{ results: TraktListOption[] }>(
-          '/api/v1/discover/trakt/lists/search',
-          { params: { query: input } }
+          `/api/v1/discover/trakt/lists/search?query=${encodeURIExtraParams(input)}`
         );
 
         for (const list of data.results) {
@@ -462,8 +425,7 @@ const CreateSlider = ({ onCreate, slider }: CreateSliderProps) => {
     ) {
       try {
         const { data } = await axios.get<{ results: MdblistListOption[] }>(
-          '/api/v1/discover/mdblist/lists/search',
-          { params: { query: input } }
+          `/api/v1/discover/mdblist/lists/search?query=${encodeURIExtraParams(input)}`
         );
 
         for (const list of data.results) {

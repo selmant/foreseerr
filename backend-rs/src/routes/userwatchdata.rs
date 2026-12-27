@@ -242,13 +242,14 @@ fn keys(history: &[Value], media_type: &str, field: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A rating key as a query parameter, or why it can't be bound as Node
-/// binds it.
+/// A rating key as a query parameter, or why it can't be bound. Tautulli
+/// sends numbers; the columns are text, which Postgres doesn't compare with
+/// an integer.
 fn bind(key: &Value) -> Result<Bind, Stop> {
     match key {
         Value::Number(n) => n
             .as_i64()
-            .map(Bind::Int)
+            .map(|key| Bind::Text(key.to_string()))
             .ok_or_else(|| Stop::Unported(String::from("a fractional rating key"))),
         Value::String(s) => Ok(Bind::Text(s.clone())),
         Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => Err(Stop::Unported(
@@ -355,7 +356,18 @@ fn parse_int(text: &str) -> Option<f64> {
 mod tests {
     use serde_json::json;
 
-    use super::{first_play, parse_int, same_play};
+    use super::{bind, first_play, parse_int, same_play};
+    use crate::db::Bind;
+
+    #[test]
+    fn rating_keys_are_bound_as_text() {
+        for key in [json!(12345), json!("12345")] {
+            assert!(
+                matches!(bind(&key), Ok(Bind::Text(text)) if text == "12345"),
+                "{key} against a varchar column"
+            );
+        }
+    }
 
     #[test]
     fn dedupes_like_uniq_with() {

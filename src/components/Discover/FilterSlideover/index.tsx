@@ -628,10 +628,7 @@ const FilterSlideover = ({
               label={intl.formatMessage(messages.includeNoRating)}
               checked={currentFilters.includeNoRating !== 'false'}
               onChange={(checked) =>
-                updateQueryParams(
-                  'includeNoRating',
-                  checked ? undefined : 'false'
-                )
+                updateQueryParams('includeNoRating', checked ? 'true' : 'false')
               }
             />
           </>

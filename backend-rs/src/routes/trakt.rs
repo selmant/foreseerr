@@ -103,6 +103,18 @@ const LIST: [Param; 6] = [
     ("status", Kind::Str),
 ];
 
+/// The rating filters only `MDBList` can answer here. Without its key they
+/// would find every title unrated; Rotten Tomatoes is still asked directly
+/// and Trakt sends its own rating.
+const MDBLIST_ONLY_FILTERS: [&str; 6] = [
+    "imdbRatingGte",
+    "imdbRatingLte",
+    "imdbVotesGte",
+    "imdbVotesLte",
+    "metacriticGte",
+    "metacriticLte",
+];
+
 const SEARCH: [Param; 1] = [("query", Kind::Str)];
 
 /// `TraktBrowseMediaType`.
@@ -199,7 +211,11 @@ async fn start(
         .settings
         .as_ref()
         .and_then(|s| s.discover_filter_defaults.as_deref());
-    let query = query.with_filter_defaults(stored);
+    let mut query = query.with_filter_defaults(stored);
+    let configured = !ctx.settings.str("/mdblist/apiKey").trim().is_empty();
+    if !configured {
+        query = query.without(&MDBLIST_ONLY_FILTERS);
+    }
     if items {
         if enrich_results_with_ratings(ctx, Vec::new(), Some(&query), true)
             .await
@@ -208,7 +224,6 @@ async fn start(
             return Err(String::from("MDBList enrichment isn't available here").into());
         }
         let f = BrowseFilters::parse(&query);
-        let configured = !ctx.settings.str("/mdblist/apiKey").trim().is_empty();
         if configured
             && f.any()
             && f.needs_mdblist()
@@ -223,12 +238,8 @@ async fn start(
     })
 }
 
-fn item_defaults() -> [(&'static str, Value); 3] {
-    [
-        ("page", Value::from(1)),
-        ("type", Value::from("all")),
-        ("includeNoRating", Value::Bool(true)),
-    ]
+fn item_defaults() -> [(&'static str, Value); 2] {
+    [("page", Value::from(1)), ("type", Value::from("all"))]
 }
 
 /// `createTraktUserClient(userId)`: a direct Trakt link, or the Better
@@ -684,13 +695,7 @@ fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     const FALLBACK: &str = "Unable to retrieve Trakt recommendations.";
     Box::pin(async move {
         let params: [&[Param]; 5] = [&PAGE_TYPE, &RECS, &BROWSE, &RATING_PARAMS, &TAIL];
-        let defaults = [
-            ("page", Value::from(1)),
-            ("type", Value::from("all")),
-            ("ignoreCollected", Value::Bool(false)),
-            ("ignoreWatchlisted", Value::Bool(false)),
-            ("includeNoRating", Value::Bool(true)),
-        ];
+        let defaults = [("page", Value::from(1)), ("type", Value::from("all"))];
         let start = match start(ctx, &params, &defaults, true).await {
             Ok(start) => start,
             Err(why) => return Outcome::forward(why),
@@ -1056,6 +1061,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    use crate::routes::testkit::Kit;
+
     #[test]
     fn maps_items_like_node() {
         let items = vec![
@@ -1109,5 +1116,87 @@ mod tests {
                 .unwrap_or_default(),
         );
         assert_eq!(extended_for(&rated), "full", "rating filter");
+    }
+
+    /// The TMDB ids on Trakt's trending movies for a user with these saved
+    /// filters, without an `MDBList` key and with nothing else to ask.
+    async fn trending_with(tag: &str, saved: Value) -> anyhow::Result<Vec<i64>> {
+        let scratch = crate::dbtx::scratch::sqlite(tag).await?;
+        scratch
+            .db
+            .execute(
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                &[],
+            )
+            .await?;
+        scratch
+            .db
+            .execute(
+                r#"INSERT INTO "user_settings" ("id", "locale", "userId", "discoverFilterDefaults") VALUES (1, '', 1, ?1)"#,
+                &[Bind::Text(saved.to_string())],
+            )
+            .await?;
+        let settings = json!({"main": {"locale": "en"}, "trakt": {"clientId": "trending-test"}});
+        let kit = Kit::new(tag, scratch.db.clone(), settings)?.offline()?;
+        for extended in ["min", "full"] {
+            let movie = |id: i64, title: &str, rating: f64| {
+                let mut movie = json!({"title": title, "year": 2001, "ids": {"trakt": id, "slug": title, "tmdb": id}});
+                if let Some(movie) = movie.as_object_mut().filter(|_| extended == "full") {
+                    movie.insert(String::from("rating"), json!(rating));
+                }
+                json!({"watchers": 1, "movie": movie})
+            };
+            crate::trakt::cache_set(
+                format!(
+                    r#"https://api.trakt.tv/movies/trending{{"limit":20,"page":1,"extended":"{extended}","headers":{{"x-trakt-cache-scope":"public"}}}}"#
+                ),
+                json!([
+                    movie(9_320_001, "Vexilq Good", 8.0),
+                    movie(9_320_002, "Vexilq Bad", 5.0),
+                ]),
+                60,
+            );
+        }
+        for (title, score) in [("Vexilq Good", 90), ("Vexilq Bad", 20)] {
+            crate::ratings::remember_movie_for_tests(
+                title,
+                &json!([{"title": title, "releaseYear": 2001, "vanity": "v", "rottenTomatoes": {"criticsScore": score, "audienceScore": score}}]),
+                None,
+            );
+        }
+        let uri = "/api/v1/discover/trakt/trending?type=movie";
+        let (status, json) = kit
+            .call(trending, (Method::GET, uri), Some((1, 2)), None)
+            .await?;
+        anyhow::ensure!(status == 200, "{status}: {json}");
+        Ok(json
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("tmdbId").and_then(Value::as_i64))
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn rating_filters_without_an_mdblist_key() -> anyhow::Result<()> {
+        let saved = json!({"imdbRatingGte": "7", "imdbVotesGte": "100", "metacriticGte": "60", "includeNoRating": false});
+        assert_eq!(
+            trending_with("trakt-imdb-filter", saved).await?,
+            vec![9_320_001, 9_320_002],
+            "nothing to check these with, so nothing is dropped"
+        );
+        for (tag, key, limit) in [
+            ("trakt-own-filter", "traktRatingGte", "7"),
+            ("trakt-rt-filter", "rtCriticsGte", "60"),
+        ] {
+            let saved = json!({key: limit, "includeNoRating": false});
+            assert_eq!(
+                trending_with(tag, saved).await?,
+                vec![9_320_001],
+                "{key} needs no MDBList"
+            );
+        }
+        Ok(())
     }
 }

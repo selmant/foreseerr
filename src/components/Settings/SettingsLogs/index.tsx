@@ -7,6 +7,7 @@ import Table from '@app/components/Common/Table';
 import Tooltip from '@app/components/Common/Tooltip';
 import { Transition } from '@app/components/Common/Transition';
 import useDebouncedState from '@app/hooks/useDebouncedState';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import useToasts from '@app/hooks/useToasts';
 import { useUpdateQueryParams } from '@app/hooks/useUpdateQueryParams';
@@ -85,7 +86,9 @@ const SettingsLogs = () => {
     `/api/v1/settings/logs?take=${currentPageSize}&skip=${
       pageIndex * currentPageSize
     }&filter=${currentFilter}${
-      debouncedSearchFilter ? `&search=${debouncedSearchFilter}` : ''
+      debouncedSearchFilter
+        ? `&search=${encodeURIExtraParams(debouncedSearchFilter)}`
+        : ''
     }`,
     {
       refreshInterval: refreshInterval,

@@ -12,8 +12,8 @@ use axum::http::Method;
 use serde_json::{Map, Value};
 
 use super::draft::{
-    body_object, current_user, downloads_for, fail_on_err, forward_on_err, known_keys, opt_text,
-    user_json, Draft, RETURNING_ID,
+    body_object, current_user, downloads_for, fail_on_err, forward_on_err, opt_text, user_json,
+    Draft, RETURNING_ID,
 };
 use super::{Outcome, Ready, Table};
 use crate::db::{Bind, IssueRow, MediaRow};
@@ -128,7 +128,8 @@ fn loaded_json(ctx: &Ready<'_>, l: &Loaded) -> Result<Map<String, Value>, String
     Ok(out)
 }
 
-/// The issue's own body fields as the spec and handler read them.
+/// The issue's own body fields as the spec and handler read them; other
+/// keys are ignored.
 struct NewIssue {
     issue_type: i64,
     message: String,
@@ -139,19 +140,8 @@ struct NewIssue {
 }
 
 fn new_issue(ctx: &Ready<'_>) -> Result<NewIssue, super::Fallback> {
-    use super::params::body_int;
+    use super::params::{body_int, body_int_or_text};
     let body = body_object(ctx)?;
-    known_keys(
-        body,
-        &[
-            "issueType",
-            "message",
-            "mediaId",
-            "userId",
-            "problemSeason",
-            "problemEpisode",
-        ],
-    )?;
     let user_id = match body.get("userId") {
         None | Some(Value::Null) => None,
         Some(_) => body_int(body, "userId")?,
@@ -162,8 +152,8 @@ fn new_issue(ctx: &Ready<'_>) -> Result<NewIssue, super::Fallback> {
         message: opt_text(body, "message")?.ok_or_else(|| required("message"))?,
         media_id: body_int(body, "mediaId")?.ok_or_else(|| required("mediaId"))?,
         user_id,
-        problem_season: body_int(body, "problemSeason")?,
-        problem_episode: body_int(body, "problemEpisode")?,
+        problem_season: body_int_or_text(body, "problemSeason")?,
+        problem_episode: body_int_or_text(body, "problemEpisode")?,
     })
 }
 
@@ -301,7 +291,6 @@ async fn comment(ctx: &Ready<'_>) -> Outcome {
     let user = forward_on_err!(ctx.authenticated(MANAGE_ISSUES | CREATE_ISSUES));
     let id = forward_on_err!(ctx.path_id(1));
     let body = forward_on_err!(body_object(ctx));
-    forward_on_err!(known_keys(body, &["message"]));
     let Some(message) = forward_on_err!(opt_text(body, "message")) else {
         return Outcome::forward(String::from("message is required by the validator"));
     };
@@ -708,5 +697,62 @@ mod tests {
         assert_eq!(type_prefix(1), "Video ", "video");
         assert_eq!(type_prefix(OTHER), "", "other has none");
         assert_eq!(type_prefix(9), "undefined ", "an unknown type");
+    }
+
+    #[tokio::test]
+    async fn keys_an_issue_does_not_know_are_ignored() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+        use serde_json::json;
+
+        let scratch = scratch::sqlite("issuewrite-keys").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 9320001, 5)"#,
+            ],
+        )
+        .await?;
+        crate::tmdb::remember_title_for_tests(
+            "movie",
+            9_320_001,
+            "en",
+            json!({"id": 9_320_001, "title": "M"}),
+        );
+        let kit = crate::routes::testkit::Kit::new("issue-keys", db.clone(), json!({}))?;
+        let user = Some((1, 2));
+        let (status, _) = kit
+            .call(
+                create,
+                (Method::POST, "/api/v1/issue"),
+                user,
+                Some(json!({
+                    "issueType": 1, "message": "No sound", "mediaId": 1, "status": RESOLVED,
+                    "is4k": false,
+                })),
+            )
+            .await?;
+        assert_eq!(status, 201, "created");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "status" FROM "issue""#).await?,
+            [OPEN],
+            "open whatever the body says"
+        );
+        let (status, _) = kit
+            .call(
+                action,
+                (Method::POST, "/api/v1/issue/1/comment"),
+                user,
+                Some(json!({"message": "Still none", "userId": 7})),
+            )
+            .await?;
+        assert_eq!(status, 200, "commented");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "userId" FROM "issue_comment" ORDER BY "id""#).await?,
+            [1, 1],
+            "by the signed-in user"
+        );
+        Ok(())
     }
 }

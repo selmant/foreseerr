@@ -1083,6 +1083,51 @@ mod tests {
         );
     }
 
+    /// Movies stored as timed entries become all-day without a date
+    /// change; a real move is still one.
+    #[tokio::test]
+    async fn becoming_all_day_is_no_date_change() -> Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("release-all-day").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "release_occurrence" ("source", "sourceServerId", "sourceItemId", "mediaType", "title", "dateType", "startsAt", "allDay", "firstSeenAt", "lastSeenAt") VALUES ('radarr', 0, 7, 'movie', 'Movie', 'digital', '2026-09-01 00:00:00.000', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"#,
+            ],
+        )
+        .await?;
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        for (date, changes) in [("2026-09-01T00:00:00Z", 0), ("2026-09-02T00:00:00Z", 1)] {
+            let movie = serde_json::json!({
+                "id": 7, "tmdbId": 4, "title": "Movie", "monitored": true, "digitalRelease": date
+            });
+            let occurrences = super::super::release_calendar::normalize_radarr_movie(
+                &movie,
+                &serde_json::json!({"id": 0}),
+            );
+            let start = occurrences.first().map_or(0, |o| o.starts_at) - DAY_MS;
+            let input = Reconcile {
+                source: "radarr",
+                server_id: 0,
+                occurrences: &occurrences,
+                start,
+                end: start + 3 * DAY_MS,
+                initial_backfill: false,
+                lease: None,
+            };
+            let events = reconcile(&state, input, &mut SyncResult::default()).await?;
+            assert_eq!(events.date_changes.len(), changes, "{date}");
+            assert_eq!(
+                scratch::ints(db, r#"SELECT "allDay" FROM "release_occurrence""#).await?,
+                [1],
+                "{date}: all-day"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn primary_movie_dates() {
         let raw = r#"{"inCinemas":"2026-08-01","digitalRelease":"2026-09-01"}"#;

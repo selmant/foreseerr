@@ -6,6 +6,7 @@ import {
   loadCompanyOptions,
   loadKeywordOptions,
 } from '@app/components/Selector/tmdbSearchOptions';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useSettings from '@app/hooks/useSettings';
 import defineMessages from '@app/utils/defineMessages';
 import { ArrowDownIcon, ArrowUpIcon } from '@heroicons/react/20/solid';
@@ -624,7 +625,7 @@ export const UserSelector = ({
 
   const loadUserOptions = async (inputValue: string) => {
     const res = await axios.get(
-      `/api/v1/user${inputValue ? `?q=${encodeURIComponent(inputValue)}` : ''}`
+      `/api/v1/user${inputValue ? `?q=${encodeURIExtraParams(inputValue)}` : ''}`
     );
     const results: UserResultsResponse = res.data;
 
