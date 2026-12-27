@@ -232,23 +232,17 @@ impl Lc {
         self.state.sends.replaced(e.row.id) != e.replaced
     }
 
-    /// Whether a request for a labelled server's copy was deleted, or declined
-    /// as deleting that server does with its open ones, since `e` was loaded;
-    /// `e` is declined then too. Called under [`REQUEST_LOCK`], which the deletion
-    /// holds, so that the answer still counts for what is written next.
+    /// Under `REQUEST_LOCK`, stop stale sends and return the actual terminal
+    /// snapshot so later approval hooks cannot decline completed children.
     async fn closed(&self, e: &mut Entity) -> Result<bool> {
         if !matches!(e.row.slot(), Slot::Service(_)) {
             return Ok(false);
         }
-        let open = self
-            .state
-            .db
-            .scalar(
-                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" NOT IN (?2, ?3)"#,
-                &[Bind::Int(e.row.id), Bind::Int(DECLINED), Bind::Int(COMPLETED)],
-            )
-            .await?;
-        if open > 0 {
+        if let Some(row) = self.state.db.request_by_id(e.row.id).await? {
+            if matches!(row.status, DECLINED | COMPLETED) {
+                e.row = row;
+                return Ok(true);
+            }
             if let Slot::Service(id) = e.row.slot() {
                 let key = serviceslot::retirement_key(&e.row.request_type, id);
                 if self.state.settings.current().await?.data().get(&key) == Some(&Value::Bool(true))
@@ -372,9 +366,10 @@ impl Lc {
     /// title's status in line, and tell when a request was completed.
     async fn carry_out(&self, e: &mut Entity) {
         // A request completed on the way was notified by that save.
-        let mut notified = false;
+        // A concurrent scan owns its completion notification too.
+        let mut notified = e.row.status == APPROVED && matches!(e.row.slot(), Slot::Service(_));
         match self.send_to_radarr(e).await {
-            Ok(completed) => notified = completed,
+            Ok(completed) => notified |= completed,
             Err(err) => {
                 tracing::error!("Error while sending to *arr in afterUpdate subscriber: {err:#}");
             }
@@ -1006,7 +1001,9 @@ impl Lc {
         }
         let tmdb_id = e.media.as_ref().map_or(media.tmdb_id, |m| m.tmdb_id);
         let movie = self.state.tmdb.movie(tmdb_id, &self.main_locale()).await?;
-        let timeout = crate::servarr::api_timeout(&self.settings);
+        let timeout = crate::servarr::api_timeout(&self.settings).or_else(|| {
+            matches!(e.row.slot(), Slot::Service(_)).then(|| std::time::Duration::from_mins(1))
+        });
         let arr = Arr {
             client: &self.state.servarr,
             server: &server,
@@ -1280,7 +1277,9 @@ impl Lc {
                 tags = request_tags;
             }
         }
-        let timeout = crate::servarr::api_timeout(&self.settings);
+        let timeout = crate::servarr::api_timeout(&self.settings).or_else(|| {
+            matches!(e.row.slot(), Slot::Service(_)).then(|| std::time::Duration::from_mins(1))
+        });
         let arr = Arr {
             client: &self.state.servarr,
             server: &server,
@@ -1709,16 +1708,24 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
     let column = if four { "status4k" } else { "status" };
     let current = media.status_in(slot);
     let cascades = media.media_type == "tv" && matches!(e.row.status, DECLINED | APPROVED);
-    let stored = if cascades {
+    let mut stored = if cascades || (!shared && e.row.status == APPROVED) {
         db.request_by_id(e.row.id).await?
     } else {
         None
     };
-    if !shared && e.row.status == APPROVED && stored.as_ref().is_some_and(|s| s.status == DECLINED)
-    {
-        // Its server was deleted before it was sent there, and this request
-        // closed with it.
-        return Ok(());
+    // A scan can also complete after the last send check, before this lock.
+    if !shared && e.row.status == APPROVED {
+        match stored.as_ref() {
+            None => return Ok(()),
+            Some(row) if matches!(row.status, DECLINED | COMPLETED) => {
+                e.row = row.clone();
+                return Ok(());
+            }
+            Some(_) => {}
+        }
+        if !cascades {
+            stored = None;
+        }
     }
     let mut tx = Tx::begin(db).await?;
     let exec = &mut Exec::Tx(&mut tx);
@@ -2857,6 +2864,52 @@ mod tests {
             ints(db, seasons).await?,
             [PENDING, DECLINED],
             "only the service request's season was saved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_completing_before_approval_hooks_keeps_its_seasons() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-service-completed").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        let mut e = Entity {
+            row: db.request_by_id(2).await?.context("the request")?,
+            media: None,
+            requested_by: None,
+            modified_by: None,
+            replaced: 0,
+        };
+        e.row.status = APPROVED;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media_request" SET "status"=5 WHERE "id"=2"#,
+                r#"UPDATE "season_request" SET "status"=5 WHERE "requestId"=2"#,
+            ],
+        )
+        .await?;
+        let (lc, dir) = hooks(db, "completed-before-send", serde_json::json!({}))?;
+        let mut before_send = e.clone();
+        assert!(lc.closed_by_now(&mut before_send).await?);
+        assert_eq!(before_send.row.status, COMPLETED);
+        assert!(before_send
+            .row
+            .seasons
+            .iter()
+            .any(|s| s.status == COMPLETED));
+        std::fs::remove_dir_all(dir)?;
+        update_parent_status(db, &mut e).await?;
+        assert_eq!(e.row.status, COMPLETED);
+        assert!(e.row.seasons.iter().any(|s| s.status == COMPLETED));
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "status" FROM "season_request" WHERE "requestId"=2"#
+            )
+            .await?,
+            [COMPLETED]
         );
         Ok(())
     }

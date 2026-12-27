@@ -13482,10 +13482,9 @@ paths:
             server manages one of the files too (the same name and size), or a
             server that has to be asked about that can't be reached. Without
             `serviceId` this looks at the servers with a `buttonLabel` alone,
-            and also refuses while one keeps the title in the same folder; if
-            one has the title elsewhere, only the copy's own files are
-            deleted, not its folder. The
-            message names the server
+            and also refuses while one keeps the title in the same folder.
+            Whenever a named server is configured, deletion preserves the
+            folder even if that server does not currently list the title.
   /servarr/interventions:
     get:
       x-foreseerr: true

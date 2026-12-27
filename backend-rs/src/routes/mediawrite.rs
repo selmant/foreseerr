@@ -450,7 +450,7 @@ impl<'a> Removal<'a> {
     }
 
     /// Why the `title` of `server` can't be deleted beside the copies the
-    /// `others` have; otherwise whether all of them said they have none.
+    /// `others` have.
     ///
     /// `same_folder` refuses for a server that keeps it in the same folder
     /// too.
@@ -460,9 +460,8 @@ impl<'a> Removal<'a> {
         title: &ArrTitle,
         others: &[&'a Value],
         same_folder: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let name = name_of(server);
-        let mut alone = true;
         for &other in others {
             let other_name = name_of(other);
             let copy = match self.on(other).await {
@@ -476,7 +475,6 @@ impl<'a> Removal<'a> {
                     return Err(unanswered(other_name));
                 }
             };
-            alone = false;
             let shared = title
                 .files
                 .iter()
@@ -491,7 +489,7 @@ impl<'a> Removal<'a> {
                 return Err(format!("{other_name} keeps this title in the same folder as {name}, so removing it from {name} would delete that server's files too. Nothing was deleted. Give the two servers separate root folders first."));
             }
         }
-        Ok(alone)
+        Ok(())
     }
 }
 
@@ -601,7 +599,7 @@ fn section_servers<'a>(ctx: &'a Ready<'_>, media: &MediaRow) -> &'a [Value] {
 
 /// What the labelled servers mean for removing the default or 4K copy.
 enum Beside {
-    /// None has the title: the copy goes as ever, with its whole folder.
+    /// No labelled server is configured.
     Alone,
     /// One has it, or may: the copy's own files are gone, and it with them.
     Removed,
@@ -612,7 +610,7 @@ enum Beside {
 /// Remove the default or 4K copy from `server` beside the labelled servers.
 /// Without one nothing is asked.
 ///
-/// Its folder stays when one of them has the title: two servers can see one
+/// Its folder always stays when a labelled server is configured: two servers can see one
 /// folder under different paths, so their paths can't rule out that the
 /// other's files are in there.
 async fn remove_beside(
@@ -630,15 +628,14 @@ async fn remove_beside(
     let removal = Removal::new(ctx, media).await?;
     let title = match removal.on(server).await {
         Ok(Some(title)) => title,
-        Ok(None) => return Ok(Beside::Alone),
+        Ok(None) => return Ok(Beside::Removed),
         Err(why) => {
             tracing::error!("Asking {} failed: {why}", name_of(server));
             return Ok(Beside::Refused(unanswered(name_of(server))));
         }
     };
     match removal.beside(server, &title, &labelled, true).await {
-        Ok(true) => Ok(Beside::Alone),
-        Ok(false) => delete_copy(&removal, server, &title)
+        Ok(()) => delete_copy(&removal, server, &title)
             .await
             .map(|()| Beside::Removed)
             .map_err(|e| e.message()),
@@ -662,6 +659,27 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         };
         if let Some(server) = service {
             return delete_labelled(ctx, media, server).await;
+        }
+        // Drain local named deliveries before checking peer ownership. Lock
+        // in ID order so concurrent default and 4K removals cannot deadlock.
+        let ids: std::collections::BTreeSet<_> = section_servers(ctx, &media)
+            .iter()
+            .filter(|s| opted_in(s))
+            .filter_map(|s| s.get("id")?.as_i64())
+            .collect();
+        let mut guards = Vec::new();
+        for id in ids {
+            guards.push(serviceslot::write_guard(&media.media_type, id).await);
+        }
+        let Ok(settings) = ctx.state.settings.current().await else {
+            return ctx.error(500, "Failed to check current servers");
+        };
+        let fresh = Ready {
+            settings,
+            ..ctx.clone()
+        };
+        if section_servers(&fresh, &media) != section_servers(ctx, &media) {
+            return ctx.error(409, "Servers changed during removal. Try again.");
         }
         let movie = media.media_type == "movie";
         let Some(server) = file_server(&ctx.settings, &media, is4k) else {
@@ -697,6 +715,7 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(Beside::Alone) => remove_series(ctx, &arr, &edit.after).await,
             Ok(Beside::Removed | Beside::Refused(_)) => Ok(()),
         };
+        drop(guards);
         if let Err(why) = removed {
             tracing::error!("Something went wrong deleting media file of {id}: {why}");
             return ctx.error(500, "Failed to delete media file");
@@ -1693,7 +1712,7 @@ mod tests {
 
     /// Two containers can mount one disk under paths of their own.
     #[tokio::test]
-    async fn a_folder_only_goes_when_no_dub_can_be_in_it() -> anyhow::Result<()> {
+    async fn a_named_peer_always_prevents_folder_deletion() -> anyhow::Result<()> {
         let (_scratch, original, dub, kit) = two_copies("mediawrite-mounts").await?;
         let titles = |first: i64, root: &str| {
             vec![
@@ -1714,13 +1733,17 @@ mod tests {
         );
         original.clear();
 
-        // A dub server without the title keeps nothing in there.
+        // A peer could adopt the title after the lookup.
         dub.set_titles(Vec::new());
         assert_eq!(delete_files(&kit, 2, "?is4k=false").await?, 204, "removed");
         assert_eq!(
             original.writes(),
-            ["DELETE /series/12?deleteFiles=true&addImportExclusion=false"],
-            "as without a labelled server"
+            [
+                "DELETE /episodefile/1200",
+                "DELETE /episodefile/1201",
+                "DELETE /series/12?deleteFiles=false&addImportExclusion=false"
+            ],
+            "even when the peer did not report the title"
         );
         assert!(dub.writes().is_empty(), "nothing on the labelled one");
         Ok(())

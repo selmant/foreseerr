@@ -20,6 +20,12 @@ Foreseerr checks these linked servers to determine whether or not media has alre
 **If you only maintain one copy of media, you can instead simply set up one server and set the "Quality Profile" setting on a per-request basis.**
 :::
 
+### Keeping named copies separate
+
+Give each version its own storage root. Different container paths can point to the same files. Foreseerr checks for shared files before deletion and blocks removal if a required server is unreachable. Restore connectivity and retry. With named versions configured, Foreseerr deletes individual files and keeps the title folder. It cannot lock imports made directly by Radarr or Sonarr, so avoid adopting files into another server during removal.
+
+Removing a named server waits for active deliveries. When the API timeout is disabled, named deliveries use a 60-second timeout per Arr call. If a delivery times out, check the remote queue and library before retrying or retiring the server. The server may already have accepted the request.
+
 ### Radarr/Sonarr Settings
 
 :::warning
