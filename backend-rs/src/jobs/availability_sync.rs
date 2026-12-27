@@ -17,10 +17,11 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Method;
 use serde_json::{Map, Value};
 
+use super::scanbase::SERVER_TIMEOUT;
 use super::syncutil::{http_status, int, text};
 use super::JobCtx;
 use crate::db::{Bind, Db, MediaRow, SeasonRow};
-use crate::jellyfin::{hostname, Item, JellyfinClient, JfError};
+use crate::jellyfin::{hostname, Item, JellyfinClient, JfError, LIBRARY_TIMEOUT};
 use crate::lifecycle::{Lc, APPROVED};
 use crate::routes::mediasave::{self, MediaEdit};
 use crate::settings::public::truthy;
@@ -65,6 +66,7 @@ const fn media_status(media: &MediaRow, four_k: bool) -> i64 {
 
 /// `PlexAPI` for the admin's token.
 struct Plex {
+    job: JobCtx,
     http: reqwest::Client,
     base: String,
     token: String,
@@ -79,6 +81,16 @@ struct CallError {
 
 impl Plex {
     async fn get(&self, path: &str) -> Result<Value, CallError> {
+        let answer = self.job.unless_cancelled(self.fetch(path)).await;
+        answer.unwrap_or_else(|| {
+            Err(CallError {
+                not_found: false,
+                message: String::from("Job aborted"),
+            })
+        })
+    }
+
+    async fn fetch(&self, path: &str) -> Result<Value, CallError> {
         let response = self
             .http
             .get(format!("{}{path}", self.base))
@@ -89,6 +101,7 @@ impl Plex {
             .header("X-Plex-Platform", "Foreseerr")
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(SERVER_TIMEOUT)
             .send()
             .await
             .map_err(|e| CallError {
@@ -339,6 +352,7 @@ impl Sync<'_> {
                         "http"
                     };
                     self.plex = Some(Plex {
+                        job: self.job.clone(),
                         http: self.job.state.outbound.clone(),
                         base: format!(
                             "{scheme}://{}:{}",
@@ -393,7 +407,8 @@ impl Sync<'_> {
                 .get(format!("{base}/System/Info"))
                 .header(reqwest::header::AUTHORIZATION, &auth)
                 .header(reqwest::header::ACCEPT, "application/json")
-                .header(reqwest::header::CONTENT_TYPE, "application/json"),
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .timeout(LIBRARY_TIMEOUT),
         )
         .await;
         let failure = match info {
@@ -1329,9 +1344,6 @@ impl Sync<'_> {
         };
         let item = match client.item_data(key).await {
             Ok(item) => item,
-            Err(JfError::Failed {
-                status: Some(500), ..
-            }) => None,
             Err(JfError::Failed { message, .. }) => return Err(message),
             Err(JfError::Unsure(why)) => return Err(why),
         };
@@ -1402,7 +1414,7 @@ fn merge(into: &mut Vec<(i64, bool)>, from: &[(i64, bool)]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -1427,9 +1439,9 @@ mod tests {
     use crate::dbtx::scratch::{self, ints, Scratch};
 
     /// A run over a scratch database, with settings.json beside it.
-    struct Harness {
-        scratch: Scratch,
-        job: JobCtx,
+    pub(in crate::jobs) struct Harness {
+        pub(in crate::jobs) scratch: Scratch,
+        pub(in crate::jobs) job: JobCtx,
         dir: std::path::PathBuf,
     }
 
@@ -1441,7 +1453,11 @@ mod tests {
         }
     }
 
-    async fn harness(tag: &str, settings: Value, seed: &[&str]) -> Result<Harness> {
+    pub(in crate::jobs) async fn harness(
+        tag: &str,
+        settings: Value,
+        seed: &[&str],
+    ) -> Result<Harness> {
         let scratch = scratch::sqlite(tag).await?;
         scratch::run(&scratch.db, seed).await?;
         let dir = std::env::temp_dir().join(format!(
@@ -1459,7 +1475,9 @@ mod tests {
 
     /// Answer each request with the first route whose text is in its
     /// target, 404 otherwise; the port.
-    async fn serve(routes: Vec<(&'static str, u16, &'static str)>) -> Result<u16> {
+    pub(in crate::jobs) async fn serve(
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> Result<u16> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1495,7 +1513,7 @@ mod tests {
         Ok(port)
     }
 
-    const ADMIN: &str = r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "plexToken", "jellyfinUserId", "jellyfinDeviceId") VALUES (1, 'owner@example.test', '', 2, 'token', 'admin', 'device')"#;
+    pub(in crate::jobs) const ADMIN: &str = r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "plexToken", "jellyfinUserId", "jellyfinDeviceId") VALUES (1, 'owner@example.test', '', 2, 'token', 'admin', 'device')"#;
 
     /// Show 1 (standard and 4K) fails to be looked up; show 2, the
     /// control, is gone from Plex and Jellyfin and has no Sonarr link.
@@ -1536,7 +1554,7 @@ mod tests {
     async fn sync_shows(tag: &str, settings: Value) -> Result<()> {
         tmdb_shows();
         let h = harness(tag, settings, &SHOWS).await?;
-        sync(&h.job).await?;
+        run(&h.job).await?;
         let db = &h.scratch.db;
         let failed = r#"SELECT "status" FROM "season" WHERE "mediaId" = 1 ORDER BY "seasonNumber""#;
         let failed4k =
@@ -1597,18 +1615,53 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_jellyfin_lookup_keeps_the_seasons() -> Result<()> {
-        let port = serve(vec![
-            ("/System/Info", 200, r#"{"Id":"server"}"#),
-            ("ids=jf-fail", 503, "{}"),
-            ("ids=jf-gone", 200, r#"{"Items":[]}"#),
-        ])
+        for (tag, status) in [("jellyfin-503", 503), ("jellyfin-500", 500)] {
+            let port = serve(vec![
+                ("/System/Info", 200, r#"{"Id":"server"}"#),
+                ("ids=jf-fail", status, "{}"),
+                ("ids=jf-gone", 200, r#"{"Items":[]}"#),
+            ])
+            .await?;
+            let settings = json!({
+                "main": { "mediaServerType": JELLYFIN },
+                "jellyfin": { "ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": "", "apiKey": "key" },
+                "sonarr": [], "radarr": [],
+            });
+            sync_shows(tag, settings).await?;
+        }
+        Ok(())
+    }
+
+    /// Plex accepts the connection and never answers: a cancel ends the
+    /// run, and nothing is taken for gone.
+    #[tokio::test]
+    async fn a_cancel_ends_a_sync_waiting_for_plex() -> Result<()> {
+        tmdb_shows();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let h = harness(
+            "plex-silent",
+            plex_only(silent.local_addr()?.port()),
+            &SHOWS,
+        )
         .await?;
-        let settings = json!({
-            "main": { "mediaServerType": JELLYFIN },
-            "jellyfin": { "ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": "", "apiKey": "key" },
-            "sonarr": [], "radarr": [],
-        });
-        sync_shows("jellyfin-503", settings).await
+        let job = h.job.clone();
+        let cancel = async {
+            let connection = silent.accept().await;
+            job.cancel();
+            connection
+        };
+        let both = async { tokio::join!(run(&h.job), cancel) };
+        let (ran, connection) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), both).await?;
+        ran?;
+        connection?;
+        let status = r#"SELECT "status" FROM "media" ORDER BY "id""#;
+        assert_eq!(
+            ints(&h.scratch.db, status).await?,
+            [AVAILABLE, AVAILABLE],
+            "both shows kept"
+        );
+        Ok(())
     }
 
     #[tokio::test]

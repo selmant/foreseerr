@@ -33,10 +33,12 @@ pub mod scheduler;
 pub mod syncutil;
 pub mod watchlist_sync;
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -58,7 +60,7 @@ pub struct JobCtx {
     /// The settings when the run started (jobs re-read them where Node
     /// calls `getSettings()` mid-run).
     pub settings: Arc<Settings>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<watch::Sender<bool>>,
     progress: Arc<Mutex<Progress>>,
 }
 
@@ -69,20 +71,32 @@ impl JobCtx {
         Self {
             state,
             settings,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(watch::Sender::new(false)),
             progress: Arc::new(Mutex::new(Progress::default())),
         }
     }
 
     /// Ask the run to stop at its next check.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel.send_replace(true);
     }
 
     /// Whether `cancel` was called.
     #[must_use]
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        *self.cancel.borrow()
+    }
+
+    /// `work`, or `None` once the run is cancelled. For calls to a server
+    /// that may never answer, which would keep a cancelled run (and its
+    /// executor slot) alive.
+    pub async fn unless_cancelled<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut cancel = self.cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => None,
+            done = work => Some(done),
+        }
     }
 
     /// Change the reported status.
