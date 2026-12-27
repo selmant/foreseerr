@@ -228,9 +228,12 @@ const TmdbTitleCard = ({
             title?.mediaInfo?.watchlists?.length || isAddedToWatchlist
           }
           image={rowPosterPath}
-          status={title?.mediaInfo?.status ?? mediaInfo?.status}
+          status={title ? title.mediaInfo?.status : mediaInfo?.status}
+          requests={title?.mediaInfo?.requests}
           serviceStatuses={
-            title?.mediaInfo?.serviceStatuses ?? mediaInfo?.serviceStatuses
+            title
+              ? title.mediaInfo?.serviceStatuses
+              : mediaInfo?.serviceStatuses
           }
           summary={title?.overview}
           title={originalTitle ?? ''}
@@ -326,6 +329,7 @@ const TmdbTitleCard = ({
       }
       image={title.posterPath}
       status={title.mediaInfo?.status}
+      requests={title.mediaInfo?.requests}
       serviceStatuses={title.mediaInfo?.serviceStatuses}
       summary={title.overview}
       title={title.title}
@@ -346,6 +350,7 @@ const TmdbTitleCard = ({
       }
       image={title.posterPath}
       status={title.mediaInfo?.status}
+      requests={title.mediaInfo?.requests}
       serviceStatuses={title.mediaInfo?.serviceStatuses}
       summary={title.overview}
       title={title.name}

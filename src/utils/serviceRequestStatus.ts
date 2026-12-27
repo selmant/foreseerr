@@ -26,6 +26,19 @@ type SlotMedia = Partial<
   Pick<Media, 'status' | 'requests' | 'seasons' | 'serviceStatuses'>
 >;
 
+type TargetLists = Record<'movie' | 'tv', RequestTarget[] | null>;
+
+/** Omit untouched lists so another manager's changes survive this save. */
+export const changedTargets = (before: TargetLists, after: TargetLists) => {
+  const changes: Partial<TargetLists> = {};
+  for (const kind of ['movie', 'tv'] as const) {
+    if (JSON.stringify(before[kind]) !== JSON.stringify(after[kind])) {
+      changes[kind] = after[kind];
+    }
+  }
+  return Object.keys(changes).length ? changes : undefined;
+};
+
 /** Where requests go without a labelled server, or until an admin says so. */
 export const STANDARD_ONLY: RequestTarget[] = ['standard'];
 
@@ -288,9 +301,7 @@ export const editedRequests = <T extends NonFunctionProperties<MediaRequest>>(
         item.requestGroup === request.requestGroup &&
         item.status === MediaRequestStatus.PENDING)
   );
-  return pending.some((item) => item.id === request.id)
-    ? groupRequests(pending)[0]
-    : [request];
+  return pending.length ? groupRequests(pending)[0] : [request];
 };
 
 /**

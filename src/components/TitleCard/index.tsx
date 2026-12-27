@@ -29,6 +29,7 @@ import {
   mainStatus,
   mainTarget,
   slotDownloads,
+  slotStatus,
   targetServer,
   type SlotStatus,
 } from '@app/utils/serviceRequestStatus';
@@ -44,6 +45,7 @@ import {
 import { CogIcon, PlayIcon } from '@heroicons/react/24/solid';
 import type { RatingResponse } from '@shared/api/ratings';
 import { MediaStatus } from '@shared/constants/media';
+import type Media from '@shared/entity/Media';
 import type { MediaServiceStatus } from '@shared/entity/Media';
 import type { Watchlist } from '@shared/entity/Watchlist';
 import type { MediaType } from '@shared/models/Search';
@@ -65,6 +67,7 @@ interface TitleCardProps {
   status?: MediaStatus;
   /** The versions of the title on labelled servers. */
   serviceStatuses?: MediaServiceStatus[];
+  requests?: Media['requests'];
   canExpand?: boolean;
   inProgress?: boolean;
   isAddedToWatchlist?: number | boolean;
@@ -127,6 +130,7 @@ const TitleCard = ({
   ratings,
   status,
   serviceStatuses,
+  requests,
   mediaType,
   isAddedToWatchlist = false,
   inProgress = false,
@@ -163,7 +167,13 @@ const TitleCard = ({
     (mediaType === 'movie' || mediaType === 'tv')
   );
   const targets = useRequestTargets(mediaType === 'tv' ? 'tv' : 'movie');
-  const media = { status, serviceStatuses };
+  const media = { status, serviceStatuses, requests };
+  const targetState = JSON.stringify([
+    mediaType,
+    id,
+    targets.map((target) => [target, slotStatus(media, target)]),
+    requests?.map(({ id, status }) => [id, status]),
+  ]);
   const titleStatus = mainStatus(media, targets);
   const mainServer = targetServer(mainTarget(targets));
   const [currentStatus, setCurrentStatus] = useState(titleStatus);
@@ -197,7 +207,8 @@ const TitleCard = ({
   const openAtPress = useRef(false);
   useEffect(() => {
     setCurrentStatus(titleStatus);
-  }, [titleStatus]);
+    setIsRequested(false);
+  }, [titleStatus, targetState]);
 
   useEffect(() => {
     onShowDetailChange?.(showDetail);

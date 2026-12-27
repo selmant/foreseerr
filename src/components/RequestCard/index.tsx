@@ -231,6 +231,12 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
     `/api/v1/request/${request.id}`,
     {
       fallbackData: request,
+      // The detail endpoint omits sibling statuses. Refresh the grouped
+      // entry whenever polling gets a new detail response.
+      onSuccess: () => {
+        if (request.versions && request.versions.length > 1)
+          void refreshRequestLists();
+      },
       refreshInterval: refreshIntervalHelper(
         {
           downloadStatus: request.media.downloadStatus,
@@ -277,13 +283,17 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   };
 
   const deleteRequest = async () => {
-    await deleteRequests(pending.map((item) => item.id));
-    if (isGroup) {
-      refreshRequestLists();
-    } else {
-      mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
+    try {
+      await deleteRequests(
+        pending.map((item) => item.id),
+        url
+      );
+    } catch {
+      addToast(intl.formatMessage(messages.failedmodify), {
+        appearance: 'error',
+        autoDismiss: true,
+      });
     }
-    mutate('/api/v1/request/count');
   };
 
   const retryRequest = async (requestId: number) => {

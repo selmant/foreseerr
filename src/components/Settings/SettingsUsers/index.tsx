@@ -1,3 +1,4 @@
+import { changedTargets } from '@app/utils/serviceRequestStatus';
 import Alert from '@app/components/Common/Alert';
 import Button from '@app/components/Common/Button';
 import LabeledCheckbox from '@app/components/Common/LabeledCheckbox';
@@ -152,7 +153,14 @@ const SettingsUsers = () => {
                 // Nothing to choose, and nothing to store, without a
                 // labelled server.
                 defaultRequestTargets: hasLabelledServices
-                  ? values.defaultRequestTargets
+                  ? changedTargets(
+                      {
+                        movie:
+                          data?.defaultRequestTargets?.movie ?? STANDARD_ONLY,
+                        tv: data?.defaultRequestTargets?.tv ?? STANDARD_ONLY,
+                      },
+                      values.defaultRequestTargets
+                    )
                   : undefined,
               });
               mutate('/api/v1/settings/public');
