@@ -127,6 +127,25 @@ describe('Play buttons of titles with several versions', () => {
     });
   }
 
+  it('keeps Quick Request available alongside a named-only copy', () => {
+    const render = (namedOnly: boolean) =>
+      renderToStaticMarkup(
+        inApp(
+          <Season
+            tvId={7}
+            seasonNumber={1}
+            jellyfinSeriesId="show"
+            episodeRequestsEnabled
+          />,
+          season({ ...episode, namedOnly })
+        )
+      );
+    const named = render(true);
+    assert.deepEqual(links(named), [url('film')]);
+    assert.ok(named.includes('episode-quick-request-11'));
+    assert.ok(!render(false).includes('episode-quick-request-11'));
+  });
+
   it('mark the next episode by any of its versions', () => {
     const render = (playItemId: string) =>
       renderToStaticMarkup(

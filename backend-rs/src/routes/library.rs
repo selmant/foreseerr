@@ -476,7 +476,10 @@ fn item<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(found) => found,
             Err(why) => return Outcome::forward(why),
         };
-        if !is_jellyfin_item_id(&id) {
+        let movie = id.strip_prefix("tmdb-movie-").is_some_and(|n| {
+            !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
+        });
+        if !movie && !is_jellyfin_item_id(&id) {
             return ctx.error(404, "Not found");
         }
         answer(ctx, lib(ctx, user).inspector(&id).await)

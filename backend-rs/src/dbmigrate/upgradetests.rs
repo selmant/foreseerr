@@ -308,7 +308,7 @@ async fn check_play_version(db: &Db, source: &str) -> Result<()> {
             &[Bind::Text(String::from(name))],
         )
         .await?;
-        rename_play_version(db, "türkçe dublaj", "Turkish").await?;
+        rename_play_version(db, "türkçe dublaj", Some("Turkish")).await?;
     }
     let settings = db.user_record(2).await?.and_then(|(_, settings)| settings);
     let name = settings.and_then(|s| s.play_version);

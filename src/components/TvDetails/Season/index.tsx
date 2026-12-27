@@ -445,7 +445,8 @@ const Season = ({
                 (libraryEpisode?.progressPercent ?? 0) > 0
                   ? Math.min(libraryEpisode?.progressPercent ?? 0, 100)
                   : 0;
-              const requestStatusPresentation = libraryEpisode
+              const hasStandard = libraryEpisode && !libraryEpisode.namedOnly;
+              const requestStatusPresentation = hasStandard
                 ? {
                     label: messages.available,
                     badgeType: 'success' as const,
@@ -515,7 +516,7 @@ const Season = ({
                     )}
                     {(libraryEpisode?.mediaUrl ||
                       watchStatus?.available ||
-                      (canRequest && !isRequested && !libraryEpisode)) && (
+                      (canRequest && !isRequested && !hasStandard)) && (
                       <div className="mt-3 flex flex-wrap items-center gap-2">
                         {libraryEpisode?.mediaUrl && (
                           <PlayVersions
@@ -584,7 +585,7 @@ const Season = ({
                             </span>
                           </Button>
                         )}
-                        {canRequest && !isRequested && !libraryEpisode && (
+                        {canRequest && !isRequested && !hasStandard && (
                           <Button
                             type="button"
                             buttonType="primary"

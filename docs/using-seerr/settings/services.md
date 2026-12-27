@@ -152,8 +152,8 @@ documents it. With the version name `Dub`:
 - Titles that an earlier scan already marked as available because of a named
   version are corrected by the **Media Availability Sync** job, unless your
   default Radarr/Sonarr has them. A season with only some episodes in another
-  version becomes partially available. Only the libraries you enabled count for
-  this.
+  version becomes partially available. Sync checks previously stored Jellyfin IDs even if you have disabled their
+  libraries. It searches only enabled libraries for additional matches.
 
 :::warning
 If this server's files are in a library of their own and don't carry the label,

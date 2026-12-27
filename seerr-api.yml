@@ -509,7 +509,8 @@ components:
           description: |
             The version Play starts of titles that have several: `standard`, or
             the `buttonLabel` of a Radarr or Sonarr server. With null, and where
-            a title lacks it, the library's order is kept. Only returned while a
+            a title lacks it, the library's order is kept. A partially watched
+            version takes precedence so playback can resume. Only returned while a
             server has a `buttonLabel`.
           example: 'standard'
     DiscoverFilterDefaults:
@@ -3116,7 +3117,7 @@ components:
       properties:
         jellyfinItemId:
           type: string
-          description: The version's own item id; opened or played by it, it comes first
+          description: Version ID. Jellyfin Web may still select another partially watched version.
         name:
           type: string
           description: Left out for the standard version when nothing in its file names it
@@ -3137,7 +3138,7 @@ components:
           type: string
         playItemId:
           type: string
-          description: Item id Play should send (resolved episode for series rows)
+          description: Fallback item ID when versions is absent (resolved episode for series rows)
         jellyfinSeriesId:
           type: string
           description: Series id for opening the Library series panel
@@ -3189,7 +3190,7 @@ components:
         versions:
           type: array
           description: >
-            Every version of what Play starts, the first one to play first. Left
+            Play uses the first version’s jellyfinItemId in preference to playItemId. Left
             out when there is only one or it isn't known.
           items:
             $ref: '#/components/schemas/LibraryVersion'
@@ -3377,6 +3378,9 @@ components:
       type: object
       required: [jellyfinItemId, name]
       properties:
+        namedOnly:
+          type: boolean
+          description: All sources belong to named servers. The standard episode can still be requested.
         jellyfinItemId:
           type: string
         name:
@@ -13299,7 +13303,8 @@ paths:
       x-foreseerr: true
       summary: Get library item inspector payload
       description: >
-        Unified movie or series inspector. Episode ids resolve to the parent
+        Unified movie or series inspector. Use tmdb-movie-{id} to look up a movie
+        by TMDB ID in the linked user’s library. Episode ids resolve to the parent
         series. Series play targets use next-up/resume, then first episode for
         rewatch.
       tags:

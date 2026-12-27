@@ -25,7 +25,7 @@ export interface LibraryBrowseQuery {
 
 /** One version of a movie or an episode. */
 export interface LibraryVersion {
-  /** The version's own item id: opened or played by it, it comes first. */
+  /** Version ID. Jellyfin Web may still select a partially watched copy. */
   jellyfinItemId: string;
   /** Left out for the standard version when nothing in its file names it. */
   name?: string;
@@ -38,7 +38,7 @@ export interface LibraryTitle {
   mediaType: 'movie' | 'tv';
   /** Primary Jellyfin id (movie, episode, or series depending on shelf row). */
   jellyfinItemId: string;
-  /** What Play should send. For series rows this is the resolved episode id. */
+  /** Fallback when versions is absent. For series rows this is the resolved episode ID. */
   playItemId?: string;
   /** Series id when the row is a series or an episode. Used to open the panel. */
   jellyfinSeriesId?: string;
@@ -158,6 +158,8 @@ export interface LibrarySeriesDetailResponse {
 }
 
 export interface LibraryEpisode {
+  /** All copies belong to named servers, so the standard episode can still be requested. */
+  namedOnly?: boolean;
   jellyfinItemId: string;
   name: string;
   indexNumber?: number;

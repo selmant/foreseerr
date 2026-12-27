@@ -751,7 +751,7 @@ impl Jellyfin<'_> {
     }
 
     /// The standard and 4K episodes of a Jellyfin season, and whether it has
-    /// an episode only a named server has.
+    /// any source from a named server.
     async fn count_episodes(&self, series_id: &str, season_id: &str) -> Result<(i64, i64, bool)> {
         let enable4k = self.scan.enable4k_show;
         let media_info = enable4k || !self.named_shows.is_empty();
@@ -763,10 +763,17 @@ impl Jellyfin<'_> {
         let mut uhd = 0;
         let mut named = false;
         for episode in episodes {
+            let source_count = |item: &Value| {
+                item.get("MediaSources")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            };
+            let before = source_count(&episode);
             let Some(episode) = self.named_shows.without_named(episode) else {
                 named = true;
                 continue;
             };
+            named |= source_count(&episode) < before;
             let count = episode_count(&episode);
             if !enable4k {
                 standard += count;

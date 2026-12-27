@@ -195,18 +195,28 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
 
   const inJellyfin =
     settings.currentSettings.mediaServerType === MediaServerType.JELLYFIN;
-  const canWatch =
-    !!plexUrl &&
-    hasPermission([Permission.REQUEST, Permission.REQUEST_MOVIE], {
+  const canWatch = hasPermission(
+    [Permission.REQUEST, Permission.REQUEST_MOVIE],
+    {
       type: 'or',
-    });
-  const versions = useLibraryItem(
-    inJellyfin && canWatch ? data?.mediaInfo?.jellyfinMediaId : undefined
-  )?.versions;
+    }
+  );
+  const libraryMovie = useLibraryItem(
+    inJellyfin && canWatch
+      ? data?.mediaInfo?.jellyfinMediaId ||
+          (data?.mediaInfo?.serviceStatuses?.length
+            ? `tmdb-movie-${data.id}`
+            : undefined)
+      : undefined
+  );
+  const versions = libraryMovie?.versions;
   const watch = playFirst(
     versions,
-    data?.mediaInfo?.jellyfinMediaId ?? undefined,
-    plexUrl
+    libraryMovie?.playItemId ??
+      libraryMovie?.jellyfinItemId ??
+      data?.mediaInfo?.jellyfinMediaId ??
+      undefined,
+    libraryMovie?.playUrl ?? libraryMovie?.mediaUrl ?? plexUrl
   );
 
   if (!data && !error) {
@@ -241,7 +251,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
         (version): PlayButtonLink => ({
           text:
             version.name ?? intl.formatMessage(globalMessages.standardversion),
-          url: version.mediaUrl ?? plexUrl,
+          url: version.mediaUrl ?? watch.url ?? '',
           svg: <PlayIcon />,
           native: {
             provider: 'jellyfin',
@@ -1031,7 +1041,7 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
                 imdbId={data.externalIds.imdbId}
                 rtUrl={ratingData?.rt?.url}
                 mediaUrl={
-                  versions?.[0].mediaUrl ??
+                  watch.url ??
                   data.mediaInfo?.mediaUrl ??
                   data.mediaInfo?.mediaUrl4k
                 }

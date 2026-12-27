@@ -83,7 +83,7 @@ A movie or episode can have several versions in the library, for example a stand
 - The menu next to the play button has every version, whatever is selected here.
 - A title without the selected version plays the one Jellyfin puts first.
 - A version you have started but not finished comes first until you finish it, so that it resumes.
-- When a server's version name changes, the setting follows. When the server is deleted, the library's order applies again.
+- The preference follows a rename or resets on deletion only when the last server using that name changes. If Radarr and Sonarr share a name and you rename only Radarr, the preference keeps the old name for series. Movies without that name use library order.
 
 See [Several versions of a title](/using-seerr/library#several-versions-of-a-title).
 

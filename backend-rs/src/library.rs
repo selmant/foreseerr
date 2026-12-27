@@ -908,10 +908,14 @@ impl Lib<'_> {
             );
             Ok(stub(item_id, "movie", "Title", "server_unreachable"))
         };
-        let item = match sure(client.item_data(item_id).await)? {
-            // Continue Watching lists a half-watched version by its own id.
-            Ok(None) => sure(client.version_data(item_id).await)?,
-            found => found,
+        let item = if let Some(id) = item_id.strip_prefix("tmdb-movie-") {
+            sure(client.movie_by_tmdb(id).await)?
+        } else {
+            match sure(client.item_data(item_id).await)? {
+                // Continue Watching lists a half-watched version by its own id.
+                Ok(None) => sure(client.version_data(item_id).await)?,
+                found => found,
+            }
         };
         let item = match item {
             Ok(Some(item)) => item,
@@ -1166,6 +1170,9 @@ impl Lib<'_> {
                         item.played() || item.user_num("PlayedPercentage").unwrap_or(0.0) >= 95.0,
                     ),
                 );
+                if linked.order.named_only_episode(item) {
+                    out.put("namedOnly", Value::Bool(true));
+                }
                 out.set("versions", versions_of(item, &linked.order, self.settings));
                 out.to_value()
             })
@@ -1533,6 +1540,12 @@ mod tests {
                 let lib = &lib;
                 async move { lib.inspector(id).await.map_err(anyhow::Error::msg) }
             };
+            let by_provider = inspect("tmdb-movie-101").await?;
+            assert_eq!(by_provider.get("playItemId"), Some(&json!("film")));
+            assert_eq!(
+                inspect("tmdb-movie-999999").await?.get("code"),
+                Some(&json!("not_found"))
+            );
             let answer = inspect("film").await?;
             assert_eq!(versions(&answer).as_deref(), Some(film), "{first:?}: film");
             assert_eq!(answer.get("playItemId"), Some(&json!("film")), "as before");

@@ -208,7 +208,15 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(targets) => targets,
             Err(answer) => return *answer,
         };
-        let Ok(play_version) = sent_play_version(ctx, body) else {
+        let _labels = if body.contains_key("playVersion") {
+            match super::arrsettings::label_guard(ctx).await {
+                Ok(guard) => Some(guard),
+                Err(outcome) => return outcome,
+            }
+        } else {
+            None
+        };
+        let Ok(play_version) = sent_play_version(ctx, body).await else {
             return ctx.error(400, "No server has that version name.");
         };
         let old_email = user.email.as_deref().unwrap_or("").to_lowercase();
@@ -315,12 +323,18 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 /// # Errors
 ///
 /// When it isn't the version name of a server.
-fn sent_play_version(ctx: &Ready<'_>, body: &Map<String, Value>) -> Result<Option<Value>, ()> {
+async fn sent_play_version(
+    ctx: &Ready<'_>,
+    body: &Map<String, Value>,
+) -> Result<Option<Value>, ()> {
     match body.get("playVersion") {
         None => Ok(None),
-        Some(Value::String(name)) => play_version(&ctx.settings, name)
-            .map(|name| Some(Value::from(name)))
-            .ok_or(()),
+        Some(Value::String(name)) => play_version(
+            ctx.state.settings.current().await.map_err(|_| ())?.as_ref(),
+            name,
+        )
+        .map(|name| Some(Value::from(name)))
+        .ok_or(()),
         Some(_) => Ok(Some(Value::Null)),
     }
 }
@@ -1136,6 +1150,13 @@ mod tests {
                 "sonarr": [{"id": 1, "buttonLabel": "Kids"}],
             }),
         )?;
+        // A preference write revalidates against the live settings after
+        // acquiring the label lock, independently of the request snapshot.
+        named
+            .state
+            .settings
+            .update(|doc| *doc = named.settings.data().clone())
+            .await?;
         let uri = "/api/v1/user/2/settings/main";
         let save = |kit, viewer, version: Value| {
             let kit: &Kit = kit;
@@ -1191,6 +1212,19 @@ mod tests {
             version(&silent),
             Some(json!("Kids")),
             "older clients keep it"
+        );
+
+        named
+            .state
+            .settings
+            .update(|doc| {
+                crate::settings::merge(doc, json!({"sonarr": []}));
+            })
+            .await?;
+        assert_eq!(
+            save(&named, user, json!("Kids")).await?.0,
+            400,
+            "stale request snapshot"
         );
 
         // The server is gone, and then every named one.

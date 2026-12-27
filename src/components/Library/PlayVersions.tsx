@@ -67,23 +67,28 @@ const PlayVersions = ({
             version.name ?? intl.formatMessage(globalMessages.standardversion);
           return (
             <MenuItem key={version.jellyfinItemId}>
-              <a
-                href={version.mediaUrl}
-                className="flex min-h-11 w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm data-[focus]:bg-indigo-600"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  handleLibraryPlayClick(event, play, {
-                    provider: 'jellyfin',
-                    itemId: version.jellyfinItemId,
-                    fallbackUrl: version.mediaUrl ?? '',
-                    label: `${title} · ${name}`,
-                    quality: 'standard',
-                  });
-                }}
-              >
-                <PlayIcon className="h-4 w-4 shrink-0" aria-hidden />
-                <span className="min-w-0 break-words">{name}</span>
-              </a>
+              {({ close }) => (
+                <a
+                  href={version.mediaUrl}
+                  className="flex min-h-11 w-full items-center gap-2 rounded-md px-3 py-2 text-left text-sm data-[focus]:bg-indigo-600"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (
+                      handleLibraryPlayClick(event, play, {
+                        provider: 'jellyfin',
+                        itemId: version.jellyfinItemId,
+                        fallbackUrl: version.mediaUrl ?? '',
+                        label: `${title} · ${name}`,
+                        quality: 'standard',
+                      })
+                    )
+                      close();
+                  }}
+                >
+                  <PlayIcon className="h-4 w-4 shrink-0" aria-hidden />
+                  <span className="min-w-0 break-words">{name}</span>
+                </a>
+              )}
             </MenuItem>
           );
         })}

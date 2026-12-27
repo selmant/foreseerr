@@ -68,7 +68,10 @@ const options = (
   );
   const select = markup.match(/<select[^>]*id="playVersion".*?<\/select>/)?.[0];
   return select?.match(/<option.*?<\/option>/g)?.map((option) => {
-    const text = option.replace(/<[^>]*>/g, '');
+    const text = option.slice(
+      option.indexOf('>') + 1,
+      option.lastIndexOf('</option>')
+    );
     return option.includes('selected') ? `${text}*` : text;
   });
 };

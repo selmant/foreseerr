@@ -72,9 +72,7 @@ fn movie_label(path: &str) -> Option<String> {
         .strip_prefix(&reads_as(folder))
         .filter(|_| !folder.is_empty())?
         .trim_start();
-    let label = rest
-        .strip_prefix(DELIMITERS)?
-        .trim_start_matches(|c| c == ' ' || DELIMITERS.contains(&c));
+    let label = rest.strip_prefix(DELIMITERS)?.trim_start();
     (!label.is_empty()).then(|| label.to_owned())
 }
 
@@ -240,7 +238,7 @@ pub fn play_version(settings: &Settings, sent: &str) -> Option<String> {
 /// # Errors
 ///
 /// Fails on database errors.
-pub async fn rename_play_version(db: &Db, old: &str, new: &str) -> Result<()> {
+pub async fn rename_play_version(db: &Db, old: &str, new: Option<&str>) -> Result<()> {
     let chosen = db
         .rows(
             r#"SELECT DISTINCT "playVersion" AS "name" FROM "user_settings" WHERE "playVersion" IS NOT NULL"#,
@@ -255,7 +253,10 @@ pub async fn rename_play_version(db: &Db, old: &str, new: &str) -> Result<()> {
     {
         db.execute(
             r#"UPDATE "user_settings" SET "playVersion" = ?1 WHERE "playVersion" = ?2"#,
-            &[Bind::Text(new.to_owned()), Bind::Text(name.to_owned())],
+            &[
+                Bind::OptText(new.map(str::to_owned)),
+                Bind::Text(name.to_owned()),
+            ],
         )
         .await
         .context("saving the versions played first")?;
@@ -290,6 +291,12 @@ impl PlayOrder {
             shows: NamedVersions::of(settings, "/sonarr"),
             first: PlayFirst::stored(stored),
         }
+    }
+
+    /// A playable named-only episode does not cover a standard request.
+    pub(crate) fn named_only_episode(&self, item: &Item) -> bool {
+        let (named, others) = self.shows.split(Some("Episode"), item.raw("MediaSources"));
+        !named.is_empty() && others.is_empty()
     }
 
     /// The versions of a movie or an episode listed with its
@@ -376,6 +383,7 @@ mod tests {
     /// Names and paths as Jellyfin 12.4 answers them.
     #[test]
     fn movie_versions() -> Result<()> {
+        assert_eq!(movie_label("Film/Film - .NET.mkv").as_deref(), Some(".net"));
         let dub = names(&[" Türkçe  dublaj"])?;
         let folder = "/media/movies/Film (2001) [tmdbid-5]/Film (2001) [tmdbid-5]";
         for (name, path, named, why) in [
@@ -677,6 +685,9 @@ mod tests {
             Some("b=Kids a= c=Türkçe Dublaj"),
             "a Sonarr server's; the file without a label is the standard one"
         );
+        let named = listed("Episode", "b", &[("b", "Kids")], 0)?;
+        assert!(order(None)?.named_only_episode(&named));
+        assert!(!order(None)?.named_only_episode(&episode));
         let film_only = order(Some("Türkçe Dublaj"))?;
         assert_eq!(
             shown(&film_only, &episode).map(|v| v.join(" ")).as_deref(),

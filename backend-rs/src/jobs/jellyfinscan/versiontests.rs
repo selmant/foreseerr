@@ -308,3 +308,49 @@ async fn a_named_version_lends_no_quality_to_the_others() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_named_hd_source_beside_uhd_keeps_a_standard_request() -> Result<()> {
+    const MIXED: i64 = 9_930_013;
+    remember_show(MIXED, &[1]);
+    let mut items = series("mixed", MIXED, &[&[&[" - Original", &format!(" - {DUB}")]]]);
+    let width = items
+        .iter_mut()
+        .find_map(|item| item.pointer_mut("/MediaSources/0/MediaStreams/0/Width"))
+        .ok_or_else(|| anyhow::anyhow!("missing UHD fixture"))?;
+    *width = json!(3840);
+    let mut kit = Kit::new("mixed-hd-uhd", true, items).await?;
+    kit.set(
+        "sonarr",
+        json!([
+            {"id":0,"isDefault":true,"is4k":false},
+            {"id":1,"isDefault":true,"is4k":true},
+            {"id":2,"isDefault":false,"is4k":false,"buttonLabel":DUB}
+        ]),
+    );
+    let db = &kit.scratch.db;
+    db.execute(&format!(r#"INSERT INTO "media" ("id","mediaType","tmdbId","status","jellyfinMediaId") VALUES (2,'tv',{MIXED},3,'mixed')"#), &[]).await?;
+    db.execute(
+        r#"INSERT INTO "season" ("seasonNumber","status","mediaId") VALUES (1,3,2)"#,
+        &[],
+    )
+    .await?;
+    scan(&kit, false).await?;
+    assert_eq!(
+        db.scalar(
+            r#"SELECT CAST("status" AS BIGINT) FROM "season" WHERE "mediaId" = 2"#,
+            &[]
+        )
+        .await?,
+        3
+    );
+    assert_eq!(
+        db.scalar(
+            r#"SELECT CAST("status4k" AS BIGINT) FROM "season" WHERE "mediaId" = 2"#,
+            &[]
+        )
+        .await?,
+        5
+    );
+    Ok(())
+}

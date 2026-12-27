@@ -689,6 +689,33 @@ impl JellyfinClient {
         Ok(not_virtual(whole(&body)?))
     }
 
+    /// Look up a film in this user's library without relying on the standard scan.
+    pub(crate) async fn movie_by_tmdb(&self, id: &str) -> Result<Option<Item>, JfError> {
+        let body = self
+            .get(
+                "/Items",
+                &[
+                    ("UserId", self.user()),
+                    ("IncludeItemTypes", String::from("Movie")),
+                    ("Recursive", String::from("true")),
+                    // Some Jellyfin versions ignore provider filters. Fetch
+                    // only IDs first and verify the match before loading details.
+                    ("CollapseBoxSetItems", String::from("false")),
+                    ("Fields", String::from("ProviderIds")),
+                    ("EnableUserData", String::from("false")),
+                    ("EnableImages", String::from("false")),
+                ],
+            )
+            .await?;
+        let found = not_virtual(whole(&body)?)
+            .into_iter()
+            .find(|item| item.is("Movie") && item.provider("Tmdb") == Some(id));
+        match found {
+            Some(item) => self.item_data(item.id()).await,
+            None => Ok(None),
+        }
+    }
+
     /// `getItemData(id)`: the first item of the answer.
     ///
     /// # Errors

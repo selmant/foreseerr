@@ -285,6 +285,46 @@ fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> 
     ))
 }
 
+// Persist the handoff with the settings edit. Replaying the SQL is safe
+// after a crash, even if only the settings cleanup failed.
+const PENDING: &str = "pendingPlayVersionChange";
+static LABEL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn finish_label_change(state: &crate::state::AppState) -> anyhow::Result<()> {
+    let settings = state.settings.current().await?;
+    let Some(change) = settings.data().get(PENDING) else {
+        return Ok(());
+    };
+    let (old, new): (String, Option<String>) = serde_json::from_value(change.clone())?;
+    rename_play_version(&state.db, &old, new.as_deref()).await?;
+    state
+        .settings
+        .update(|doc| {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove(PENDING);
+            }
+        })
+        .await
+}
+
+async fn finish_change(ctx: &Ready<'_>) -> Result<(), Outcome> {
+    finish_label_change(ctx.state).await.map_err(|err| {
+        tracing::error!("Updating saved playback choices failed: {err:#}");
+        ctx.error(
+            500,
+            "Unable to update playback choices. Retry to finish the change.",
+        )
+    })
+}
+
+pub(super) async fn label_guard(
+    ctx: &Ready<'_>,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, Outcome> {
+    let guard = LABEL_LOCK.lock().await;
+    finish_change(ctx).await?;
+    Ok(guard)
+}
+
 /// Whether a server of either kind still has this version name. Users choose
 /// one name for the films and the series.
 fn names_a_server(doc: &Value, label: &str) -> bool {
@@ -414,6 +454,10 @@ async fn create(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     if let Err(why) = settle_label(&mut body, None) {
         return ctx.error(400, why);
     }
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     let labelled = body.contains_key("buttonLabel");
     let floor = match serviceslot::highest_used_id(&ctx.state.db, kind.media_type(), labelled).await
     {
@@ -453,7 +497,10 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(id) => id,
         Err(why) => return Outcome::forward(why),
     };
-    let mut renamed = None;
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     let updated = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
@@ -473,9 +520,14 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
             ))));
         };
         *slot = updated.clone();
-        renamed = old
+        if let Some(change) = old
             .zip(button_label(&updated).map(str::to_owned))
-            .filter(|(old, new)| old != new && !names_a_server(doc, old));
+            .filter(|(old, new)| old != new && !names_a_server(doc, old))
+        {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(PENDING.to_owned(), serde_json::json!(change));
+            }
+        }
         Ok(updated)
     })
     .await;
@@ -483,12 +535,8 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(updated) => updated,
         Err(outcome) => return outcome,
     };
-    if let Some((old, new)) = renamed {
-        // The settings are saved by now. A user this fails for plays what
-        // the library puts first, as when the server is deleted.
-        if let Err(e) = rename_play_version(&ctx.state.db, &old, &new).await {
-            tracing::error!("Renaming the version \"{old}\" users play first failed: {e:#}");
-        }
+    if let Err(outcome) = finish_change(ctx).await {
+        return outcome;
     }
     ctx.json(&updated)
 }
@@ -508,6 +556,10 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     // still being sent finds itself closed before the add and before it is
     // marked failed.
     let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     let removed = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
@@ -515,6 +567,11 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         };
         let removed = list.remove(index);
         requesttargets::forget_default(doc, kind.media_type(), id);
+        if let Some(old) = button_label(&removed).filter(|old| !names_a_server(doc, old)) {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(PENDING.to_owned(), serde_json::json!([old, null]));
+            }
+        }
         Ok(removed)
     })
     .await;
@@ -533,6 +590,9 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
                 kind.name()
             );
         }
+    }
+    if let Err(outcome) = finish_change(ctx).await {
+        return outcome;
     }
     ctx.json(&removed)
 }
@@ -1352,6 +1412,29 @@ mod tests {
             stored().await?,
             [json!("Turkish"), json!("standard"), Value::Null],
             "whoever played it first still does"
+        );
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(PENDING.to_owned(), json!(["Dub", "Turkish"]));
+                }
+            })
+            .await?;
+        db.execute(
+            r#"UPDATE "user_settings" SET "playVersion" = 'Dub' WHERE "userId" = 1"#,
+            &[],
+        )
+        .await?;
+        finish_label_change(&kit.state).await?;
+        assert_eq!(
+            stored().await?,
+            [json!("Turkish"), json!("standard"), Value::Null]
+        );
+        assert_eq!(drop_server(&kit, 1).await?, 200);
+        assert_eq!(
+            stored().await?,
+            [Value::Null, json!("standard"), Value::Null]
         );
         Ok(())
     }

@@ -174,6 +174,9 @@ async fn run() -> Result<u8> {
     routes::procstate::register(&state);
     runtime::desktop::attach(&state);
     standalone::after_state(&state, boot).await?;
+    if let Err(err) = routes::arrsettings::finish_label_change(&state).await {
+        tracing::error!("Pending playback choices will retry on the next edit: {err:#}");
+    }
     jobs::scheduler::start_at_boot(&state);
     // Node's `ensureMappingLayer()` at startup, with the jobs. The desktop
     // runtime skips it with the other startup jobs.
