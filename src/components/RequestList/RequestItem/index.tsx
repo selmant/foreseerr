@@ -295,6 +295,10 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     revalidateOnMount: false,
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
+    // Only the grouped list includes sibling statuses and retry actions.
+    onSuccess: () => {
+      if (request.versions && request.versions.length > 1) revalidateList();
+    },
     refreshInterval: refreshIntervalHelper(
       {
         downloadStatus: request.media.downloadStatus,
