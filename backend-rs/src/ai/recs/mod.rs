@@ -940,8 +940,9 @@ async fn work(
         .await
         {
             // The reason is about the title the model named; a loose match
-            // would show it on another one.
+            // or a namesake from another time would show it on another one.
             if retrieve::is_named(&c.tmdb, &extra.title)
+                && retrieve::is_near(extra.year, c.year)
                 && (!request.anime || c.is_anime())
                 && (user.show_adult || !c.adult)
                 && !person.excluded.contains(&c.key())
@@ -1292,7 +1293,7 @@ mod worker_review_tests {
                 } else {
                     json!({"headline": "Test", "refinements": [],
                         "picks": [pick("m955301"), pick("m955302"), pick("m955303")],
-                        "extra": [extra("Hidden Test Available"), extra("Hidden Test Missing"), extra("Hidden Test Extra")]})
+                        "extra": [extra("Hidden Test Available"), extra("Hidden Test Missing"), extra("Hidden Test Namesake"), extra("Hidden Test Extra")]})
                 };
                 axum::Json(json!({"choices": [{"message": {"content": answer.to_string()}}]}))
             }),
@@ -1343,16 +1344,28 @@ mod worker_review_tests {
                 json!({"genres": []}),
             );
         }
-        for (query, id, title) in [
-            ("Hidden Test New", 955_301, "Hidden Test New"),
-            ("Hidden Test Available", 955_302, "Hidden Test Available"),
+        for (query, id, title, released) in [
+            ("Hidden Test New", 955_301, "Hidden Test New", "2020"),
+            (
+                "Hidden Test Available",
+                955_302,
+                "Hidden Test Available",
+                "2020",
+            ),
             (
                 "Hidden Test Blocklisted",
                 955_303,
                 "Hidden Test Blocklisted",
+                "2020",
             ),
-            ("Hidden Test Missing", 955_304, "Something Else"),
-            ("Hidden Test Extra", 955_305, "Hidden Test: Extra"),
+            ("Hidden Test Missing", 955_304, "Something Else", "2020"),
+            ("Hidden Test Extra", 955_305, "Hidden Test: Extra", "2020"),
+            (
+                "Hidden Test Namesake",
+                955_306,
+                "Hidden Test Namesake",
+                "1979",
+            ),
         ] {
             for year in [Some("2020"), None] {
                 let mut params = vec![
@@ -1362,10 +1375,15 @@ mod worker_review_tests {
                     ("language", "en"),
                 ];
                 params.extend(year.map(|y| ("primary_release_year", y)));
+                let results = if year.is_none_or(|y| y == released) {
+                    json!([{"id": id, "title": title, "release_date": format!("{released}-01-01")}])
+                } else {
+                    json!([])
+                };
                 crate::tmdb::remember_for_tests(
                     "/search/movie",
                     &params,
-                    json!({"results": [{"id": id, "title": title, "release_date": "2020-01-01"}]}),
+                    json!({"results": results}),
                 );
             }
         }

@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 use serde_json::{Map, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use super::prompts::{CandidateLine, Idea, Plan};
 use crate::ai::clip;
@@ -297,10 +298,14 @@ fn results(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// A title as compared: letters and digits only, so `WALL-E` finds `WALL·E`.
+/// A title as compared: letters and digits only, without accents, so `WALL-E`
+/// finds `WALL·E` and `Shogun` finds `Shōgun`.
 fn plain(title: &str) -> String {
     title
-        .chars()
+        .nfd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        // Put back the marks that make another letter, as in Japanese.
+        .nfc()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
@@ -317,8 +322,15 @@ pub fn is_named(v: &Value, title: &str) -> bool {
             .any(|t| plain(t) == wanted)
 }
 
+/// Whether a TMDB year fits the one the model gave, which may be a little off.
+#[must_use]
+pub fn is_near(wanted: Option<i64>, found: Option<i64>) -> bool {
+    wanted.is_none_or(|w| found.is_some_and(|f| w.abs_diff(f) <= 2))
+}
+
 /// The TMDB match for a title (and year): the exact title match closest to
-/// that year, else the top result.
+/// that year if it is near, else the best result in that year, else the best
+/// in any.
 pub async fn search_title(
     state: &AppState,
     language: &str,
@@ -338,8 +350,9 @@ pub async fn search_title(
     if year.is_some() {
         attempts.push(None);
     }
-    // The model may have the year wrong, so a loose match in that year only
-    // counts once the search without the year has no exact one either.
+    // The model may have the year slightly wrong, so an exact match near it
+    // beats a loose one in that year. One from another time is likely another
+    // title, and TMDB just spells the wanted one differently.
     let mut top = None;
     for y in attempts {
         let mut params: Vec<(&str, String)> = vec![
@@ -364,10 +377,14 @@ pub async fn search_title(
                     (Some(_), None) => u64::MAX,
                     (None, _) => 0,
                 });
-        if let Some(c) = exact.and_then(|r| candidate(r, media_type, source)) {
-            return Some(c);
+        let near = exact.is_some_and(|r| is_near(year, year_of(r)));
+        let best = exact
+            .or_else(|| found.first())
+            .and_then(|r| candidate(r, media_type, source));
+        if near && best.is_some() {
+            return best;
         }
-        top = top.or_else(|| found.first().and_then(|r| candidate(r, media_type, source)));
+        top = top.or(best);
     }
     top
 }
@@ -1276,9 +1293,28 @@ mod tests {
         );
         remember("Year Fixture Lost", Some("2017"), json!([making_of]));
         remember("Year Fixture Lost", None, json!([]));
+        let decades_away =
+            json!({"id": 955_104, "title": "Year Fixture Seven", "release_date": "1979-01-01"});
+        remember(
+            "Year Fixture Seven",
+            Some("2017"),
+            json!([{"id": 955_105, "title": "Year Fixture Se7en", "release_date": "2017-01-01"}]),
+        );
+        remember("Year Fixture Seven", None, json!([decades_away]));
+        remember("Year Fixture Old", Some("2017"), json!([]));
+        remember(
+            "Year Fixture Old",
+            None,
+            json!([
+                making_of,
+                {"id": 955_106, "title": "Year Fixture Old", "release_date": "1979-01-01"},
+            ]),
+        );
         for (title, expected) in [
             ("Wrong Year Fixture", 955_103),
             ("Year Fixture Lost", 955_101),
+            ("Year Fixture Seven", 955_105),
+            ("Year Fixture Old", 955_106),
         ] {
             let found = search_title(&state, "en", title, Some(2017), "movie", "idea", false).await;
             assert_eq!(found.map(|c| c.tmdb_id), Some(expected), "{title}");
@@ -1286,5 +1322,20 @@ mod tests {
         assert!(!is_named(&making_of, "Wrong Year Fixture"));
         assert!(!is_named(&json!({"title": "?"}), "!"), "nothing to compare");
         Ok(())
+    }
+
+    #[test]
+    fn accents_do_not_hide_a_title() {
+        for (tmdb, model) in [
+            ("Shōgun", "Shogun"),
+            ("Pokémon", "POKEMON"),
+            ("Amelie", "Amélie"),
+        ] {
+            assert!(is_named(&json!({"name": tmdb}), model), "{model}");
+        }
+        assert!(
+            !is_named(&json!({"name": "パパ"}), "ハハ"),
+            "other letters stay other letters"
+        );
     }
 }
