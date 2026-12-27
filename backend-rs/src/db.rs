@@ -274,9 +274,10 @@ impl Db {
     }
 
     /// `getQuota`'s tv sum: `tvQuotaUnits` over non-declined tv requests by
-    /// the user that count towards the quota. The window start is compared
-    /// as the ISO text `Date.toJSON` writes, which on `SQLite` sorts after
-    /// a row from the same day (the `T` beats the space); Node does the same.
+    /// the user that count towards the quota. On `SQLite` the window start is
+    /// compared in the shape the column holds: Node compared ISO text, whose
+    /// `T` sorts after the column's space, and so missed the requests of the
+    /// window's first day.
     ///
     /// # Errors
     ///
@@ -300,7 +301,10 @@ impl Db {
                 }
             ),
         };
-        let start = window.map(|w| w.start.iso_string());
+        let start = window.map(|w| match self {
+            Self::Sqlite(_) => w.start.typeorm_string(),
+            Self::Postgres(_) => w.start.iso_string(),
+        });
         Ok(match self {
             Self::Sqlite(p) => {
                 let mut q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)).bind(user_id);
@@ -2136,13 +2140,11 @@ where
     })
 }
 
-/// A date column as ISO 8601 UTC text.
+/// A date column as ISO 8601 UTC text ([`stored_date`] on `SQLite`).
 ///
 /// # Errors
 ///
-/// Fails on database errors, or when a `SQLite` value isn't in the shape
-/// `TypeORM` writes: Node would then parse it in the server's local
-/// timezone, which this port doesn't reproduce.
+/// Fails on database errors.
 fn date_column<R: Row>(r: &R, name: &str, sqlite_dates: bool) -> Result<Option<String>>
 where
     for<'a> &'a str: sqlx::ColumnIndex<R>,
@@ -2152,11 +2154,26 @@ where
     if !sqlite_dates {
         return Ok(text);
     }
-    text.map(|t| {
-        sqlite_datetime_to_iso(&t)
-            .with_context(|| format!("{name}={t:?} is not a datetime TypeORM wrote"))
-    })
-    .transpose()
+    Ok(text.and_then(|t| stored_date(name, &t)))
+}
+
+/// A `SQLite` date as ISO 8601 UTC, whichever version wrote it: the usual
+/// `YYYY-MM-DD HH:MM:SS`, a bare `YYYY-MM-DD` (columns that were once
+/// `date`, such as `recoveryLinkExpirationDate`) or an ISO text.
+///
+/// Anything else, such as the `0NaN-aN-aN aN:aN:aN.NaN` `TypeORM` stored
+/// for an invalid `Date`, reads as no date. One such value must not make
+/// every query that returns its row fail.
+#[must_use]
+pub fn stored_date(name: &str, text: &str) -> Option<String> {
+    let date = sqlite_datetime_to_iso(text).or_else(|| {
+        crate::clock::parse_date_millis(text)
+            .map(|ms| crate::clock::Utc::from_unix_millis(ms).iso_string())
+    });
+    if date.is_none() {
+        tracing::debug!("{name}={text:?} is not a date; reading it as none");
+    }
+    date
 }
 
 /// `TypeORM`'s `SQLite` hydration, as ISO 8601 with milliseconds.
@@ -4048,6 +4065,79 @@ mod failure_tests {
             failure_message(&anyhow::anyhow!("plain")),
             "plain",
             "other errors keep their text"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stored_date_tests {
+    use super::*;
+    use crate::clock::Utc;
+    use crate::dbtx::scratch;
+
+    #[test]
+    fn dates_of_every_version_are_read() {
+        for (text, date) in [
+            ("2025-05-02", Some("2025-05-02T00:00:00.000Z")),
+            ("2025-05-02 10:00:00", Some("2025-05-02T10:00:00.000Z")),
+            ("2025-05-02T10:00:00.5Z", Some("2025-05-02T10:00:00.500Z")),
+            ("0NaN-aN-aN aN:aN:aN.NaN", None),
+            ("", None),
+        ] {
+            assert_eq!(stored_date("d", text).as_deref(), date, "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_odd_date_does_not_fail_the_whole_list() -> Result<()> {
+        let scratch = scratch::sqlite("db-odd-dates").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "recoveryLinkExpirationDate") VALUES (1, 'a@example.test', '', 2, NULL), (2, 'b@example.test', '', 32, '2025-05-02')"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "mediaAddedAt") VALUES (1, 'movie', 13, 5, '0NaN-aN-aN aN:aN:aN.NaN'), (2, 'movie', 680, 5, '2026-01-02 03:04:05')"#,
+            ],
+        )
+        .await?;
+        let users = db.all_users_with_settings().await?;
+        let dates: Vec<_> = users
+            .iter()
+            .map(|(u, _)| u.recovery_link_expiration_date.as_deref())
+            .collect();
+        assert_eq!(dates, [None, Some("2025-05-02T00:00:00.000Z")], "users");
+        let media = db.media_by_ids(&[1, 2], false).await?;
+        let mut dates: Vec<_> = media.iter().map(|m| m.media_added_at.as_deref()).collect();
+        dates.sort_unstable();
+        assert_eq!(dates, [None, Some("2026-01-02T03:04:05.000Z")], "media");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_quotas_count_the_first_day_of_the_window() -> Result<()> {
+        let scratch = scratch::sqlite("db-tv-quota").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "createdAt" = '2026-12-20 23:00:00'"#],
+        )
+        .await?;
+        let from = |text: &str| {
+            crate::clock::parse_date_millis(text).map(|ms| QuotaWindow {
+                start: Utc::from_unix_millis(ms),
+            })
+        };
+        assert_eq!(
+            db.tv_quota_used(1, from("2026-12-20T10:00:00Z")).await?,
+            1,
+            "later the same day"
+        );
+        assert_eq!(
+            db.tv_quota_used(1, from("2026-12-20T23:30:00Z")).await?,
+            0,
+            "before the window"
         );
         Ok(())
     }

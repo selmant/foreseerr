@@ -651,6 +651,8 @@ impl BrowseFilters {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
+        // The rows' dates are compared as text, so these need the padding.
+        let day = |key: &str| string(key).map(|d| crate::clock::loose_day(&d).unwrap_or(d));
         let genre_ids = string("genre")
             .map(|raw| {
                 raw.split(',')
@@ -678,10 +680,10 @@ impl BrowseFilters {
             vote_count_lte: number("voteCountLte"),
             genre_ids,
             language: string("language"),
-            movie_release_date_gte: string("primaryReleaseDateGte"),
-            movie_release_date_lte: string("primaryReleaseDateLte"),
-            tv_first_air_date_gte: string("firstAirDateGte"),
-            tv_first_air_date_lte: string("firstAirDateLte"),
+            movie_release_date_gte: day("primaryReleaseDateGte"),
+            movie_release_date_lte: day("primaryReleaseDateLte"),
+            tv_first_air_date_gte: day("firstAirDateGte"),
+            tv_first_air_date_lte: day("firstAirDateLte"),
             runtime_gte: number("withRuntimeGte"),
             runtime_lte: number("withRuntimeLte"),
             series_status_ids,
