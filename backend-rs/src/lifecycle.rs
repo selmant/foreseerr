@@ -45,6 +45,7 @@ const M_PENDING: i64 = 2;
 const M_PROCESSING: i64 = 3;
 const M_PARTIAL: i64 = 4;
 const M_AVAILABLE: i64 = 5;
+const M_BLOCKLISTED: i64 = 6;
 const M_DELETED: i64 = 7;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -460,29 +461,27 @@ impl Lc {
     }
 
     /// The TVDB id of a show TMDB has none for, from the request's Sonarr:
-    /// its `tmdb:` lookup, trusting only a series with the same TMDB id.
-    async fn tvdb_from_sonarr(&self, e: &Entity, tmdb_id: i64) -> Option<i64> {
-        let (server, _) = self.pick_server("/sonarr", e)?;
+    /// its `tmdb:` lookup, trusting only a series with the same TMDB id. A
+    /// failed lookup is an error, not a show without an id.
+    async fn tvdb_from_sonarr(&self, e: &Entity, tmdb_id: i64) -> Result<Option<i64>> {
+        let Some((server, _)) = self.pick_server("/sonarr", e) else {
+            return Ok(None);
+        };
         let arr = Arr {
             client: &self.state.servarr,
             server: &server,
             timeout: crate::servarr::api_timeout(&self.settings),
         };
-        match crate::sonarrmeta::series_by_tmdb(&arr, tmdb_id).await {
-            Ok(found) => {
-                let found = crate::sonarrmeta::first_tvdb_id(&found);
-                if let Some(id) = found {
-                    tracing::info!(
-                        "TMDB has no TVDB ID for TMDB {tmdb_id}; Sonarr's lookup found TVDB {id}"
-                    );
-                }
-                found
-            }
-            Err(err) => {
-                tracing::warn!("Sonarr's tmdb:{tmdb_id} lookup failed: {err:#}");
-                None
-            }
+        let found = crate::sonarrmeta::series_by_tmdb(&arr, tmdb_id)
+            .await
+            .with_context(|| format!("Sonarr's tmdb:{tmdb_id} lookup failed"))?;
+        let found = crate::sonarrmeta::first_tvdb_id(&found);
+        if let Some(id) = found {
+            tracing::info!(
+                "TMDB has no TVDB ID for TMDB {tmdb_id}; Sonarr's lookup found TVDB {id}"
+            );
         }
+        Ok(found)
     }
 
     /// Keeps a TVDB id Sonarr's lookup found on the media row, as the Sonarr
@@ -867,28 +866,15 @@ impl Lc {
         let tvdb_id = if tvdb_id.is_some() {
             tvdb_id
         } else {
-            let found = self.tvdb_from_sonarr(e, media.tmdb_id).await;
+            let found = self.tvdb_from_sonarr(e, media.tmdb_id).await?;
             if let Some(id) = found {
                 self.remember_tvdb_id(media_id, id).await;
             }
             found
         };
-        let Some(tvdb_id) = tvdb_id else {
-            // Both removes run in the save's transaction in Node.
-            let mut tx = Tx::begin(db).await?;
-            tx.execute(
-                r#"DELETE FROM "media" WHERE "id" = ?1"#,
-                &[Bind::Int(media_id)],
-            )
-            .await?;
-            tx.execute(
-                r#"DELETE FROM "media_request" WHERE "id" = ?1"#,
-                &[Bind::Int(e.row.id)],
-            )
-            .await?;
-            tx.commit().await?;
-            anyhow::bail!("TVDB ID not found");
-        };
+        // The caller marks the request failed. The title stays, with everyone
+        // else's requests, issues and watchlist entries for it.
+        let tvdb_id = tvdb_id.context("TVDB ID not found")?;
         let anime = crate::routes::tv::is_anime(&series);
         let Some((server, overrides)) = self.pick_server("/sonarr", e) else {
             return self.unresolved_server(e, "Sonarr").await;
@@ -1275,10 +1261,20 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
     };
     let mut tx = Tx::begin(db).await?;
     let exec = &mut Exec::Tx(&mut tx);
-    if e.row.status == APPROVED && !matches!(current, M_AVAILABLE | M_PARTIAL | M_PROCESSING) {
+    // A blocklisted title stays blocklisted whatever becomes of its old
+    // requests: only removing the blocklist entry lifts it.
+    if e.row.status == APPROVED
+        && !matches!(
+            current,
+            M_AVAILABLE | M_PARTIAL | M_PROCESSING | M_BLOCKLISTED
+        )
+    {
         set_media_status(exec, media_id, four, M_PROCESSING).await?;
     }
-    if media.media_type == "movie" && e.row.status == DECLINED && current != M_DELETED {
+    if media.media_type == "movie"
+        && e.row.status == DECLINED
+        && !matches!(current, M_DELETED | M_BLOCKLISTED)
+    {
         set_media_status(exec, media_id, four, M_UNKNOWN).await?;
     }
     if media.media_type == "tv" && e.row.status == DECLINED {
@@ -1343,8 +1339,9 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
 /// request that was just deleted.
 ///
 /// The media's status in that quality falls back when no active request
-/// is left (`DELETED` when one had completed), and seasons only this
-/// request asked for go back to `UNKNOWN`.
+/// is left (`DELETED` when one had completed), unless it is available or
+/// blocklisted, and seasons only this request asked for go back to
+/// `UNKNOWN`.
 ///
 /// Node runs the hook inside `remove`'s transaction, so this only reads
 /// (before that transaction opens, leaving out the requests the remove
@@ -1370,7 +1367,7 @@ pub async fn after_remove(
     let active = |r: &RequestRow| r.status != COMPLETED && r.status != DECLINED;
     let fallback = |four_k: bool, current: i64| -> Option<i64> {
         let has_active = requests.iter().any(|r| r.is4k == four_k && active(r));
-        if has_active || current == M_AVAILABLE || current == M_PARTIAL {
+        if has_active || matches!(current, M_AVAILABLE | M_PARTIAL | M_BLOCKLISTED) {
             return None;
         }
         let had_completed = requests
@@ -2172,6 +2169,128 @@ mod tests {
         assert_eq!(ints(db, season).await?, [M_UNKNOWN], "season updated");
         let requested = r#"SELECT "status" FROM "season_request" WHERE "requestId" = 1"#;
         assert_eq!(ints(db, requested).await?, [DECLINED], "declined");
+        Ok(())
+    }
+
+    /// A Sonarr that answers its `tmdb:` lookup with nothing found, and
+    /// everything with a 503 once told to; its port and that switch.
+    async fn lookup_sonarr() -> Result<(u16, Arc<std::sync::atomic::AtomicBool>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_down = Arc::clone(&down);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => {}
+                    _ => continue,
+                }
+                let status = if is_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                );
+                stream.write_all(reply.as_bytes()).await.ok();
+            }
+        });
+        Ok((port, down))
+    }
+
+    #[tokio::test]
+    async fn a_show_without_a_tvdb_id_fails_and_stays() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-no-tvdb").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media" SET "tmdbId" = 9200001 WHERE "id" = 1"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "is4k") VALUES (2, 1, 'tv', 1, 1, 1)"#,
+                r#"INSERT INTO "watchlist" ("ratingKey", "mediaType", "title", "tmdbId", "requestedById", "mediaId") VALUES ('', 'tv', 'Show', 9200001, 1, 1)"#,
+            ],
+        )
+        .await?;
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            9_200_001,
+            "en",
+            serde_json::json!({"name": "Show", "external_ids": {"tvdb_id": null}}),
+        );
+        let (port, down) = lookup_sonarr().await?;
+        let (lc, dir) = hooks(
+            db,
+            "no-tvdb",
+            serde_json::json!({"sonarr": [{
+                "id": 0, "name": "Sonarr", "hostname": "127.0.0.1", "port": port,
+                "apiKey": "k", "isDefault": true, "is4k": false,
+            }]}),
+        )?;
+        let request = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+        for (broken, why) in [(true, "the lookup failed"), (false, "it found nothing")] {
+            down.store(broken, std::sync::atomic::Ordering::Relaxed);
+            scratch::run(
+                db,
+                &[r#"UPDATE "media_request" SET "status" = 2 WHERE "id" = 1"#],
+            )
+            .await?;
+            let mut e = lc.load(1).await?.context("request 1")?;
+            lc.after_update(&mut e).await;
+            assert_eq!(
+                ints(db, request).await?,
+                [FAILED, PENDING],
+                "failed, to be retried, beside the other request: {why}"
+            );
+            assert_eq!(
+                ints(db, r#"SELECT "mediaId" FROM "watchlist""#).await?,
+                [1],
+                "the title and its watchlist entry stay: {why}"
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_old_request_never_lifts_a_blocklist() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-blocklist").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        let media = r#"SELECT "status" FROM "media" WHERE "id" = 1"#;
+        for kind in ["movie", "tv"] {
+            scratch::run(
+                db,
+                &[
+                    &format!(
+                        r#"UPDATE "media" SET "mediaType" = '{kind}', "status" = 6, "status4k" = 6"#
+                    ),
+                    &format!(r#"UPDATE "media_request" SET "type" = '{kind}'"#),
+                ],
+            )
+            .await?;
+            for status in [APPROVED, DECLINED] {
+                let mut e = entity(db).await?;
+                e.row.status = status;
+                update_parent_status(db, &mut e).await?;
+                assert_eq!(
+                    ints(db, media).await?,
+                    [M_BLOCKLISTED],
+                    "{kind} request to status {status}"
+                );
+            }
+            let writes = after_remove(db, &entity(db).await?, &[]).await?;
+            assert!(
+                !writes
+                    .iter()
+                    .any(|(sql, _)| sql.contains(r#"UPDATE "media""#)),
+                "{kind} request deleted"
+            );
+        }
         Ok(())
     }
 }

@@ -14,8 +14,8 @@ use axum::http::{HeaderValue, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 
 use super::draft::{
-    body_object, current_user, fail_on_err, forward_on_err, inserted_media_json, known_keys,
-    media_type, media_type_query, not_found, opt_text, user_json, Draft, RETURNING_ID,
+    body_object, current_user, fail_on_err, forward_on_err, inserted_media_json, media_type,
+    media_type_query, not_found, opt_text, user_json, Draft, RETURNING_ID,
 };
 use super::{Outcome, Ready, Table};
 use crate::db::{Bind, MediaRow};
@@ -300,7 +300,8 @@ fn watchlist_delete<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     })
 }
 
-/// The `blocklistAdd` body, as the spec and zod let it through.
+/// The `blocklistAdd` body, as the spec and zod let it through (zod strips
+/// the keys it doesn't know, the spec's `media` and `userId` among them).
 struct BlocklistBody {
     tmdb_id: i64,
     media_type: &'static str,
@@ -312,10 +313,6 @@ struct BlocklistBody {
 fn blocklist_body(ctx: &Ready<'_>) -> Result<BlocklistBody, super::Fallback> {
     use super::params::body_int;
     let body = body_object(ctx)?;
-    known_keys(
-        body,
-        &["tmdbId", "mediaType", "title", "user", "blocklistedTags"],
-    )?;
     Ok(BlocklistBody {
         tmdb_id: body_int(body, "tmdbId")?
             .ok_or_else(|| super::Fallback::status(400, "tmdbId is required."))?,
@@ -741,5 +738,43 @@ mod tests {
             unique_parts(&json!({"parts": [{"id": "x"}]})).is_err(),
             "odd ids are refused"
         );
+    }
+
+    #[tokio::test]
+    async fn a_blocklist_body_may_carry_the_documented_extras() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("listwrite-extras").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (2, 'two@example.test', '', 32)"#,
+            ],
+        )
+        .await?;
+        let kit = crate::routes::testkit::Kit::new("blocklist-extras", db.clone(), json!({}))?;
+        let (status, _) = kit
+            .call(
+                blocklist_add,
+                (Method::POST, "/api/v1/blocklist"),
+                Some((1, 2)),
+                Some(json!({
+                    "tmdbId": 603, "mediaType": "movie", "title": "M", "user": 1,
+                    "userId": 2, "media": {"id": 9, "status": 5},
+                })),
+            )
+            .await?;
+        assert_eq!(status, 201, "blocklisted");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "userId" FROM "blocklist""#).await?,
+            [1],
+            "by `user`"
+        );
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "status" FROM "media""#).await?,
+            [BLOCKLISTED],
+            "the title's own status"
+        );
+        Ok(())
     }
 }

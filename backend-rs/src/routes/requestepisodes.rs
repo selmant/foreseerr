@@ -181,30 +181,40 @@ async fn preconditions(ctx: &Ready<'_>, e: &Entity, body: &Body) -> Result<Selec
         .as_ref()
         .filter(|s| !s.is_null() && body.seasons.is_none())
     else {
-        return Err(ctx.error(
-            400,
-            "Episode requests require an episode selection and cannot include seasons.",
-        ));
+        return Err(selection_needed(ctx));
     };
     episodeselect::parse(raw).map_err(|r| refused(ctx, r))
 }
 
-/// `PUT /request/{id}`'s episode branch, once the request, its requester
-/// and the caller's rights are settled.
+/// The answer to an edit of an episode request without a selection.
+pub(super) fn selection_needed(ctx: &Ready<'_>) -> Outcome {
+    ctx.error(
+        400,
+        "Episode requests require an episode selection and cannot include seasons.",
+    )
+}
+
+/// What the edit's selection stands for, asked of TMDB, TVDB and Jellyfin
+/// before the request lock is taken.
+pub(super) async fn resolved(
+    ctx: &Ready<'_>,
+    e: &Entity,
+    body: &Body,
+    request_user: &UserRel,
+) -> Result<Resolved, Outcome> {
+    let selection = preconditions(ctx, e, body).await?;
+    resolve(ctx, e, selection, request_user.0.id).await
+}
+
+/// `PUT /request/{id}`'s episode branch, once the request, its requester,
+/// the caller's rights and the selection are settled.
 pub(super) async fn edit(
     ctx: &Ready<'_>,
     e: &Entity,
     body: &Body,
     request_user: &UserRel,
+    resolved: Resolved,
 ) -> Outcome {
-    let selection = match preconditions(ctx, e, body).await {
-        Ok(selection) => selection,
-        Err(answer) => return answer,
-    };
-    let resolved = match resolve(ctx, e, selection, request_user.0.id).await {
-        Ok(resolved) => resolved,
-        Err(answer) => return answer,
-    };
     let units = episodeselect::quota_units(&resolved.episodes);
     let (_, tv_quota) = forward_on_err!(super::requestcreate::quotas(ctx, request_user).await);
     let held = tv_quota.held_units(

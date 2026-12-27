@@ -178,13 +178,6 @@ pub(super) fn body_object<'a>(ctx: &'a Ready<'_>) -> Result<&'a Map<String, Valu
     }
 }
 
-/// Every key of the body is one of these; others are Node's to judge.
-pub(super) fn known_keys(body: &Map<String, Value>, keys: &[&str]) -> Result<(), String> {
-    body.keys()
-        .find(|k| !keys.contains(&k.as_str()))
-        .map_or(Ok(()), |key| Err(format!("an unexpected body key {key}")))
-}
-
 /// An optional text field.
 pub(super) fn opt_text(body: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
     match body.get(key) {
