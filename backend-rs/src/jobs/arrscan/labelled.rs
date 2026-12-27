@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::{js_string, labelled_servers, Arr, ArrRun, BUNDLE};
 use crate::db::{Bind, MediaRow, RequestRow};
 use crate::dbtx::Exec;
-use crate::jobs::scanbase::{array_of, str_of, DELETED, PROCESSING, UNKNOWN};
+use crate::jobs::scanbase::{array_of, str_of, DELETED, PARTIAL, PROCESSING, UNKNOWN};
 use crate::jobs::scanmedia::{
     find_media, insert_media, lc_of, new_movie, new_show, plan_season_resets, ProcessableSeason,
     SeasonResetPlan,
@@ -111,7 +111,12 @@ fn awaited_seasons(stored: Option<&ServiceStatusRow>, requests: &[RequestRow]) -
         .filter(|s| !matches!(s.status, COMPLETED | FAILED))
         .map(|s| s.season_number)
         .filter(|n| {
-            stored.is_none_or(|row| row.season_statuses.get(n).copied() == Some(PROCESSING))
+            stored.is_none_or(|row| {
+                matches!(
+                    row.season_statuses.get(n).copied(),
+                    Some(PROCESSING | PARTIAL)
+                )
+            })
         })
         .collect()
 }
@@ -251,7 +256,12 @@ impl<'p> Pass<'p> {
             .context("a server without an id")?;
         scan.set_current(server);
         // Before the list, so it can answer for every request in here.
-        let (open, approved) = Self::open_requests(run, id).await?;
+        let (open, approved) = {
+            // Both initial approval and retries publish their delivery
+            // guard before releasing this lock.
+            let _guard = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+            Self::open_requests(run, id).await?
+        };
         let pass = Self {
             run,
             server,
@@ -331,7 +341,7 @@ impl<'p> Pass<'p> {
                 continue;
             };
             open.insert(media);
-            if int("status") == Some(APPROVED) {
+            if int("status") == Some(APPROVED) && !run.scan.job.state.sends.delivering(request) {
                 approved.push((request, media));
             }
         }
@@ -484,6 +494,10 @@ impl<'p> Pass<'p> {
             if copy.row.status == UNKNOWN {
                 return Ok(());
             }
+            let _server = serviceslot::write_guard(self.run.arr.media_type(), self.id).await;
+            if !self.still_labelled().await? {
+                return Ok(());
+            }
             // Known only here: the default and 4K copies stay unknown.
             let row = MediaRow {
                 media_type: self.run.arr.media_type().to_owned(),
@@ -507,6 +521,16 @@ impl<'p> Pass<'p> {
                 return Ok(());
             };
             copy = self.read_copy(&now).await?;
+        }
+        let _server = serviceslot::write_guard(self.run.arr.media_type(), self.id).await;
+        if !self.still_labelled().await? {
+            return Ok(());
+        }
+        // A removal, approval or another scan may have changed the row
+        // while the confirmation lookup was running.
+        let fresh = db.media_by_ids(&[media.id], false).await?.pop();
+        if fresh.as_ref().and_then(|m| m.service(self.id)) != stored {
+            return Ok(());
         }
         let (known, newer): (Vec<_>, Vec<_>) = approved.into_iter().partition(|r| self.knew(r));
         let mut gone = given_up(stored, &copy, &known);
@@ -622,7 +646,11 @@ impl<'p> Pass<'p> {
             return Ok(());
         };
         let _title = self.run.scan.lock_title(media.tmdb_id).await;
-        if !matches!(self.ask(id).await, Some(None)) || !self.still_labelled().await? {
+        if !matches!(self.ask(id).await, Some(None)) {
+            return Ok(());
+        }
+        let _server = serviceslot::write_guard(self.run.arr.media_type(), self.id).await;
+        if !self.still_labelled().await? {
             return Ok(());
         }
         let approved = self.approved_for(media.id).await?;

@@ -265,7 +265,7 @@ fn create<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let user = forward_on_err!(ctx.authenticated(0));
         let raw = forward_on_err!(body_object(ctx));
         let body = forward_on_err!(parse_body(raw, may_route(user)));
-        create_request(ctx, user, &body).await
+        Box::pin(create_request(ctx, user, &body)).await
     })
 }
 
@@ -276,7 +276,7 @@ pub(super) async fn create_auto_request(ctx: &Ready<'_>, raw: &Map<String, Value
     let user = forward_on_err!(ctx.authenticated(0));
     let mut body = forward_on_err!(parse_body(raw, false));
     body.is_auto_request = true;
-    create_request(ctx, user, &body).await
+    Box::pin(create_request(ctx, user, &body)).await
 }
 
 /// One media type's quota as `User.getQuota` reports it.
@@ -417,7 +417,7 @@ struct Asked {
 
 /// One request for the copy the body names, when it names a server or asks
 /// for 4K; otherwise one per target of the user it is for.
-async fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, Outcome> {
+fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked, Outcome> {
     let as_sent = || Asked {
         bodies: vec![body.clone()],
         routed: false,
@@ -431,28 +431,22 @@ async fn asked_for(ctx: &Ready<'_>, body: &Body, user: &UserRel) -> Result<Asked
             return Ok(as_sent());
         }
     }
-    // The latest settings: the server may have been deleted while this
-    // waited for the request lock, and its requests retired.
-    let settings = match ctx.state.settings.current().await {
-        Ok(settings) => settings,
-        Err(e) => return Err(Outcome::forward(format!("reading the settings: {e:#}"))),
-    };
     if body.service {
         if body.episode_selection.is_some() {
             return Err(ctx.error(400, SEASONS_ONLY));
         }
-        if !names_labelled(&settings, body.section(), body.server_id) {
+        if !names_labelled(&ctx.settings, body.section(), body.server_id) {
             return Err(ctx.error(400, "serverId must be a server with a version name."));
         }
         return Ok(as_sent());
     }
     // An id that is no server of this quality names none, so it is no reason
     // to leave the user's targets for the default server.
-    if requested_server(&settings, body).is_some() {
+    if requested_server(&ctx.settings, body).is_some() {
         return Ok(as_sent());
     }
     let targets = requesttargets::effective(
-        &settings,
+        &ctx.settings,
         user.0.request_targets.as_deref(),
         body.media_type,
     );
@@ -765,7 +759,13 @@ fn plan_seasons(
     requested
         .iter()
         .copied()
-        .filter(|s| !covered.contains(s))
+        .filter(|s| {
+            if covered.contains(s) {
+                return false;
+            }
+            covered.push(*s);
+            true
+        })
         .collect()
 }
 
@@ -1182,7 +1182,7 @@ async fn look_up(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Loo
     let request_user = request_user(ctx, user, body, &actor).await?;
     // Refuses what no server takes before anyone is asked; `prepare` asks
     // again under the lock.
-    asked_for(ctx, body, &request_user).await?;
+    asked_for(ctx, body, &request_user)?;
     // A spent quota is refused without asking TMDB; `prepare` checks again
     // under the lock.
     checked_quota(ctx, user, body, &request_user).await?;
@@ -1219,7 +1219,7 @@ async fn prepare(
         resolved,
     } = found;
     let movie = body.media_type == "movie";
-    let Asked { bodies, routed } = asked_for(ctx, body, &request_user).await?;
+    let Asked { bodies, routed } = asked_for(ctx, body, &request_user)?;
     let (quota, ignore_quota) = checked_quota(ctx, user, body, &request_user).await?;
     let anime = super::tv::is_anime(&details);
     let db = &ctx.state.db;
@@ -1319,6 +1319,16 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
         Err(answer) => return answer,
     };
     let guard = REQUEST_LOCK.lock().await;
+    // Use one snapshot for target expansion, routing and the insert hooks.
+    let settings = match ctx.state.settings.current().await {
+        Ok(s) => s,
+        Err(err) => return Outcome::forward(format!("reading settings: {err:#}")),
+    };
+    let refreshed = Ready {
+        settings,
+        ..ctx.clone()
+    };
+    let ctx = &refreshed;
     let p = match prepare(ctx, user, body, found).await {
         Ok(p) => p,
         Err(answer) => return answer,
@@ -1401,6 +1411,7 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
     // wait for Radarr or Sonarr, and make no claim of their own: they move
     // on the statuses of these requests, unless one is replaced meanwhile,
     // and of their title.
+    let _deliveries = lc.state.sends.deliveries(&entities);
     drop(guard);
     lc.after_insert(&mut entities).await;
     let Some(entity) = entities.first() else {
@@ -2145,7 +2156,7 @@ mod tests {
             ..MediaRow::default()
         };
         assert_eq!(
-            plan_seasons(&[1, 2, 3], Some(&media), &[], Slot::Standard),
+            plan_seasons(&[1, 1, 2, 2, 3, 3], Some(&media), &[], Slot::Standard),
             vec![3],
             "available and processing seasons are covered"
         );
@@ -2192,6 +2203,10 @@ mod tests {
         let scratch = scratch::sqlite(tag).await?;
         scratch::run(&scratch.db, &USERS).await?;
         let kit = Kit::new(tag, scratch.db.clone(), settings)?;
+        kit.state
+            .settings
+            .update(|doc| *doc = kit.settings.data().clone())
+            .await?;
         Ok((scratch, kit))
     }
 

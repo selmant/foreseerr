@@ -42,7 +42,11 @@ fn target(value: &Value) -> Option<Slot> {
     if value.as_str() == Some(STANDARD) {
         return Some(Slot::Standard);
     }
-    value.as_i64().map(Slot::Service)
+    value
+        .as_f64()
+        .and_then(crate::librarymap::safe_integer)
+        .filter(|id| *id >= 0)
+        .map(Slot::Service)
 }
 
 /// In the order the requests are made: the standard copy first, as its
@@ -396,6 +400,9 @@ mod tests {
 
     #[test]
     fn only_existing_targets_are_saved() -> Result<()> {
+        assert_eq!(target(&json!(1.0)), Some(Slot::Service(1)));
+        assert_eq!(target(&json!(1.1)), None);
+        assert_eq!(target(&json!(1e20)), None);
         let settings = settings(None)?;
         let save = |stored: Option<&str>, sent: Value| updated(&settings, stored, &sent);
         assert_eq!(

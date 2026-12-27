@@ -570,6 +570,12 @@ async fn complete_related(
 ///
 /// Database errors.
 pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -> Result<()> {
+    // The scan holds the server write guard through this save. Use the
+    // persisted copy, never a pre-removal snapshot.
+    let current = lc.state.db.media_by_ids(&[media.id], false).await?.pop();
+    let Some(row) = current.as_ref().and_then(|m| m.service(row.service_id)) else {
+        return Ok(());
+    };
     let open = load_requests(
         lc,
         media.id,

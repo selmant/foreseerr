@@ -523,6 +523,12 @@ impl Arr<'_> {
         Ok(())
     }
 
+    pub(crate) async fn series_turn(&self, o: &SeriesOptions) -> tokio::sync::OwnedMutexGuard<()> {
+        SERIES_ADDS
+            .acquire((build_url(self.server, ""), o.tvdb_id))
+            .await
+    }
+
     /// `SonarrAPI.addSeries`. `aired` gives the aired order of a series
     /// Sonarr numbers in another one.
     ///
@@ -537,8 +543,16 @@ impl Arr<'_> {
         o: &SeriesOptions,
         aired: &dyn AiredSource,
     ) -> Result<SeriesAdded> {
-        let key = (build_url(self.server, ""), o.tvdb_id);
-        let _turn = SERIES_ADDS.acquire(key).await;
+        self.add_series_locked(o, aired, self.series_turn(o).await)
+            .await
+    }
+
+    pub(crate) async fn add_series_locked(
+        &self,
+        o: &SeriesOptions,
+        aired: &dyn AiredSource,
+        _turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<SeriesAdded> {
         self.add_series_inner(o, aired)
             .await
             .map_err(|e| e.context("Failed to add series"))

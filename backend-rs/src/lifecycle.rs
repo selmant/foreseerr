@@ -72,11 +72,36 @@ pub struct Sends(Mutex<HashMap<i64, Sending>>);
 struct Sending {
     /// How often the request was replaced since the start.
     replaced: u64,
+    // Held from approval until all background adds for this request exit.
+    delivery: std::sync::Weak<()>,
     /// Held during an add, so that the newest selection is sent last.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Sends {
+    pub(crate) fn delivery(&self, id: i64) -> Arc<()> {
+        let mut sends = crate::sync::lock(&self.0);
+        let entry = sends.entry(id).or_default();
+        let token = entry.delivery.upgrade().unwrap_or_default();
+        entry.delivery = Arc::downgrade(&token);
+        drop(sends);
+        token
+    }
+
+    pub(crate) fn delivering(&self, id: i64) -> bool {
+        crate::sync::lock(&self.0)
+            .get(&id)
+            .is_some_and(|s| s.delivery.strong_count() != 0)
+    }
+
+    pub(crate) fn deliveries(&self, group: &[Entity]) -> Vec<Arc<()>> {
+        group
+            .iter()
+            .filter(|e| e.row.status == APPROVED && matches!(e.row.slot(), Slot::Service(_)))
+            .map(|e| self.delivery(e.row.id))
+            .collect()
+    }
+
     fn replaced(&self, request_id: i64) -> u64 {
         crate::sync::lock(&self.0)
             .get(&request_id)
@@ -990,6 +1015,8 @@ impl Lc {
         };
         let lc = self.clone();
         let mut snapshot = e.clone();
+        let delivery = matches!(snapshot.row.slot(), Slot::Service(_))
+            .then(|| lc.state.sends.delivery(snapshot.row.id));
         tokio::spawn(async move {
             let arr = Arr {
                 client: &lc.state.servarr,
@@ -1019,6 +1046,7 @@ impl Lc {
                     lc.send_request_notification(&failed, media, Kind::MediaFailed);
                 }
             }
+            drop(delivery);
         });
         tracing::info!("Sent request to Radarr");
         Ok(false)
@@ -1286,6 +1314,8 @@ impl Lc {
         timeout: Option<std::time::Duration>,
     ) {
         let lc = self.clone();
+        let delivery = matches!(snapshot.row.slot(), Slot::Service(_))
+            .then(|| lc.state.sends.delivery(snapshot.row.id));
         tokio::spawn(async move {
             let arr = Arr {
                 client: &lc.state.servarr,
@@ -1300,6 +1330,7 @@ impl Lc {
                 log_superseded(&snapshot, None);
                 return;
             }
+            let series_turn = arr.series_turn(&options).await;
             let closed = lc.closed_by_now(&mut snapshot).await;
             if matches!(closed, Ok(true)) {
                 return;
@@ -1311,7 +1342,7 @@ impl Lc {
                 let SeriesAdded {
                     series: added,
                     left_out_seasons,
-                } = arr.add_series(&options, &aired).await?;
+                } = arr.add_series_locked(&options, &aired, series_turn).await?;
                 lc.record_service(&snapshot, &server, &added).await?;
                 let mut entity = snapshot.clone();
                 if !left_out_seasons.is_empty() {
@@ -1375,6 +1406,7 @@ impl Lc {
                 }
                 lc.send_request_notification(&failed, media, Kind::MediaFailed);
             }
+            drop(delivery);
         });
     }
 
