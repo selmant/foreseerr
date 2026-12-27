@@ -465,7 +465,12 @@ async fn a_hanging_server_holds_up_only_its_own_press() -> anyhow::Result<()> {
     };
     let quick = post(&kit, DUB, movie(MOVIE));
     let wait = std::time::Duration::from_secs(20);
-    let (status, answer) = tokio::time::timeout(wait, quick).await??;
+    // Keep polling the other copy: only the HTTP response should stall,
+    // not an unrelated transaction in the same request future.
+    let (status, answer) = tokio::select! {
+        answer = &mut slow => anyhow::bail!("slow request finished first: {answer:?}"),
+        result = tokio::time::timeout(wait, quick) => result??,
+    };
     assert_eq!(status, 201, "another dub is asked for meanwhile: {answer}");
     assert_eq!(
         made(db).await?,
