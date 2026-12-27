@@ -179,10 +179,9 @@ impl Query {
         Ok(Self(map))
     }
 
-    /// Without the external-rating filters.
-    pub(super) fn without_rating_filters(mut self) -> Self {
-        self.0
-            .retain(|key, _| !EXTERNAL_FILTER_KEYS.contains(&key.as_str()));
+    /// Without these filters.
+    pub(super) fn without(mut self, keys: &[&str]) -> Self {
+        self.0.retain(|key, _| !keys.contains(&key.as_str()));
         self
     }
 

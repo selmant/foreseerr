@@ -290,6 +290,7 @@ pub(super) fn season<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         } else {
             None
         };
+        let episodes_from_tvdb = from_tvdb.is_some();
         let fetched = match from_tvdb {
             Some(season) => Ok(season),
             None => ctx.state.tmdb.tv_season(id, season_number, &language).await,
@@ -326,6 +327,10 @@ pub(super) fn season<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             if let Some(value) = season.get(source) {
                 out.insert(String::from(key), value.clone());
             }
+        }
+        // Single episodes are requested by TVDB's ids, and these are TMDB's.
+        if !episodes_from_tvdb {
+            out.insert(String::from("episodeRequestsEnabled"), Value::Bool(false));
         }
         ctx.json(&Value::Object(out))
     })
@@ -749,6 +754,11 @@ mod tests {
                 json.pointer("/episodes/1/id"),
                 Some(&json!(12)),
                 "TMDB's episodes"
+            );
+            assert_eq!(
+                json.get("episodeRequestsEnabled"),
+                Some(&json!(false)),
+                "and their ids are not TVDB's"
             );
         }
         Ok(())

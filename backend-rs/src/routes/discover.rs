@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use super::browsefilter::{filter_discover_results, to_tmdb_discover_genres};
 use super::calendarquery::JsDate;
 use super::discoverkit::{
-    region_language, watched_sets, BrowseFilters, Kind, Param, Query, RegionLanguage, FLAG_PARAMS,
-    RATING_PARAMS,
+    region_language, watched_sets, BrowseFilters, Kind, Param, Query, RegionLanguage,
+    EXTERNAL_FILTER_KEYS, FLAG_PARAMS, RATING_PARAMS,
 };
 use super::metadata::http_status;
 use super::movie::{languages, map_movie_result, picked, RelatedTitles};
@@ -206,9 +206,9 @@ async fn prelude(
     let mut query =
         query.with_filter_defaults(settings.and_then(|s| s.discover_filter_defaults.as_deref()));
     // These lists have external ratings from MDBList only. Without its key
-    // no title has one, and the settings to change the filters are hidden.
+    // no title has one, so a saved filter could only empty them.
     if ctx.settings.str("/mdblist/apiKey").trim().is_empty() {
-        query = query.without_rating_filters();
+        query = query.without(&EXTERNAL_FILTER_KEYS);
     }
     let region = region_language(
         ctx,
