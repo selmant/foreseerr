@@ -754,6 +754,10 @@ impl Ctx {
         Self { state, head, body }
     }
 
+    /// Answer the request. The handler is a task of its own: when the client
+    /// disconnects the server drops this future, and a handler dropped with
+    /// it would stop half way, for example with a request approved but never
+    /// sent to Radarr. Only the wait for its answer is given up.
     async fn run(self, native: Native) -> Response<Body> {
         let Self { state, head, body } = self;
         let parsed = if head.method == Method::GET {
@@ -764,6 +768,25 @@ impl Ctx {
                 Err(response) => return response,
             }
         };
+        let (method, headers) = (head.method.clone(), head.headers.clone());
+        detached(Self::answer(state, head, parsed, native))
+            .await
+            .unwrap_or_else(|| {
+                respond::json_status(
+                    500,
+                    &method,
+                    &headers,
+                    &serde_json::json!({ "message": "Internal Server Error" }),
+                )
+            })
+    }
+
+    async fn answer(
+        state: Shared,
+        head: Parts,
+        parsed: Result<Option<Value>, Fallback>,
+        native: Native,
+    ) -> Response<Body> {
         // Once the validator passed the request, `req.body` is what it
         // left there (defaults applied, form bodies parsed).
         let sure = head.extensions.get::<crate::openapi::Unsure>().is_none();
@@ -781,6 +804,18 @@ impl Ctx {
         match outcome {
             Outcome::Done(res) => res,
             Outcome::Forward(fallback) => fallback.respond(&head),
+        }
+    }
+}
+
+/// Run `work` to its end even when the returned future is dropped; `None`
+/// when it panicked.
+async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    match tokio::spawn(work).await {
+        Ok(out) => Some(out),
+        Err(e) => {
+            tracing::error!("a request handler failed: {e}");
+            None
         }
     }
 }
@@ -1179,6 +1214,30 @@ pub(super) mod testkit {
                 tracing::trace!("{e}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_handler_outlives_its_client() -> anyhow::Result<()> {
+        let (reached, at_the_call) = tokio::sync::oneshot::channel::<()>();
+        let (answer, upstream) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let waiting = tokio::spawn(super::detached(async move {
+            // Saved; now a slow call to Radarr before the title is sent.
+            reached.send(()).ok();
+            upstream.await.ok();
+            done.send(()).ok();
+        }));
+        at_the_call.await?;
+        waiting.abort();
+        assert!(
+            waiting.await.is_err_and(|e| e.is_cancelled()),
+            "the client is gone"
+        );
+        answer
+            .send(())
+            .map_err(|()| anyhow::anyhow!("the handler was dropped with its client"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished).await??;
+        Ok(())
     }
 
     impl Kit {
