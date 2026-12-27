@@ -58,6 +58,10 @@ const OVERLAP_MS: i64 = 10 * 60_000;
 /// How long a file that is still there may yet go through the delete of a
 /// replace that failed or was interrupted.
 const DELETE_GRACE_MS: i64 = 3_600_000;
+/// How long after an interrupted replace its file may still be missed.
+/// Older versions left such records for good, and an episode deleted since
+/// then was deleted on purpose.
+const INTERRUPTED_MS: i64 = 86_400_000;
 /// Sonarr's `EpisodeHistoryEventType.DownloadFolderImported`.
 const IMPORTED: i64 = 3;
 
@@ -384,7 +388,8 @@ async fn check_server(
 
 /// Records left `rejecting` by a replace that was interrupted wait for a
 /// decision again. `actedByUserId` stays, so [`resolve_gone`] finishes the
-/// replace when the file was deleted already.
+/// replace when the file was deleted already, but not after
+/// [`INTERRUPTED_MS`].
 async fn release_interrupted(db: &Db) -> Result<()> {
     let rows = db
         .rows(
@@ -392,6 +397,11 @@ async fn release_interrupted(db: &Db) -> Result<()> {
             &[],
         )
         .await?;
+    let before = Utc::from_unix_millis(crate::clock::now_millis() - INTERRUPTED_MS);
+    let release = format!(
+        r#"UPDATE "servarr_intervention" SET "state" = 'active', "cleanupError" = ?1, "actedByUserId" = CASE WHEN "updatedAt" < {} THEN NULL ELSE "actedByUserId" END, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2 AND "state" = 'rejecting'"#,
+        date_param(db, 3)
+    );
     for id in rows
         .iter()
         .filter_map(|r| r.get("id").and_then(Value::as_i64))
@@ -400,10 +410,11 @@ async fn release_interrupted(db: &Db) -> Result<()> {
             continue;
         }
         db.execute(
-            r#"UPDATE "servarr_intervention" SET "state" = 'active', "cleanupError" = ?1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2 AND "state" = 'rejecting'"#,
+            &release,
             &[
                 Bind::Text(String::from("Replacing the file was interrupted.")),
                 Bind::Int(id),
+                date_bind(db, &before),
             ],
         )
         .await?;
@@ -1225,6 +1236,40 @@ mod tests {
             "with a search"
         );
         assert_eq!(child_status(db).await?, 2, "the child waits for a file");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replace_interrupted_long_ago_is_not_finished() -> Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("trackcheck-long-ago").await?;
+        let db = &scratch.db;
+        seed_record(db, 9006, "rejecting", true).await?;
+        crate::dbtx::scratch::run(
+            db,
+            &[r#"UPDATE "servarr_intervention" SET "updatedAt" = datetime('now', '-3 days')"#],
+        )
+        .await?;
+        let (port, writes) = fake_sonarr(Failing::default()).await?;
+        let server = sonarr_at(port);
+        let kit = crate::routes::testkit::Kit::new(
+            "trackcheck-long-ago",
+            db.clone(),
+            json!({"sonarr": [server.clone()]}),
+        )?;
+        // Watched and deleted by a cleanup app meanwhile.
+        kit.state
+            .servarr
+            .call(&server, Method::DELETE, "/episodefile/77", &[], None, None)
+            .await?;
+        release_interrupted(db).await?;
+        resolve_gone(&kit.state, &kit.settings, &server, 1, None).await?;
+        let record = load(db, 9006).await?.ok_or_else(|| anyhow!("record"))?;
+        assert_eq!(record.resolution.as_deref(), Some("disappeared"));
+        assert_eq!(
+            sent(&writes),
+            [request("DELETE", "/episodefile/77")],
+            "nothing is monitored or searched"
+        );
         Ok(())
     }
 
