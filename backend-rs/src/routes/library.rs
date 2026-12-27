@@ -177,13 +177,7 @@ fn parse_browse(raw: &str) -> Result<BrowseQuery, String> {
             if genre_values > MAX_GENRES {
                 return Err(String::from("many genre values"));
             }
-            genres.extend(
-                value
-                    .split(',')
-                    .map(js_trim)
-                    .filter(|g| !g.is_empty())
-                    .map(str::to_owned),
-            );
+            genres.push(js_trim(&value).to_owned());
             continue;
         }
         repeated(&mut seen, key)?;
@@ -211,6 +205,7 @@ fn parse_browse(raw: &str) -> Result<BrowseQuery, String> {
             }
         }
     }
+    genres.retain(|g| !g.is_empty());
     if !genres.is_empty() {
         query.genre = Some(genres);
     }
@@ -287,19 +282,10 @@ fn browse_query(q: &Map<String, Value>, take: i64, skip: i64) -> Result<BrowseQu
         Some(Value::String(s)) if s.is_empty() => Vec::new(),
         Some(Value::Array(items)) => items
             .iter()
-            .flat_map(|item| {
-                crate::media::js_string(Some(item))
-                    .split(',')
-                    .map(|g| js_trim(g).to_owned())
-                    .collect::<Vec<_>>()
-            })
+            .map(|item| js_trim(&crate::media::js_string(Some(item))).to_owned())
             .filter(|g| !g.is_empty())
             .collect(),
-        Some(other) => crate::media::js_string(Some(other))
-            .split(',')
-            .map(|g| js_trim(g).to_owned())
-            .filter(|g| !g.is_empty())
-            .collect(),
+        Some(other) => vec![js_trim(&crate::media::js_string(Some(other))).to_owned()],
     };
     if genres.len() > MAX_GENRES {
         return Err(String::from("many genre values"));
@@ -625,11 +611,7 @@ mod tests {
                 q: Some(String::from("x")),
                 media_type: None,
                 watched: None,
-                genre: Some(vec![
-                    String::from("Drama"),
-                    String::from("War"),
-                    String::from("Politics")
-                ]),
+                genre: Some(vec![String::from("Drama"), String::from("War, Politics")]),
                 year_from: Some(1990),
                 year_to: None,
                 sort: "title",

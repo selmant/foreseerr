@@ -828,7 +828,8 @@ pub fn browse_params(
         params.push(("Filters", String::from(filter)));
     }
     if let Some(genres) = query.genre.as_ref().filter(|g| !g.is_empty()) {
-        params.push(("Genres", genres.join(",")));
+        // Jellyfin splits this list on `|`; genre names may hold a comma.
+        params.push(("Genres", genres.join("|")));
     }
     if let Some(years) = production_years(query.year_from, query.year_to, current_year)? {
         params.push(("Years", years));
@@ -1005,7 +1006,7 @@ mod tests {
             q: Some(String::from("star")),
             media_type: Some("tv"),
             watched: Some("inProgress"),
-            genre: Some(vec![String::from("Drama"), String::from("War")]),
+            genre: Some(vec![String::from("Drama"), String::from("War, Politics")]),
             year_from: Some(2001),
             year_to: Some(1999),
             sort: "title",
@@ -1017,7 +1018,7 @@ mod tests {
         let text: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(
             text.join("&"),
-            "userId=u1&IncludeItemTypes=Series&Recursive=true&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount&SearchTerm=star&Filters=IsResumable&Genres=Drama,War&Years=1999,2000,2001",
+            "userId=u1&IncludeItemTypes=Series&Recursive=true&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&Years=1999,2000,2001",
             "params"
         );
         assert_eq!(

@@ -2536,6 +2536,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Episode'
+        episodeRequestsEnabled:
+          type: boolean
+          description: False when the episode ids are TMDB's, so single episodes can't be requested by them.
     TvDetails:
       type: object
       properties:

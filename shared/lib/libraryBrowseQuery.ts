@@ -65,10 +65,7 @@ const asGenres = (value: unknown): string[] | undefined => {
     return undefined;
   }
   const list = Array.isArray(value) ? value : [value];
-  const genres = list
-    .flatMap((entry) => String(entry).split(','))
-    .map((entry) => entry.trim())
-    .filter(Boolean);
+  const genres = list.map((entry) => String(entry).trim()).filter(Boolean);
   return genres.length ? genres : undefined;
 };
 

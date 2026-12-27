@@ -1191,6 +1191,7 @@ mod spec_coverage {
 pub(super) mod testkit {
     use std::sync::Arc;
 
+    use anyhow::Context as _;
     use axum::http::Method;
     use http_body_util::BodyExt;
     use serde_json::Value;
@@ -1256,6 +1257,19 @@ pub(super) mod testkit {
                 settings,
                 dir,
             })
+        }
+
+        /// The same kit with every outgoing call refused at once, as when
+        /// the services behind it are down.
+        pub(in crate::routes) fn offline(mut self) -> anyhow::Result<Self> {
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:1")?)
+                .build()?;
+            let state = Arc::get_mut(&mut self.state).context("the state is already shared")?;
+            state.tmdb = crate::tmdb::TmdbClient::new(client.clone());
+            state.ratings = crate::ratings::Ratings::new(client.clone());
+            state.outbound = client;
+            Ok(self)
         }
 
         /// `native` for `method uri` by a user with these permissions

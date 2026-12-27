@@ -46,7 +46,7 @@ pub(super) const FLAG_PARAMS: [Param; 5] = [
 ];
 
 /// The external-rating browse filters (`DiscoverImdbRatingGte` ...
-/// `DiscoverIncludeNoRating`); `includeNoRating` defaults to `true`.
+/// `DiscoverIncludeNoRating`); a missing `includeNoRating` is `true`.
 pub(super) const RATING_PARAMS: [Param; 13] = [
     ("imdbRatingGte", Kind::Num),
     ("imdbRatingLte", Kind::Num),
@@ -131,7 +131,22 @@ impl Query {
         let Some(validated) = super::params::query(ctx) else {
             return Self::parse(ctx.req.uri.query(), params, defaults);
         };
-        let sent = crate::openapi::request::parse_query(ctx.req.uri.query().unwrap_or(""));
+        Self::from_validated(
+            validated,
+            ctx.req.uri.query().unwrap_or(""),
+            params,
+            defaults,
+        )
+    }
+
+    /// The validator's query, given the `raw` one the client sent.
+    fn from_validated(
+        validated: Map<String, Value>,
+        raw: &str,
+        params: &[&[Param]],
+        defaults: &[(&str, Value)],
+    ) -> Result<Self, String> {
+        let sent = crate::openapi::request::parse_query(raw);
         let mut map = Map::new();
         for (key, value) in validated {
             let declared = params
@@ -148,6 +163,11 @@ impl Query {
                 // A spec default the route doesn't read, as before.
                 continue;
             }
+            // A spec default would keep the user's saved one out. Left out,
+            // these read as the spec's default anyway.
+            if BOOLEAN_DEFAULT_KEYS.contains(&key.as_str()) && !sent.contains_key(&key) {
+                continue;
+            }
             // A whole float (`1e3` coerced) is the integer JavaScript holds.
             map.insert(key, crate::tmdb::js_numbers(value));
         }
@@ -157,6 +177,12 @@ impl Query {
             }
         }
         Ok(Self(map))
+    }
+
+    /// Without these filters.
+    pub(super) fn without(mut self, keys: &[&str]) -> Self {
+        self.0.retain(|key, _| !keys.contains(&key.as_str()));
+        self
     }
 
     /// A query from parts, for tests and for routes that build one.
@@ -688,7 +714,8 @@ impl BrowseFilters {
             runtime_lte: number("withRuntimeLte"),
             series_status_ids,
             external,
-            include_no_rating: query.get("includeNoRating") != Some(&Value::from("false")),
+            // The validator's boolean, or a saved default's text.
+            include_no_rating: query.text("includeNoRating") != "false",
         }
     }
 
@@ -720,14 +747,25 @@ impl BrowseFilters {
         self.external.iter().take(10).any(Option::is_some)
     }
 
+    /// The original languages to keep: `en|ko` is either, `all` is no filter.
+    pub(super) fn languages(&self) -> impl Iterator<Item = &str> {
+        self.language
+            .as_deref()
+            .filter(|l| *l != "all")
+            .unwrap_or("")
+            .split('|')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+    }
+
     /// `needsTmdbBrowseFilters`.
-    pub(super) const fn needs_tmdb(&self) -> bool {
+    pub(super) fn needs_tmdb(&self) -> bool {
         self.vote_average_gte.is_some()
             || self.vote_average_lte.is_some()
             || self.vote_count_gte.is_some()
             || self.vote_count_lte.is_some()
             || !self.genre_ids.is_empty()
-            || self.language.is_some()
+            || self.languages().next().is_some()
             || self.movie_release_date_gte.is_some()
             || self.movie_release_date_lte.is_some()
             || self.tv_first_air_date_gte.is_some()
@@ -737,9 +775,10 @@ impl BrowseFilters {
             || !self.series_status_ids.is_empty()
     }
 
-    /// `hasBrowseQueryFilters`.
+    /// `hasBrowseQueryFilters`. `includeNoRating` alone filters nothing: it
+    /// says what happens to unrated titles once a rating is asked for.
     pub(super) fn any(&self) -> bool {
-        self.needs_tmdb() || self.needs_mdblist() || !self.include_no_rating
+        self.needs_tmdb() || self.needs_mdblist()
     }
 }
 
@@ -913,7 +952,7 @@ mod tests {
         Query::parse(
             Some(raw),
             &[&PARAMS, &FLAG_PARAMS, &RATING_PARAMS],
-            &[("page", json!(1)), ("includeNoRating", json!(true))],
+            &[("page", json!(1))],
         )
     }
 
@@ -927,7 +966,7 @@ mod tests {
         );
         assert_eq!(
             key("page=2&type=movie").ok().as_deref(),
-            Some(r#"[["includeNoRating",true],["page",2],["type","movie"]]"#),
+            Some(r#"[["page",2],["type","movie"]]"#),
             "sorted pairs"
         );
         assert_ne!(key("page=2"), key("page=3"), "the page does");
@@ -941,7 +980,6 @@ mod tests {
         assert_eq!(q.get("voteAverageGte"), Some(&json!(7.5)), "number");
         assert!(q.truthy("hideUnmapped"), "boolean");
         assert_eq!(q.get("page"), Some(&json!(1)), "default page");
-        assert_eq!(q.get("includeNoRating"), Some(&json!(true)), "default flag");
         assert_eq!(q.text("type"), "tv", "enum");
         for raw in [
             "x=1",
@@ -973,8 +1011,8 @@ mod tests {
         assert_eq!(q.get("genre"), Some(&json!("18")), "string");
         assert_eq!(
             q.get("includeNoRating"),
-            Some(&json!(true)),
-            "the validator's default wins"
+            Some(&json!("false")),
+            "saved flag"
         );
         let ignored = parse("ignoreDiscoverDefaults=true")
             .unwrap_or_default()
@@ -1004,6 +1042,46 @@ mod tests {
         );
         assert!(!f.needs_trakt_rating(), "no trakt gate");
         assert!(f.any(), "filters on");
+    }
+
+    #[test]
+    fn unrated_titles_go_when_asked() {
+        let stored = Some(r#"{"includeNoRating":false}"#);
+        // The validator's query for what the client sent.
+        let include = |sent: &str, validated: bool| {
+            let validated = json!({"page": 1, "includeNoRating": validated});
+            Query::from_validated(
+                validated.as_object().cloned().unwrap_or_default(),
+                sent,
+                &[&PARAMS, &RATING_PARAMS],
+                &[],
+            )
+            .map(|q| {
+                (
+                    BrowseFilters::parse(&q).include_no_rating,
+                    BrowseFilters::parse(&q.with_filter_defaults(stored)).include_no_rating,
+                )
+            })
+        };
+        assert_eq!(
+            include("includeNoRating=false", false),
+            Ok((false, false)),
+            "unticked"
+        );
+        assert_eq!(
+            include("page=1", true),
+            Ok((true, false)),
+            "the saved default counts when the client says nothing"
+        );
+        assert_eq!(
+            include("includeNoRating=true", true),
+            Ok((true, true)),
+            "the client's choice beats the saved one"
+        );
+        assert!(
+            !BrowseFilters::parse(&Query::default().with_filter_defaults(stored)).any(),
+            "filters nothing without a rating to check"
+        );
     }
 
     #[test]
