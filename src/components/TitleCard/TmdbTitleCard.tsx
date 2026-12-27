@@ -144,13 +144,16 @@ const TmdbTitleCard = ({
   voteAverage,
   mediaInfo,
 }: TmdbTitleCardProps) => {
-  const { hasPermission } = useUser();
+  const { hasPermission, user } = useUser();
+  const needsRequests =
+    type &&
+    user?.effectiveRequestTargets?.[type]?.some((t) => t !== 'standard');
   const { currentSettings } = useSettings();
   const { isHidden, hide, hideAllUnmapped } = useHiddenUnmappedTitles();
   const hideKey = unmappedHideKey(source, sourceId, ratingKey);
   const resolvedTmdbId = hasTmdbId(tmdbId) ? tmdbId : undefined;
   const rowPosterPath = tmdbPosterPath(posterPath);
-  // The row carries everything the closed card shows, so details only add
+  // Named copies need the requests omitted from provider rows. Otherwise details add
   // the overview of the open card. A row without the score or ratings the
   // idle badges show still paints at once, but gets its details as it scrolls
   // into view: hovering must not be what makes a poster's ratings appear.
@@ -158,6 +161,7 @@ const TmdbTitleCard = ({
     resolvedTmdbId && type && originalTitle && rowPosterPath && !libraryMode
   );
   const detailsOnView =
+    needsRequests ||
     !paintFromRow ||
     !rowCoversIdleRatingBadges(
       { tmdbRating: voteAverage, ratings },
@@ -189,7 +193,17 @@ const TmdbTitleCard = ({
     : null;
   const detailsKey =
     (detailsWanted || (detailsOnView && inView)) && url ? url : null;
-  const { data: title, error } = useSWR<MovieDetails | TvDetails>(detailsKey);
+  const {
+    data: title,
+    error,
+    mutate: refreshDetails,
+  } = useSWR<MovieDetails | TvDetails>(detailsKey);
+  const rowKey = JSON.stringify([url, mediaInfo]);
+  const previousRow = useRef(rowKey);
+  useEffect(() => {
+    if (previousRow.current !== rowKey && detailsKey) void refreshDetails();
+    previousRow.current = rowKey;
+  }, [rowKey, detailsKey, refreshDetails]);
 
   const showUnmapped =
     Boolean(source) &&
@@ -228,6 +242,7 @@ const TmdbTitleCard = ({
             title?.mediaInfo?.watchlists?.length || isAddedToWatchlist
           }
           image={rowPosterPath}
+          awaitingRequests={!!needsRequests && !title}
           status={title ? title.mediaInfo?.status : mediaInfo?.status}
           requests={title?.mediaInfo?.requests}
           serviceStatuses={

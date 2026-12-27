@@ -20,6 +20,7 @@ import defineMessages from '@app/utils/defineMessages';
 import { cancelPending } from '@app/utils/deleteRequests';
 import {
   coveredSeasons,
+  retainedSeasons,
   editedRequests,
   isOpenRequest,
   matchesSlot,
@@ -276,7 +277,7 @@ const TvRequestModal = ({
   const { data: quota } = useSWR<QuotaResponse>(
     user &&
       (!requestOverrides?.user?.id || hasPermission(Permission.MANAGE_USERS))
-      ? `/api/v1/user/${requestOverrides?.user?.id ?? user.id}/quota`
+      ? `/api/v1/user/${requestOverrides?.user?.id ?? editRequest?.requestedBy?.id ?? user.id}/quota`
       : null
   );
 
@@ -315,19 +316,31 @@ const TvRequestModal = ({
     setEpisodeSeasonCount(0);
   }, [requestScope, watchAheadCount]);
 
+  const quotaOwner =
+    requestOverrides?.user?.id ?? editRequest?.requestedBy?.id ?? user?.id;
+  const retained = retainedSeasons(
+    mediaInfo?.requests,
+    editRequest?.requestGroup,
+    quotaOwner
+  );
+  const cost = (seasons: number[]) =>
+    seasons.filter((n) => !retained.has(n)).length;
+  const credit =
+    editRequest &&
+    editRequest.requestedBy?.id === quotaOwner &&
+    !editRequest.ignoreQuota
+      ? editRequest.requestGroup
+        ? cost(editingSeasons)
+        : (editRequest.tvQuotaUnits ?? editingSeasons.length)
+      : 0;
+  const budget = (quota?.tv.remaining ?? 0) + credit;
   const selectionQuotaUnits =
     requestScope === 'episodes'
       ? episodeSeasonCount
       : requestScope === 'watchAhead'
         ? 0
-        : selectedSeasons.length;
-  const currentlyRemaining =
-    (quota?.tv.remaining ?? 0) -
-    selectionQuotaUnits +
-    // A season of a group counts once, whatever the number of versions.
-    (edited.length > 1
-      ? editingSeasons.length
-      : (editRequest?.tvQuotaUnits ?? editingSeasons.length));
+        : cost(selectedSeasons);
+  const currentlyRemaining = budget - selectionQuotaUnits;
 
   const onEpisodeSelectionChange = useCallback(
     (
@@ -613,6 +626,7 @@ const TvRequestModal = ({
     if (
       quota?.tv.limit &&
       currentlyRemaining <= 0 &&
+      !retained.has(seasonNumber) &&
       !isSelectedSeason(seasonNumber)
     ) {
       return;
@@ -633,7 +647,8 @@ const TvRequestModal = ({
     // If the user has a quota and not enough requests for all seasons, block toggleAllSeasons
     if (
       quota?.tv.limit &&
-      (quota?.tv.remaining ?? 0) < unrequestedSeasons.length
+      budget < cost(unrequestedSeasons) &&
+      !isAllSeasons()
     ) {
       return;
     }
@@ -935,9 +950,9 @@ const TvRequestModal = ({
                             }
                           }}
                           className={`relative inline-flex h-5 w-10 flex-shrink-0 cursor-pointer items-center justify-center pt-2 focus:outline-none ${
-                            quota?.tv.remaining &&
-                            quota.tv.limit &&
-                            quota.tv.remaining < unrequestedSeasons.length
+                            quota?.tv.limit &&
+                            budget < cost(unrequestedSeasons) &&
+                            !isAllSeasons()
                               ? 'opacity-50'
                               : ''
                           }`}
@@ -1011,6 +1026,7 @@ const TvRequestModal = ({
                         const seasonIsQuotaBlocked =
                           !!quota?.tv.limit &&
                           currentlyRemaining <= 0 &&
+                          !retained.has(season.seasonNumber) &&
                           !isSelectedSeason(season.seasonNumber);
                         return (
                           <tr key={`season-${season.id}`}>

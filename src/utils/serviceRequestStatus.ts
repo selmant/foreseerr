@@ -116,19 +116,15 @@ export const slotStatus = (
     return stored;
   }
 
-  const open = (media?.requests ?? []).filter(
-    (request) =>
-      matchesSlot(request, false, serverId) &&
-      isOpenRequest(request) &&
-      (seasonNumber === undefined ||
-        request.seasons.some(
-          (season) =>
-            season.seasonNumber === seasonNumber &&
-            season.status !== MediaRequestStatus.COMPLETED
-        ))
-  );
-  const has = (status: MediaRequestStatus) =>
-    open.some((request) => request.status === status);
+  const statuses = (media?.requests ?? []).flatMap((request) => {
+    if (!matchesSlot(request, false, serverId) || !isOpenRequest(request))
+      return [];
+    if (seasonNumber === undefined) return [request.status];
+    return (request.seasons ?? [])
+      .filter((s) => s.seasonNumber === seasonNumber)
+      .map((s) => s.status);
+  });
+  const has = (status: MediaRequestStatus) => statuses.includes(status);
 
   if (has(MediaRequestStatus.APPROVED)) {
     return MediaStatus.PROCESSING;
@@ -358,7 +354,13 @@ export const requestedCopy = (
       status:
         !entry && request.status === MediaRequestStatus.COMPLETED
           ? 'completed'
-          : slotStatus({ ...media, requests: [request] }, request.serverId),
+          : versionStatus(
+              { ...media, requests: [request] },
+              request.serverId,
+              request.type === 'tv'
+                ? (request.seasons ?? []).map((s) => s.seasonNumber)
+                : []
+            ),
       downloadStatus: slotDownloads(media, request.serverId),
       serviceUrl: entry?.serviceUrl ?? undefined,
     };
@@ -413,3 +415,25 @@ export const versionStatus = (
     ? MediaStatus.DELETED
     : MediaStatus.UNKNOWN;
 };
+
+// A season still held by another charged version cannot be refunded and
+// does not cost another unit if it is selected again.
+export const retainedSeasons = (
+  requests: MediaRequest[] | undefined,
+  group: string | null | undefined,
+  owner: number | undefined
+) =>
+  new Set(
+    group && owner
+      ? (requests ?? [])
+          .filter(
+            (r) =>
+              r.requestGroup === group &&
+              r.requestedBy?.id === owner &&
+              !r.ignoreQuota &&
+              r.status !== MediaRequestStatus.DECLINED &&
+              r.status !== MediaRequestStatus.PENDING
+          )
+          .flatMap((r) => (r.seasons ?? []).map((s) => s.seasonNumber))
+      : []
+  );

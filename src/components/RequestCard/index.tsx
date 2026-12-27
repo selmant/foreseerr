@@ -14,7 +14,7 @@ import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import { deleteRequests } from '@app/utils/deleteRequests';
+import { cancelPending } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
 import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
 import { refreshRequestLists } from '@app/utils/requestLists';
@@ -259,6 +259,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
   const versionName = useVersionName(isGroup ? request.type : undefined);
 
   const refreshRequest = () => {
+    void mutate(url);
     revalidate();
     if (isGroup) {
       refreshRequestLists();
@@ -284,10 +285,7 @@ const RequestCard = ({ request, onTitleData }: RequestCardProps) => {
 
   const deleteRequest = async () => {
     try {
-      await deleteRequests(
-        pending.map((item) => item.id),
-        url
-      );
+      if (pending[0]) await cancelPending(pending[0], url);
     } catch {
       addToast(intl.formatMessage(messages.failedmodify), {
         appearance: 'error',

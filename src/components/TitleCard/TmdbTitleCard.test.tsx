@@ -91,14 +91,18 @@ const detailsOpened =
 
 const render = (
   item: WatchlistItem,
-  { opened = false }: { opened?: boolean } = {}
+  { opened = false, named = false }: { opened?: boolean; named?: boolean } = {}
 ) =>
   renderToStaticMarkup(
     <SWRConfig
       value={{
         provider: () => new Map(),
         fallback: {
-          '/api/v1/auth/me': { id: 1, permissions: 0 },
+          '/api/v1/auth/me': {
+            id: 1,
+            permissions: 0,
+            effectiveRequestTargets: named ? { tv: [7] } : undefined,
+          },
           ...cachedDetails,
         },
         use: opened
@@ -129,6 +133,21 @@ describe('Provider row title cards', () => {
     assert.ok(markup.includes('bg-green-500/80'));
     assert.equal(markup.includes('Details'), false);
     assert.equal(markup.includes('/details.jpg'), false);
+  });
+
+  it('keeps the poster but waits for request data before showing a named version status', () => {
+    const markup = render(
+      {
+        ...traktTile,
+        mediaInfo: {
+          ...traktTile.mediaInfo!,
+          serviceStatuses: [{ serviceId: 7, status: MediaStatus.AVAILABLE }],
+        },
+      },
+      { named: true }
+    );
+    assert.ok(markup.includes('Breaking Bad, 2008'));
+    assert.ok(!markup.includes('bg-green-500/80'));
   });
 
   it('shows the TMDB score from the row on first paint', () => {

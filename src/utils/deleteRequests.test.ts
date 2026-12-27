@@ -16,47 +16,23 @@ const original = {
 };
 const missing = { isAxiosError: true, response: { status: 404 } };
 
-it('does not cancel only the selected request if group details fail', async () => {
+it('withdraws a pending group in one call without requiring title metadata', async () => {
+  const calls: string[] = [];
+  axios.defaults.adapter = async (config) => {
+    calls.push(config.method + ' ' + config.url);
+    return { config, headers: {}, data: null, status: 204, statusText: 'OK' };
+  };
+  await cancelPending(original, title);
+  assert.deepEqual(calls, ['delete /api/v1/request/1?pendingGroup=true']);
+});
+it('propagates approval conflicts without falling back to individual deletion', async () => {
   const calls: string[] = [];
   axios.defaults.adapter = async (config) => {
     calls.push(String(config.method));
-    throw new Error('offline');
+    throw new Error('already approved');
   };
-  await assert.rejects(cancelPending(original, title), /offline/);
-  assert.deepEqual(calls, ['get']);
-});
-
-it('retries only remaining pending siblings after a partial cancellation', async () => {
-  const requests = [
-    original,
-    { ...original, id: 2 },
-    { ...original, id: 3, status: MediaRequestStatus.APPROVED },
-    { ...original, id: 4, requestGroup: 'b' },
-  ];
-  const deleted: string[] = [];
-  let fail = true;
-  axios.defaults.adapter = async (config) => {
-    if (config.method === 'delete') {
-      deleted.push(String(config.url));
-      if (fail && config.url?.endsWith('/2')) throw missing;
-    }
-    return {
-      config,
-      status: 200,
-      statusText: 'OK',
-      headers: {},
-      data: { mediaInfo: { requests } },
-    };
-  };
-  await assert.rejects(cancelPending(original, title));
-  requests.shift();
-  fail = false;
-  await cancelPending(original, title);
-  assert.deepEqual(deleted, [
-    '/api/v1/request/1',
-    '/api/v1/request/2',
-    '/api/v1/request/2',
-  ]);
+  await assert.rejects(cancelPending(original, title), /already approved/);
+  assert.deepEqual(calls, ['delete']);
 });
 it('accepts an absent request only after verifying the DELETE 404', async () => {
   const calls: string[] = [];
