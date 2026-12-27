@@ -1402,7 +1402,7 @@ fn merge(into: &mut Vec<(i64, bool)>, from: &[(i64, bool)]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
 
@@ -1459,7 +1459,11 @@ mod tests {
 
     /// Answer each request with the first route whose text is in its
     /// target, 404 otherwise; the port.
-    async fn serve(routes: Vec<(&'static str, u16, &'static str)>) -> Result<u16> {
+    ///
+    /// # Errors
+    ///
+    /// When no port can be had.
+    pub async fn serve(routes: Vec<(&'static str, u16, &'static str)>) -> Result<u16> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

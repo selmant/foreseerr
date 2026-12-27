@@ -57,7 +57,7 @@ const messages = defineMessages('components.RequestModal', {
   autoapproval: 'Automatic Approval',
   requesterror: 'Something went wrong while submitting the request.',
   watchProgressUnavailable:
-    "Jellyfin watch progress couldn't be read, so Watch Ahead wasn't changed. Try again once Jellyfin answers.",
+    "Jellyfin watch progress couldn't be read, so Watch Ahead wasn't changed. Try again once Jellyfin answers, or link the Jellyfin account again if this keeps happening.",
   noSeasonsAvailable:
     'All of the selected seasons are already requested or available.',
   noEpisodesAvailable:

@@ -55,6 +55,9 @@ const FIRST_LOOKBACK_MS: i64 = 24 * 3_600_000;
 /// How far each check reaches back into the previous one, for imports
 /// Sonarr dates a little before it lists them.
 const OVERLAP_MS: i64 = 10 * 60_000;
+/// How long a file that is still there may yet go through the delete of a
+/// replace that failed or was interrupted.
+const DELETE_GRACE_MS: i64 = 3_600_000;
 /// Sonarr's `EpisodeHistoryEventType.DownloadFolderImported`.
 const IMPORTED: i64 = 3;
 
@@ -410,7 +413,9 @@ async fn release_interrupted(db: &Db) -> Result<()> {
 
 /// Active records whose file Sonarr no longer has (upgraded or deleted)
 /// are resolved as disappeared. When a replace got as far as deleting the
-/// file, its episodes are searched first.
+/// file, its episodes are searched first. A replace whose file is still
+/// there after [`DELETE_GRACE_MS`] never deleted it, so it is forgotten:
+/// whoever deletes the file later doesn't want it back.
 async fn resolve_gone(
     state: &Arc<AppState>,
     settings: &Settings,
@@ -467,7 +472,20 @@ async fn resolve_gone(
                 record.resolved_at = Some(now.iso_string());
                 save(&state.db, &record, Some(&now)).await?;
             }
-            Ok(_) | Err(_) => {}
+            Ok(_) => {
+                let before = Utc::from_unix_millis(crate::clock::now_millis() - DELETE_GRACE_MS);
+                state
+                    .db
+                    .execute(
+                        &format!(
+                            r#"UPDATE "servarr_intervention" SET "actedByUserId" = NULL WHERE "id" = ?1 AND "state" = 'active' AND "actedByUserId" IS NOT NULL AND "updatedAt" < {}"#,
+                            date_param(&state.db, 2)
+                        ),
+                        &[Bind::Int(id), date_bind(&state.db, &before)],
+                    )
+                    .await?;
+            }
+            Err(_) => {}
         }
     }
     Ok(())
@@ -1194,6 +1212,7 @@ mod tests {
         assert_eq!(state_now().await?, "active", "its file is still there");
         assert!(sent(&writes).is_empty(), "so nothing is done unasked");
 
+        // The delete it had sent goes through after all.
         kit.state
             .servarr
             .call(&server, Method::DELETE, "/episodefile/77", &[], None, None)
@@ -1206,6 +1225,41 @@ mod tests {
             "with a search"
         );
         assert_eq!(child_status(db).await?, 2, "the child waits for a file");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replace_that_deleted_nothing_is_forgotten() -> Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("trackcheck-forgotten").await?;
+        let db = &scratch.db;
+        seed_record(db, 9004, "active", true).await?;
+        crate::dbtx::scratch::run(
+            db,
+            &[r#"UPDATE "servarr_intervention" SET "updatedAt" = datetime('now', '-61 minutes')"#],
+        )
+        .await?;
+        let (port, writes) = fake_sonarr(Failing::default()).await?;
+        let server = sonarr_at(port);
+        let kit = crate::routes::testkit::Kit::new(
+            "trackcheck-forgotten",
+            db.clone(),
+            json!({"sonarr": [server.clone()]}),
+        )?;
+        resolve_gone(&kit.state, &kit.settings, &server, 1, None).await?;
+        let record = load(db, 9004).await?.ok_or_else(|| anyhow!("record"))?;
+        assert_eq!(record.state, "active", "its file is still there");
+
+        // Watched, then deleted by a cleanup app.
+        kit.state
+            .servarr
+            .call(&server, Method::DELETE, "/episodefile/77", &[], None, None)
+            .await?;
+        sent(&writes);
+        resolve_gone(&kit.state, &kit.settings, &server, 1, None).await?;
+        let record = load(db, 9004).await?.ok_or_else(|| anyhow!("record"))?;
+        assert_eq!(record.resolution.as_deref(), Some("disappeared"));
+        assert!(sent(&writes).is_empty(), "nothing is searched");
+        assert_eq!(child_status(db).await?, 5, "the child stays done");
         Ok(())
     }
 

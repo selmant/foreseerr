@@ -2776,6 +2776,10 @@ components:
         episodeEndTvdbId:
           type: number
           nullable: true
+          description: >-
+            The last episode of a range. For watchAhead, the same as
+            episodeStartTvdbId once the requester has watched that episode
+            and no later one exists yet.
         watchAheadCount:
           type: integer
           nullable: true

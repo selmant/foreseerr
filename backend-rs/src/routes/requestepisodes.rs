@@ -52,7 +52,8 @@ async fn resolve(
 }
 
 /// The columns of the episode assignments a save writes: defined values
-/// that differ from the row (`undefined` leaves a column as it is).
+/// that differ from the row (`undefined` leaves a column as it is). An
+/// earlier selection's end is cleared: a watch-ahead reads its own there.
 pub(super) fn episode_columns(
     row: &RequestRow,
     r: &Resolved,
@@ -65,8 +66,8 @@ pub(super) fn episode_columns(
     if row.episode_start_tvdb_id != Some(r.start) {
         sets.push(("episodeStartTvdbId", Bind::Int(r.start)));
     }
-    if let Some(end) = r.end.filter(|end| row.episode_end_tvdb_id != Some(*end)) {
-        sets.push(("episodeEndTvdbId", Bind::Int(end)));
+    if row.episode_end_tvdb_id != r.end {
+        sets.push(("episodeEndTvdbId", Bind::OptInt(r.end)));
     }
     if let Some(count) = r
         .watch_ahead

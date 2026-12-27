@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 use super::syncutil::{axios_message, date_ph, int, iso, now_ms, opt_date_bind, parse_js_date, Tx};
 use super::JobCtx;
 use crate::db::{Bind, Db, EpisodeRequestRow, RequestRow};
+use crate::jellyfin::Item;
 use crate::library::{Lib, Link};
 use crate::lifecycle::{
     episode_code, episodes_done, log_out_of_order, Entity, EpisodesDone, Lc, APPROVED, COMPLETED,
@@ -91,6 +92,23 @@ pub struct PlayedEpisode {
     pub episode: Option<i64>,
     /// `UserData.Played === true`.
     pub played: bool,
+    /// `UserData.PlayCount > 0`: Jellyfin clears `Played` when an episode
+    /// is started again, but only "mark unwatched" clears the count.
+    pub started: bool,
+}
+
+impl PlayedEpisode {
+    /// A Jellyfin episode item.
+    #[must_use]
+    pub fn from_item(item: &Item) -> Self {
+        Self {
+            tvdb_id: item.provider("Tvdb").map(str::to_owned),
+            season: item.int("ParentIndexNumber"),
+            episode: item.int("IndexNumber"),
+            played: item.played(),
+            started: item.user_num("PlayCount").is_some_and(|n| n > 0.0),
+        }
+    }
 }
 
 /// `playedTvdbIdsFromJellyfin(catalog, items)`.
@@ -121,15 +139,26 @@ pub fn played_tvdb_ids(catalog: &[CatalogEpisode], items: &[PlayedEpisode]) -> H
     played
 }
 
+/// The episode a watch-ahead's window starts at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// The episode.
+    pub tvdb_id: i64,
+    /// Whether the viewer is past it: the window starts at the next one,
+    /// which may not exist yet.
+    pub watched: bool,
+}
+
 /// How far the viewer of a watch-ahead is, by TVDB id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Progress {
     /// The episodes in Jellyfin the viewer has played.
     pub played: HashSet<i64>,
-    /// Every episode in Jellyfin, played or not.
-    pub in_library: HashSet<i64>,
+    /// The episodes in Jellyfin the viewer never started, or marked
+    /// unwatched.
+    pub unwatched: HashSet<i64>,
     /// Where the request's window started last ([`recorded_start`]).
-    pub start: Option<i64>,
+    pub start: Option<Start>,
 }
 
 impl Progress {
@@ -138,15 +167,17 @@ impl Progress {
     pub fn read(
         catalog: &[CatalogEpisode],
         mut items: Vec<PlayedEpisode>,
-        start: Option<i64>,
+        start: Option<Start>,
     ) -> Self {
         let played = played_tvdb_ids(catalog, &items);
         for item in &mut items {
-            item.played = true;
+            item.played = !item.played && !item.started;
         }
+        let mut unwatched = played_tvdb_ids(catalog, &items);
+        unwatched.retain(|id| !played.contains(id));
         Self {
             played,
-            in_library: played_tvdb_ids(catalog, &items),
+            unwatched,
             start,
         }
     }
@@ -155,19 +186,24 @@ impl Progress {
 /// Where the window of `user_id`'s watch-ahead request `row` started last.
 ///
 /// An episode of `catalog`; `None` for another user's or another kind of
-/// request. TVDB sometimes replaces an announced episode's id: a start it no
+/// request. `episodeEndTvdbId` is the same episode once the viewer is past
+/// it. TVDB sometimes replaces an announced episode's id: a start it no
 /// longer has is found by its number.
 #[must_use]
-pub fn recorded_start(row: &RequestRow, user_id: i64, catalog: &[CatalogEpisode]) -> Option<i64> {
+pub fn recorded_start(row: &RequestRow, user_id: i64, catalog: &[CatalogEpisode]) -> Option<Start> {
     if row.episode_selection_type.as_deref() != Some("watchAhead")
         || row.requested_by_id != Some(user_id)
     {
         return None;
     }
     let start = row.episode_start_tvdb_id?;
+    let watched = row.episode_end_tvdb_id == Some(start);
     let mut regular = catalog.iter().filter(|e| e.season > 0);
     if regular.clone().any(|e| e.tvdb_id == start) {
-        return Some(start);
+        return Some(Start {
+            tvdb_id: start,
+            watched,
+        });
     }
     let gone = row.episodes.iter().find(|e| e.tvdb_id == start)?;
     let number = (gone.season_number, gone.episode_number);
@@ -175,15 +211,23 @@ pub fn recorded_start(row: &RequestRow, user_id: i64, catalog: &[CatalogEpisode]
         .clone()
         .find(|e| (e.season, e.episode) >= number)
         .or_else(|| regular.next_back())
-        .map(|e| e.tvdb_id)
+        .map(|e| Start {
+            tvdb_id: e.tvdb_id,
+            watched: match (e.season, e.episode).cmp(&number) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => watched,
+                std::cmp::Ordering::Greater => false,
+            },
+        })
 }
 
 /// The episodes to keep ready: `count` from after the last played one.
 ///
-/// Jellyfin forgets an episode when its file is deleted, so the window
-/// doesn't move back before its recorded start because fewer episodes are
-/// played than before. It does when the episodes it would move back to are
-/// still in Jellyfin: the viewer marked them unwatched, to start over say.
+/// Jellyfin forgets an episode when its file is deleted, so fewer played
+/// episodes than before don't move the window back before its recorded
+/// start. The unwatched episodes in Jellyfin right before it do: the viewer
+/// marked them unwatched, to start over say. A deleted, played or restarted
+/// episode ends that run, so seasons skipped earlier don't count.
 #[must_use]
 pub fn watch_ahead_window(
     catalog: &[CatalogEpisode],
@@ -192,31 +236,33 @@ pub fn watch_ahead_window(
 ) -> Vec<CatalogEpisode> {
     let regular: Vec<&CatalogEpisode> = catalog.iter().filter(|e| e.season > 0).collect();
     let take = usize::try_from(watch_ahead_count(Some(count))).unwrap_or(0);
-    let unplayed = regular
+    let after_played = regular
         .iter()
         .rposition(|e| progress.played.contains(&e.tvdb_id))
         .map_or(0, |i| i + 1);
-    let start = regular
-        .iter()
-        .position(|e| progress.start == Some(e.tvdb_id))
-        .unwrap_or(0);
+    let recorded = progress.start.map_or(0, |start| {
+        regular
+            .iter()
+            .position(|e| e.tvdb_id == start.tvdb_id)
+            .map_or(0, |i| i + usize::from(start.watched))
+    });
+    let reached = after_played.max(recorded);
     let marked_unwatched = regular
         .iter()
-        .take(start)
-        .skip(unplayed)
-        .take(take)
-        .all(|e| progress.in_library.contains(&e.tvdb_id));
-    let first = if marked_unwatched { unplayed } else { start };
+        .take(reached)
+        .rev()
+        .take_while(|e| progress.unwatched.contains(&e.tvdb_id))
+        .count();
     regular
         .into_iter()
-        .skip(first)
+        .skip(reached - marked_unwatched)
         .take(take)
         .cloned()
         .collect()
 }
 
 /// The start to record for a window: its first episode, or the last one of
-/// the series when the viewer has watched them all.
+/// the series, as watched, when the window is empty.
 #[must_use]
 pub fn window_start<'a>(
     catalog: &'a [CatalogEpisode],
@@ -564,6 +610,12 @@ async fn insert_episodes(job: &JobCtx, request_id: i64, episodes: &[NewEpisode])
         return Ok(());
     }
     let mut tx = Tx::begin(&job.state.db).await?;
+    insert_episodes_in(&mut tx, request_id, episodes).await?;
+    tx.commit().await
+}
+
+/// [`insert_episodes`] as part of a transaction.
+async fn insert_episodes_in(tx: &mut Tx, request_id: i64, episodes: &[NewEpisode]) -> Result<()> {
     for e in episodes {
         tx.insert_id(
             r#"INSERT INTO "episode_request" ("tvdbId", "seasonNumber", "episodeNumber", "title", "airDate", "status", "requestId") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING CAST("id" AS BIGINT) AS "id""#,
@@ -579,7 +631,7 @@ async fn insert_episodes(job: &JobCtx, request_id: i64, episodes: &[NewEpisode])
         )
         .await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
 fn episode_int(e: &Value, key: &str) -> Option<i64> {
@@ -658,6 +710,14 @@ fn window_inactive(window: &HashSet<i64>, removed: &HashSet<i64>) -> bool {
     !window.is_empty() && window.iter().all(|t| removed.contains(t))
 }
 
+/// Whether Sonarr says the series has ended.
+fn has_ended(series: &Value) -> Result<bool> {
+    match series.get("status") {
+        Some(Value::String(s)) => Ok(s.to_lowercase() == "ended"),
+        _ => Err(anyhow!("toLowerCase is missing")),
+    }
+}
+
 /// `reconcileRequest`.
 async fn reconcile(job: &JobCtx, lc: &Lc, request: &mut Entity, context: &Context) -> Result<()> {
     let mut by_tvdb: HashMap<i64, &Value> = HashMap::new();
@@ -693,7 +753,10 @@ async fn reconcile(job: &JobCtx, lc: &Lc, request: &mut Entity, context: &Contex
         inserted = !fresh.is_empty();
         additions.extend(fresh.iter().map(|e| e.tvdb_id));
     } else if selection.as_deref() == Some("watchAhead") {
-        let expansion = expand_watch_ahead(job, request, &by_tvdb, &mut additions).await?;
+        let Some(expansion) = expand_watch_ahead(job, request, &by_tvdb, &mut additions).await?
+        else {
+            return Ok(());
+        };
         catalog_ready = expansion.ready;
         caught_up = expansion.caught_up;
         inserted = expansion.inserted;
@@ -822,14 +885,7 @@ async fn reconcile(job: &JobCtx, lc: &Lc, request: &mut Entity, context: &Contex
         Some("watchAhead") => catalog_ready && caught_up,
         _ => false,
     };
-    let ended = if reads_status {
-        match context.series.get("status") {
-            Some(Value::String(s)) => s.to_lowercase() == "ended",
-            _ => return Err(anyhow!("toLowerCase is missing")),
-        }
-    } else {
-        false
-    };
+    let ended = reads_status && has_ended(&context.series)?;
     let may_complete = match selection.as_deref() {
         Some("after" | "watchAhead") => ended,
         _ => true,
@@ -1154,16 +1210,40 @@ async fn save_inactive_at(db: &Db, request_id: i64, at: Option<i64>) -> Result<(
     Ok(())
 }
 
-/// `episodeStartTvdbId` alone, for the same reason: how far the viewer got,
-/// which Jellyfin no longer knows once the watched files are deleted.
-/// `updatedAt` stays, so watching doesn't list the request as just modified.
-async fn save_window_start(db: &Db, request_id: i64, start: i64) -> Result<()> {
-    db.execute(
-        r#"UPDATE "media_request" SET "episodeStartTvdbId" = ?1 WHERE "id" = ?2"#,
-        &[Bind::Int(start), Bind::Int(request_id)],
-    )
-    .await?;
-    Ok(())
+/// Where a watch-ahead's window starts, with its new children: how far the
+/// viewer got, which Jellyfin no longer knows once the watched files are
+/// deleted. Not saved through `crate::lifecycle` either, and `updatedAt`
+/// stays, so watching doesn't list the request as just modified.
+///
+/// `false`, with nothing written, when the request isn't as `request` was
+/// read anymore: someone edited it while Sonarr, TVDB and Jellyfin were asked.
+async fn save_window(
+    db: &Db,
+    request: &RequestRow,
+    start: Start,
+    fresh: &[NewEpisode],
+) -> Result<bool> {
+    let mut tx = Tx::begin(db).await?;
+    let unedited = tx
+        .execute(
+            r#"UPDATE "media_request" SET "episodeStartTvdbId" = ?1, "episodeEndTvdbId" = ?2 WHERE "id" = ?3 AND "status" = ?4 AND "episodeSelectionType" = 'watchAhead' AND COALESCE("requestedById", 0) = ?5 AND COALESCE("episodeStartTvdbId", 0) = ?6 AND COALESCE("watchAheadCount", 0) = ?7"#,
+            &[
+                Bind::Int(start.tvdb_id),
+                Bind::OptInt(start.watched.then_some(start.tvdb_id)),
+                Bind::Int(request.id),
+                Bind::Int(request.status),
+                Bind::Int(request.requested_by_id.unwrap_or(0)),
+                Bind::Int(request.episode_start_tvdb_id.unwrap_or(0)),
+                Bind::Int(request.watch_ahead_count.unwrap_or(0)),
+            ],
+        )
+        .await?;
+    if unedited == 0 {
+        return Ok(false);
+    }
+    insert_episodes_in(&mut tx, request.id, fresh).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// What `expandWatchAhead` found.
@@ -1179,15 +1259,15 @@ struct Expansion {
     window: Option<HashSet<i64>>,
 }
 
-/// `expandWatchAhead`.
+/// `expandWatchAhead`; `None` when the request was edited meanwhile.
 async fn expand_watch_ahead(
     job: &JobCtx,
     request: &Entity,
     by_tvdb: &HashMap<i64, &Value>,
     additions: &mut HashSet<i64>,
-) -> Result<Expansion> {
+) -> Result<Option<Expansion>> {
     let Some(media) = request.media.as_ref().filter(|m| m.tmdb_id != 0) else {
-        return Ok(Expansion::default());
+        return Ok(Some(Expansion::default()));
     };
     let catalog = match episode_catalog(job, media.tmdb_id).await {
         Ok(catalog) => catalog,
@@ -1199,7 +1279,7 @@ async fn expand_watch_ahead(
                 error_message = %format!("{e:#}"),
                 "Failed to load TVDB catalog for watch-ahead sync"
             );
-            return Ok(Expansion::default());
+            return Ok(Some(Expansion::default()));
         }
     };
     let series_id = if request.row.is4k {
@@ -1212,13 +1292,14 @@ async fn expand_watch_ahead(
     let Some(progress) =
         played_for_series(job, user_id, series_id.as_deref(), &catalog, start).await
     else {
-        return Ok(Expansion::default());
+        return Ok(Some(Expansion::default()));
     };
     slide_window(job, &request.row, by_tvdb, additions, &catalog, &progress).await
 }
 
 /// Move a watch-ahead's window to where its viewer is: its start is
-/// recorded and the episodes it doesn't have yet become children.
+/// recorded and the episodes it doesn't have yet become children. `None`
+/// when the request was edited meanwhile.
 async fn slide_window(
     job: &JobCtx,
     request: &RequestRow,
@@ -1226,23 +1307,20 @@ async fn slide_window(
     additions: &mut HashSet<i64>,
     catalog: &[CatalogEpisode],
     progress: &Progress,
-) -> Result<Expansion> {
+) -> Result<Option<Expansion>> {
     let desired = watch_ahead_window(
         catalog,
         watch_ahead_count(request.watch_ahead_count),
         progress,
     );
     let start = window_start(catalog, &desired);
-    if let Some(start) = start.filter(|s| request.episode_start_tvdb_id != Some(s.tvdb_id)) {
-        save_window_start(&job.state.db, request.id, start.tvdb_id).await?;
-    }
     let window: HashSet<i64> = desired.iter().map(|e| e.tvdb_id).collect();
     let known: HashSet<i64> = request.episodes.iter().map(|e| e.tvdb_id).collect();
     let caught_up = desired.is_empty();
     // Downloaded window episodes are tracked too, as completed children, so
     // a file deleted before it was watched is not requested again later. So
-    // is the last episode once all are watched: the window starts at it when
-    // its file is deleted.
+    // is the last episode once all are watched: its number tells the start
+    // when TVDB replaces its id.
     let fresh: Vec<NewEpisode> = desired
         .iter()
         .chain(start.filter(|_| caught_up))
@@ -1266,31 +1344,45 @@ async fn slide_window(
             }
         })
         .collect();
-    insert_episodes(job, request.id, &fresh).await?;
+    if let Some(start) = start {
+        let start = Start {
+            tvdb_id: start.tvdb_id,
+            watched: caught_up,
+        };
+        if !save_window(&job.state.db, request, start, &fresh).await? {
+            tracing::debug!(
+                label = "Episode Request Sync",
+                request_id = request.id,
+                "The request was edited during the sync; leaving it to the next one"
+            );
+            return Ok(None);
+        }
+    }
     additions.extend(
         fresh
             .iter()
             .filter(|e| e.status != COMPLETED)
             .map(|e| e.tvdb_id),
     );
-    Ok(Expansion {
+    Ok(Some(Expansion {
         ready: true,
         caught_up,
         inserted: !fresh.is_empty(),
         window: Some(window),
-    })
+    }))
 }
 
 /// `loadPlayedTvdbIdsForSeries`: `None` when the play history couldn't be
 /// read. Unknown progress is not "nothing watched": an empty set would move
 /// the window back to the first episodes and download them again. Without
-/// the series in Jellyfin or a linked account only `start` is known.
+/// the series in Jellyfin (gone, or never there) or a linked account only
+/// `start` is known.
 async fn played_for_series(
     job: &JobCtx,
     user_id: i64,
     series_id: Option<&str>,
     catalog: &[CatalogEpisode],
-    start: Option<i64>,
+    start: Option<Start>,
 ) -> Option<Progress> {
     let recorded = Progress {
         start,
@@ -1307,7 +1399,7 @@ async fn played_for_series(
     let items = match lib.link().await {
         Ok(Link::Linked(linked)) => linked
             .client
-            .series_episodes(series_id)
+            .series_episodes_or_gone(series_id)
             .await
             .map_err(|e| format!("{e:?}")),
         Ok(Link::Code(_)) => return Some(recorded),
@@ -1315,15 +1407,7 @@ async fn played_for_series(
     };
     match items {
         Ok(items) => {
-            let items: Vec<PlayedEpisode> = items
-                .iter()
-                .map(|i| PlayedEpisode {
-                    tvdb_id: i.provider("Tvdb").map(str::to_owned),
-                    season: i.int("ParentIndexNumber"),
-                    episode: i.int("IndexNumber"),
-                    played: i.played(),
-                })
-                .collect();
+            let items = items.iter().map(PlayedEpisode::from_item).collect();
             Some(Progress::read(catalog, items, start))
         }
         Err(why) => {
@@ -1363,12 +1447,11 @@ mod tests {
         ]
     }
 
-    /// The viewer has played these, all in Jellyfin.
+    /// The viewer has played these.
     fn watched(ids: &[i64]) -> Progress {
         Progress {
             played: ids.iter().copied().collect(),
-            in_library: ids.iter().copied().collect(),
-            start: None,
+            ..Progress::default()
         }
     }
 
@@ -1522,49 +1605,143 @@ mod tests {
         );
     }
 
-    /// The window of 2 from `start` when Jellyfin lists `in_library` and
-    /// has `played` as played.
-    fn resumed(start: i64, played: &[i64], in_library: &[i64]) -> Vec<i64> {
-        let progress = Progress {
-            played: played.iter().copied().collect(),
-            in_library: in_library.iter().copied().collect(),
-            start: Some(start),
+    /// A case, its recorded start and count, what Jellyfin has as played and
+    /// as unwatched, and the window. An episode in neither list was deleted,
+    /// or is being watched again.
+    type Case<'a> = (&'a str, Option<Start>, i64, &'a [i64], &'a [i64], &'a [i64]);
+
+    #[test]
+    fn the_window_follows_the_viewer() {
+        let at = |tvdb_id| {
+            Some(Start {
+                tvdb_id,
+                watched: false,
+            })
         };
-        watch_ahead_window(&catalog(), 2, &progress)
-            .iter()
-            .map(|e| e.tvdb_id)
-            .collect()
+        let past = |tvdb_id| {
+            Some(Start {
+                tvdb_id,
+                watched: true,
+            })
+        };
+        let cases: &[Case<'_>] = &[
+            ("nothing recorded", None, 2, &[], &[], &[101, 102]),
+            ("watched further", at(102), 2, &[103], &[], &[201]),
+            (
+                "watched files deleted",
+                at(103),
+                2,
+                &[],
+                &[103],
+                &[103, 201],
+            ),
+            ("nothing in Jellyfin", at(103), 2, &[], &[], &[103, 201]),
+            ("one watched file left", at(201), 2, &[101], &[], &[201]),
+            (
+                "a season skipped earlier, the watched files after it deleted",
+                at(201),
+                1,
+                &[],
+                &[101, 102],
+                &[201],
+            ),
+            (
+                "an episode skipped earlier",
+                at(201),
+                1,
+                &[103],
+                &[101, 102],
+                &[201],
+            ),
+            (
+                "all marked unwatched, to start over",
+                at(201),
+                2,
+                &[],
+                &[101, 102, 103],
+                &[101, 102],
+            ),
+            (
+                "marked unwatched from the second on",
+                at(201),
+                2,
+                &[101],
+                &[102, 103],
+                &[102, 103],
+            ),
+            (
+                "marked unwatched, the earlier ones deleted",
+                at(201),
+                2,
+                &[],
+                &[102, 103],
+                &[102, 103],
+            ),
+            (
+                "the last one is being watched again",
+                at(201),
+                2,
+                &[101, 102],
+                &[],
+                &[201],
+            ),
+            ("caught up", past(201), 1, &[201], &[], &[]),
+            ("caught up, the file deleted", past(201), 1, &[], &[], &[]),
+            (
+                "caught up, then a new episode",
+                past(103),
+                1,
+                &[],
+                &[],
+                &[201],
+            ),
+            (
+                "caught up, then marked unwatched",
+                past(201),
+                1,
+                &[103],
+                &[201],
+                &[201],
+            ),
+        ];
+        for (case, start, count, played, unwatched, expected) in cases {
+            let progress = Progress {
+                played: played.iter().copied().collect(),
+                unwatched: unwatched.iter().copied().collect(),
+                start: *start,
+            };
+            let window: Vec<i64> = watch_ahead_window(&catalog(), *count, &progress)
+                .iter()
+                .map(|e| e.tvdb_id)
+                .collect();
+            assert_eq!(window, *expected, "{case}");
+        }
     }
 
     #[test]
-    fn the_window_keeps_its_place_without_the_watched_files() {
-        assert_eq!(resumed(103, &[], &[103]), [103, 201], "all deleted");
-        assert_eq!(resumed(103, &[], &[]), [103, 201], "nothing in Jellyfin");
-        assert_eq!(
-            resumed(201, &[101], &[101, 103]),
-            [201],
-            "one watched file left"
-        );
-        assert_eq!(resumed(102, &[103], &[103]), [201], "watched further");
-        assert_eq!(
-            resumed(201, &[], &[103]),
-            [201],
-            "playing the last watched one again clears it in Jellyfin"
-        );
-    }
-
-    #[test]
-    fn the_window_goes_back_for_a_viewer_who_starts_over() {
-        assert_eq!(
-            resumed(201, &[], &[101, 102, 103]),
-            [101, 102],
-            "all marked unwatched"
-        );
-        assert_eq!(
-            resumed(201, &[101], &[101, 102, 103]),
-            [102, 103],
-            "marked unwatched from the second on"
-        );
+    fn an_episode_started_again_is_not_marked_unwatched() {
+        let item = |id: &str, played: bool, count: i64| {
+            Item::parse(
+                &serde_json::json!({
+                    "Id": id, "ProviderIds": {"Tvdb": id},
+                    "UserData": {"Played": played, "PlayCount": count}
+                }),
+                true,
+            )
+            .map(|item| PlayedEpisode::from_item(&item))
+        };
+        let items: Vec<PlayedEpisode> = [
+            item("101", true, 1),
+            item("102", false, 2),
+            item("103", false, 0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(items.len(), 3, "all read");
+        let progress = Progress::read(&catalog(), items, None);
+        assert_eq!(progress.played, HashSet::from([101]), "played");
+        assert_eq!(progress.unwatched, HashSet::from([103]), "never started");
     }
 
     #[test]
@@ -1581,7 +1758,12 @@ mod tests {
             }],
             ..RequestRow::default()
         };
-        assert_eq!(recorded_start(&row, 1, &catalog()), Some(103), "as stored");
+        let at = |tvdb_id, watched| Some(Start { tvdb_id, watched });
+        assert_eq!(
+            recorded_start(&row, 1, &catalog()),
+            at(103, false),
+            "as stored"
+        );
         assert_eq!(
             recorded_start(&row, 2, &catalog()),
             None,
@@ -1590,8 +1772,32 @@ mod tests {
         row.episode_start_tvdb_id = Some(999);
         assert_eq!(
             recorded_start(&row, 1, &catalog()),
-            Some(103),
+            at(103, false),
             "a replaced TVDB id is found by its number"
+        );
+        row.episode_end_tvdb_id = Some(999);
+        assert_eq!(
+            recorded_start(&row, 1, &catalog()),
+            at(103, true),
+            "watched, under its new id"
+        );
+        let without = |gone: i64| -> Vec<CatalogEpisode> {
+            catalog()
+                .into_iter()
+                .filter(|e| e.tvdb_id != gone)
+                .collect()
+        };
+        assert_eq!(
+            recorded_start(&row, 1, &without(103)),
+            at(201, false),
+            "the one after it isn't watched"
+        );
+        row.episode_end_tvdb_id = None;
+        row.episodes.iter_mut().for_each(|e| e.season_number = 3);
+        assert_eq!(
+            recorded_start(&row, 1, &catalog()),
+            at(201, true),
+            "an announced episode that was dropped: past the last one"
         );
         row.episode_selection_type = Some(String::from("after"));
         assert_eq!(
@@ -1601,17 +1807,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn watched_and_deleted_episodes_are_not_requested_again() -> Result<()> {
+    /// Watch-ahead request 1 of user 1, one episode ahead from 102, and a
+    /// job over `settings`; the directory is the caller's to remove.
+    async fn watch_ahead_job(
+        tag: &str,
+        settings: Value,
+    ) -> Result<(crate::dbtx::scratch::Scratch, JobCtx, std::path::PathBuf)> {
         use crate::dbtx::scratch;
-        use anyhow::Context as _;
 
-        let scratch = scratch::sqlite("episode-sync-window").await?;
+        let scratch = scratch::sqlite(tag).await?;
         let db = &scratch.db;
         scratch::run(
             db,
             &[
-                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2), (2, 'viewer@example.test', '', 2)"#,
                 r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'tv', 55, 3)"#,
                 // The viewer had seen 101 before asking for it.
                 r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "episodeSelectionType", "episodeStartTvdbId", "watchAheadCount") VALUES (1, 2, 'tv', 1, 1, 'watchAhead', 102, 1)"#,
@@ -1619,53 +1828,163 @@ mod tests {
         )
         .await?;
         let dir = std::env::temp_dir().join(format!(
-            "foreseerr-episode-sync-window-{}-{}",
+            "foreseerr-{tag}-{}-{}",
             std::process::id(),
             crate::clock::now_millis()
         ));
         std::fs::create_dir_all(&dir)?;
         let state = Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?);
-        let settings = Arc::new(crate::settings::Settings::from_file_value(
-            serde_json::json!({}),
-            None,
-        )?);
+        let settings = Arc::new(crate::settings::Settings::from_file_value(settings, None)?);
         let job = JobCtx::new(state, settings);
-        let catalog = catalog();
+        Ok((scratch, job, dir))
+    }
+
+    #[tokio::test]
+    async fn watched_and_deleted_episodes_are_not_requested_again() -> Result<()> {
+        use anyhow::Context as _;
+
+        let (scratch, job, dir) =
+            watch_ahead_job("episode-sync-window", serde_json::json!({})).await?;
+        let db = &scratch.db;
+        let mut catalog = catalog();
         let sonarr = HashMap::new();
-        // What the viewer has played, then the children's TVDB ids.
+        // What the viewer has played, then the recorded start, whether it
+        // is watched, and the children.
         let mut seen = Vec::new();
-        for played in [&[101][..], &[102], &[], &[103, 201], &[]] {
+        for (played, announced) in [
+            (&[101][..], None),
+            (&[102], None),
+            (&[], None),
+            (&[103, 201], None),
+            (&[], None),
+            (&[], Some(ep(202, 2, 2))),
+        ] {
+            catalog.extend(announced);
             let row = db.request_by_id(1).await?.context("request 1")?;
             let progress = Progress {
                 start: recorded_start(&row, 1, &catalog),
                 ..watched(played)
             };
             let mut additions = HashSet::new();
-            slide_window(&job, &row, &sonarr, &mut additions, &catalog, &progress).await?;
+            slide_window(&job, &row, &sonarr, &mut additions, &catalog, &progress)
+                .await?
+                .context("nobody edited it")?;
             let row = db.request_by_id(1).await?.context("request 1")?;
-            let children: Vec<i64> = row.episodes.iter().map(|e| e.tvdb_id).collect();
-            seen.push((row.episode_start_tvdb_id, children));
+            let children: Vec<(i64, i64)> =
+                row.episodes.iter().map(|e| (e.tvdb_id, e.status)).collect();
+            seen.push((
+                row.episode_start_tvdb_id,
+                row.episode_end_tvdb_id.is_some(),
+                children,
+            ));
         }
         std::fs::remove_dir_all(&dir)?;
         assert_eq!(
             seen,
             [
-                (Some(102), vec![102]),
-                (Some(103), vec![102, 103]),
+                (Some(102), false, vec![(102, APPROVED)]),
+                (Some(103), false, vec![(102, APPROVED), (103, APPROVED)]),
                 // Every watched file is deleted: the window stays.
-                (Some(103), vec![102, 103]),
+                (Some(103), false, vec![(102, APPROVED), (103, APPROVED)]),
                 // Caught up: the last episode is recorded as done.
-                (Some(201), vec![102, 103, 201]),
-                (Some(201), vec![102, 103, 201]),
+                (
+                    Some(201),
+                    true,
+                    vec![(102, APPROVED), (103, APPROVED), (201, COMPLETED)]
+                ),
+                (
+                    Some(201),
+                    true,
+                    vec![(102, APPROVED), (103, APPROVED), (201, COMPLETED)]
+                ),
+                // Its file is gone when the next one is announced.
+                (
+                    Some(202),
+                    false,
+                    vec![
+                        (102, APPROVED),
+                        (103, APPROVED),
+                        (201, COMPLETED),
+                        (202, APPROVED)
+                    ]
+                ),
             ],
-            "101 is never requested"
+            "neither 101 nor the last watched one is requested"
         );
-        let row = db.request_by_id(1).await?.context("request 1")?;
-        assert_eq!(
-            row.episodes.last().map(|e| e.status),
-            Some(COMPLETED),
-            "the last episode isn't fetched either"
-        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edit_during_the_sync_stands() -> Result<()> {
+        use anyhow::Context as _;
+
+        let (scratch, job, dir) =
+            watch_ahead_job("episode-sync-edited", serde_json::json!({})).await?;
+        let db = &scratch.db;
+        let original = db.request_by_id(1).await?.context("request 1")?;
+        let mut kept = Vec::new();
+        for edit in [
+            r#"UPDATE "media_request" SET "episodeSelectionType" = 'after', "episodeStartTvdbId" = 201"#,
+            r#"UPDATE "media_request" SET "episodeSelectionType" = 'watchAhead', "requestedById" = 2, "episodeStartTvdbId" = 102"#,
+            r#"UPDATE "media_request" SET "requestedById" = 1, "episodeStartTvdbId" = 101"#,
+            r#"UPDATE "media_request" SET "episodeStartTvdbId" = 102, "watchAheadCount" = 3"#,
+            r#"UPDATE "media_request" SET "watchAheadCount" = 1, "status" = 3"#,
+        ] {
+            crate::dbtx::scratch::run(db, &[edit]).await?;
+            let edited = db.request_by_id(1).await?.context("request 1")?;
+            // The viewer has played 102 meanwhile.
+            let expansion = slide_window(
+                &job,
+                &original,
+                &HashMap::new(),
+                &mut HashSet::new(),
+                &catalog(),
+                &watched(&[102]),
+            )
+            .await?;
+            let now = db.request_by_id(1).await?.context("request 1")?;
+            kept.push(
+                expansion.is_none()
+                    && now.episodes.is_empty()
+                    && now.episode_start_tvdb_id == edited.episode_start_tvdb_id,
+            );
+        }
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(kept, [true; 5], "nothing written over any of the edits");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_series_gone_from_jellyfin_leaves_the_recorded_start() -> Result<()> {
+        use crate::jobs::availability_sync::tests::serve;
+
+        let gone = serve(vec![("/Items", 200, r#"{"Items": []}"#)]).await?;
+        // What a reverse proxy answers while Jellyfin is down.
+        let down = serve(Vec::new()).await?;
+        let start = Some(Start {
+            tvdb_id: 103,
+            watched: false,
+        });
+        let mut starts = Vec::new();
+        for (tag, port) in [("episode-sync-gone", gone), ("episode-sync-down", down)] {
+            let (scratch, job, dir) = watch_ahead_job(
+                tag,
+                serde_json::json!({
+                    "main": {"mediaServerType": 2},
+                    "jellyfin": {"ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": ""}
+                }),
+            )
+            .await?;
+            crate::dbtx::scratch::run(
+                &scratch.db,
+                &[r#"UPDATE "user" SET "jellyfinUserId" = 'u', "jellyfinAuthToken" = 't', "jellyfinDeviceId" = 'd' WHERE "id" = 1"#],
+            )
+            .await?;
+            let progress = played_for_series(&job, 1, Some("series"), &catalog(), start).await;
+            std::fs::remove_dir_all(&dir)?;
+            starts.push(progress.map(|p| p.start));
+        }
+        assert_eq!(starts, [Some(start), None], "gone, then unknown");
         Ok(())
     }
 
@@ -1704,18 +2023,21 @@ mod tests {
                 season: None,
                 episode: None,
                 played: true,
+                started: true,
             },
             PlayedEpisode {
                 tvdb_id: Some(String::from("999")),
                 season: Some(1),
                 episode: Some(3),
                 played: true,
+                started: true,
             },
             PlayedEpisode {
                 tvdb_id: None,
                 season: Some(2),
                 episode: Some(1),
                 played: false,
+                started: false,
             },
         ];
         let played = played_tvdb_ids(&catalog(), &items);
@@ -1762,24 +2084,28 @@ mod tests {
                 season: None,
                 episode: None,
                 played: true,
+                started: true,
             },
             PlayedEpisode {
                 tvdb_id: None,
                 season: Some(2),
                 episode: Some(1),
                 played: true,
+                started: true,
             },
             PlayedEpisode {
                 tvdb_id: Some(String::from("99")),
                 season: Some(1),
                 episode: Some(1),
                 played: true,
+                started: true,
             },
             PlayedEpisode {
                 tvdb_id: Some(String::from("22")),
                 season: None,
                 episode: None,
                 played: false,
+                started: false,
             },
         ];
         let mut ids: Vec<i64> = played_tvdb_ids(&node_catalog(), &items)

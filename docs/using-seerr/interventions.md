@@ -60,7 +60,8 @@ required language shows up here, with what's missing and what the file has
   server has automatic search off. A Watch Ahead episode waits for the new
   file.
   If a step fails or Foreseerr restarts after the file is deleted, the next
-  check, within a few minutes, finishes the rest.
+  check, within a few minutes, finishes the rest. If the file is still there
+  an hour later, nothing more happens until you press **Replace** again.
 - **Keep** leaves the file. It isn't flagged again.
 
 Only subtitles inside the file count; Sonarr doesn't report separate `.srt`
