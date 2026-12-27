@@ -698,6 +698,20 @@ async fn forget_removed_servers(job: &JobCtx) -> Result<()> {
     Ok(())
 }
 
+/// The server's entry in the settings as they are now; `None` when it was
+/// removed.
+async fn current_server(job: &JobCtx, source: &str, server_id: i64) -> Result<Option<Value>> {
+    let settings = job.current_settings().await?;
+    let servers = settings
+        .get(&format!("/{source}"))
+        .and_then(Value::as_array);
+    Ok(servers
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("id").and_then(Value::as_i64).unwrap_or(0) == server_id)
+        .cloned())
+}
+
 async fn sync_server(
     job: &JobCtx,
     source: &'static str,
@@ -708,6 +722,7 @@ async fn sync_server(
     let server_id = server.get("id").and_then(Value::as_i64).unwrap_or(0);
     let owner = format!("{}:{}", std::process::id(), random_uuid());
     let mut lease: Option<Lease> = None;
+    let mut server = server.clone();
     let outcome = async {
         let Some(held) = acquire(db, source, server_id, owner).await? else {
             tracing::debug!(
@@ -719,7 +734,14 @@ async fn sync_server(
             return Ok(None);
         };
         lease = Some(held.clone());
-        sync_held(job, source, server, &held, result)
+        // The server may have been removed or replaced since the run
+        // started. Looked up under the lease, because a later change drops
+        // the lease (`forget_server`).
+        let Some(current) = current_server(job, source, server_id).await? else {
+            return Ok(None);
+        };
+        server = current;
+        sync_held(job, source, &server, &held, result)
             .await
             .map(Some)
     }
@@ -1119,9 +1141,10 @@ mod tests {
     }
 
     /// A Radarr that answers every request with `body`; its port.
-    async fn radarr(body: &'static str) -> Result<u16> {
+    async fn radarr(body: impl Into<String>) -> Result<u16> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let body = body.into();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         tokio::spawn(async move {
@@ -1151,6 +1174,17 @@ mod tests {
         server_id: i64,
         settings: Value,
     ) -> Result<crate::dbtx::scratch::Scratch> {
+        synced_after_edit(tag, server_id, settings.clone(), &settings).await
+    }
+
+    /// [`synced`] by a run that started with `settings`, which have become
+    /// `edited` by the time it gets to the server.
+    async fn synced_after_edit(
+        tag: &str,
+        server_id: i64,
+        settings: Value,
+        edited: &Value,
+    ) -> Result<crate::dbtx::scratch::Scratch> {
         let scratch = crate::dbtx::scratch::sqlite(tag).await?;
         let state = format!(
             r#"INSERT INTO "release_sync_state" ("source", "sourceServerId", "lastSuccessfulBackfillAt") VALUES ('radarr', {server_id}, CURRENT_TIMESTAMP)"#
@@ -1166,7 +1200,7 @@ mod tests {
             now_ms()
         ));
         std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("settings.json"), settings.to_string())?;
+        std::fs::write(dir.join("settings.json"), edited.to_string())?;
         let state = crate::state::AppState::for_tests(scratch.db.clone(), &dir)?;
         let settings = crate::settings::Settings::from_file_value(settings, None)?;
         let job = JobCtx::new(std::sync::Arc::new(state), std::sync::Arc::new(settings));
@@ -1227,6 +1261,24 @@ mod tests {
         .await?;
         assert_eq!(count(&down.db, everything).await?, 3, "still configured");
         assert_eq!(count(&down.db, LISTED).await?, 1, "and listed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_servers_are_not_asked() -> Result<()> {
+        let list = |port: u16| json!({"radarr": [{"id": 34, "hostname": "127.0.0.1", "port": port, "apiKey": "k", "useSsl": false, "baseUrl": ""}]});
+        let movie = |id: i64, title: &str| {
+            json!([{"id": id, "title": title, "tmdbId": id, "digitalRelease": iso(now_ms() + DAY_MS)}])
+                .to_string()
+        };
+        let old = radarr(movie(8, "Old")).await?;
+        let new = radarr(movie(9, "New")).await?;
+        let scratch = synced_after_edit("release-replaced", 34, list(old), &list(new)).await?;
+        let titled = |title: &str| {
+            format!(r#"SELECT COUNT(*) FROM "release_occurrence" WHERE "title" = '{title}'"#)
+        };
+        assert_eq!(count(&scratch.db, &titled("Old")).await?, 0, "old server");
+        assert_eq!(count(&scratch.db, &titled("New")).await?, 1, "new server");
         Ok(())
     }
 
