@@ -122,6 +122,27 @@ pub(super) fn body_int(body: &Map<String, Value>, key: &str) -> Result<Option<i6
     })
 }
 
+/// [`body_int`] for fields a form fills from a `<select>`, which sends
+/// `"2"`: a whole number, or the text of one.
+///
+/// # Errors
+///
+/// A 400 when the value is neither.
+pub(super) fn body_int_or_text(
+    body: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<i64>, Fallback> {
+    body.get(key).and_then(Value::as_str).map_or_else(
+        || body_int(body, key),
+        |text| {
+            text.trim()
+                .parse()
+                .map(Some)
+                .map_err(|_| Fallback::status(400, format!("{key} must be an integer.")))
+        },
+    )
+}
+
 /// An id body key that may also be cleared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Assign {
@@ -306,6 +327,15 @@ mod tests {
             "no REAL for an integer column"
         );
         assert!(body_int(&body, "c").is_err(), "text");
+        assert_eq!(body_int_or_text(&body, "a"), Ok(Some(2)), "integer");
+        assert_eq!(body_int_or_text(&body, "c"), Ok(Some(3)), "a select value");
+        assert_eq!(body_int_or_text(&body, "z"), Ok(None), "missing");
+        assert!(body_int_or_text(&body, "b").is_err(), "a fraction");
+        let Value::Object(body) = json!({"a": "", "b": "x"}) else {
+            return;
+        };
+        assert!(body_int_or_text(&body, "a").is_err(), "empty");
+        assert!(body_int_or_text(&body, "b").is_err(), "not a number");
     }
 
     #[test]

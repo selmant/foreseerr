@@ -104,9 +104,12 @@ const CreateIssueModal = ({
             issueType: values.selectedIssue.issueType,
             message: values.message,
             mediaId: data?.mediaInfo?.id,
-            problemSeason: values.problemSeason,
+            // The selects hold their value as text.
+            problemSeason: Number(values.problemSeason),
             problemEpisode:
-              values.problemSeason > 0 ? values.problemEpisode : 0,
+              Number(values.problemSeason) > 0
+                ? Number(values.problemEpisode)
+                : 0,
           });
 
           if (data) {
