@@ -1,3 +1,4 @@
+import { changedTargets } from '@app/utils/serviceRequestStatus';
 import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
@@ -268,7 +269,13 @@ const UserGeneralSettings = () => {
               watchAheadEpisodeCount: Number(values.watchAheadEpisodeCount),
               showAdultContent: values.showAdultContent,
               requestTargets: canEditTargets
-                ? values.requestTargets
+                ? changedTargets(
+                    {
+                      movie: data?.requestTargets?.movie ?? null,
+                      tv: data?.requestTargets?.tv ?? null,
+                    },
+                    values.requestTargets
+                  )
                 : undefined,
             });
             if (canEditTargets && currentUser?.id === user?.id) {

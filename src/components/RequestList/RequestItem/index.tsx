@@ -350,10 +350,19 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
   };
 
   const removeRequests = async (items: typeof requests) => {
-    await deleteRequests(items.map((item) => item.id));
-
-    revalidateList();
-    mutate('/api/v1/request/count');
+    try {
+      await deleteRequests(
+        items.map((item) => item.id),
+        `/api/v1/${request.type}/${request.media.tmdbId}`
+      );
+    } catch {
+      addToast(intl.formatMessage(messages.failedmodify), {
+        appearance: 'error',
+        autoDismiss: true,
+      });
+    } finally {
+      revalidateList();
+    }
   };
 
   const deleteMediaFile = async (item: (typeof requests)[number]) => {

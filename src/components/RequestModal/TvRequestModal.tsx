@@ -17,7 +17,7 @@ import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import { deleteRequests } from '@app/utils/deleteRequests';
+import { cancelPending } from '@app/utils/deleteRequests';
 import {
   coveredSeasons,
   editedRequests,
@@ -418,11 +418,11 @@ const TvRequestModal = ({
         if (alsoApproveRequest) {
           await axios.post(`/api/v1/request/${saved}/approve`);
         }
+        mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
+        mutate('/api/v1/request/count');
       } else {
-        await deleteRequests(edited.map((request) => request.id));
+        await cancelPending(editRequest, `/api/v1/tv/${tmdbId}`);
       }
-      mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
-      mutate('/api/v1/request/count');
 
       addToast(
         <span>

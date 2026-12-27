@@ -9,7 +9,7 @@ import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
-import { deleteRequests } from '@app/utils/deleteRequests';
+import { cancelPending } from '@app/utils/deleteRequests';
 import { editedRequests } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
@@ -170,10 +170,8 @@ const MovieRequestModal = ({
     setIsUpdating(true);
 
     try {
-      await deleteRequests(edited.map((request) => request.id));
-      mutate('/api/v1/request?filter=all&take=10&sort=modified&skip=0');
-      mutate('/api/v1/request/count');
-
+      if (!editRequest) return;
+      await cancelPending(editRequest, `/api/v1/movie/${tmdbId}`);
       if (onComplete) {
         onComplete(MediaStatus.UNKNOWN);
       }
@@ -187,7 +185,10 @@ const MovieRequestModal = ({
         { appearance: 'success', autoDismiss: true }
       );
     } catch {
-      // Keep the request open so the user can retry cancelling it.
+      addToast(intl.formatMessage(messages.errorediting), {
+        appearance: 'error',
+        autoDismiss: true,
+      });
     } finally {
       requestInFlight.current = false;
       setIsUpdating(false);

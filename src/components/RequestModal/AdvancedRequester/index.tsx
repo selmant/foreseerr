@@ -492,10 +492,29 @@ const AdvancedRequester = ({
         })
       : intl.formatMessage(messages.sonarrDefault);
 
+  const resetDestination = () => {
+    setIsServerChosen(false);
+    if (fixedServerId !== undefined || defaultOverrides) return;
+    const servers = data?.filter((server) => !isLabelledServer(server));
+    const destination =
+      servers?.find((server) => server.isDefault && server.is4k === is4k) ??
+      servers?.[0];
+    if (destination?.id !== selectedServer) {
+      setSelectedServer(destination?.id ?? null);
+      setSelectedProfile(-1);
+      setSelectedFolder('');
+      setSelectedLanguage(-1);
+      setSelectedMetadataLanguage(-1);
+      setSelectedTags([]);
+    }
+  };
+
   const chooseServer = (value: string) => {
     setIsServerChosen(value !== AUTOMATIC);
     if (value !== AUTOMATIC) {
       setSelectedServer(Number(value));
+    } else {
+      resetDestination();
     }
   };
 
@@ -837,7 +856,7 @@ const AdvancedRequester = ({
               value={selectedUser}
               onChange={(value) => {
                 setIgnoreQuota(false);
-                setIsServerChosen(false);
+                resetDestination();
                 setSelectedUser(value);
               }}
               className="space-y-1"

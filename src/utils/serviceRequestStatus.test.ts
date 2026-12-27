@@ -6,6 +6,7 @@ import type { DownloadingItem } from '@shared/lib/downloadtracker';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  changedTargets,
   coveredSeasons,
   editedRequests,
   entryRequests,
@@ -359,6 +360,7 @@ describe('groups of requests', () => {
     const ids = (requests: MediaRequest[], edited: MediaRequest) =>
       editedRequests(media({ requests }), edited).map(({ id }) => id);
     assert.deepEqual(ids([dub, other, standard], dub), [3, 1]);
+    assert.deepEqual(ids([other, standard], dub), [3]);
     assert.deepEqual(ids([dub, other, standard], other), [2]);
     assert.deepEqual(
       ids([dub, { ...standard, status: MediaRequestStatus.APPROVED }], dub),
@@ -465,5 +467,16 @@ describe('requestedCopy', () => {
         jellyfinItemId: 'original',
       }
     );
+  });
+});
+
+it('submits only edited target lists, including explicit resets to inherited routing', () => {
+  const before = { movie: [7], tv: [3] };
+  assert.equal(changedTargets(before, { movie: [7], tv: [3] }), undefined);
+  assert.deepEqual(changedTargets(before, { movie: [7], tv: null }), {
+    tv: null,
+  });
+  assert.deepEqual(changedTargets(before, { movie: ['standard'], tv: [3] }), {
+    movie: ['standard'],
   });
 });
