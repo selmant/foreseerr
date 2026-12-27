@@ -4,6 +4,7 @@
 use super::tests::{answered, kit, post, servers, ADVANCED, MOVIE, NEW_MOVIE, PLAIN, SHOW};
 use super::*;
 
+use anyhow::Context;
 use serde_json::json;
 
 use crate::db::Db;
@@ -477,7 +478,7 @@ async fn a_hanging_server_holds_up_only_its_own_press() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_server_deleted_during_a_press_gets_nothing_of_it() -> anyhow::Result<()> {
     const FILM: i64 = 9_200_006;
-    // The dub's server still answers, or is already off.
+    // The dub's server still answers, or went off meanwhile.
     for off in [true, false] {
         let (scratch, _) = routed(&format!("targets-deleted-{off}")).await?;
         let db = &scratch.db;
@@ -485,30 +486,30 @@ async fn a_server_deleted_during_a_press_gets_nothing_of_it() -> anyhow::Result<
         crate::tmdb::remember_title_for_tests("movie", FILM, "en", film);
         let original = FakeArr::start(Vec::new()).await?;
         let dub = FakeArr::start(Vec::new()).await?;
-        let mut standard = original.entry(0, None);
-        crate::settings::merge(&mut standard, json!({"tagRequests": true}));
-        let servers = json!({"radarr": [standard, dub.entry(1, Some("Dub"))]});
+        let mut named = dub.entry(1, Some("Dub"));
+        crate::settings::merge(&mut named, json!({"tagRequests": true}));
+        let servers = json!({"radarr": [original.entry(0, None), named]});
         let tag = format!("targets-deleted-now-{off}");
         let kit = Kit::new(&tag, db.clone(), servers.clone())?;
         kit.state
             .settings
             .update(|doc| crate::settings::merge(doc, servers))
             .await?;
-        // Approved at once; the standard server is asked first, and slow.
+        // Approved at once; the dub's server is slow to answer.
         scratch::run(
             db,
             &[r#"UPDATE "user" SET "permissions" = 160 WHERE "id" = 5"#],
         )
         .await?;
-        if off {
-            dub.fail("/");
-        }
-        let gate = original.hold("/tag");
+        let gate = dub.hold("/tag");
         let delete = async {
-            eventually("the slow call", || async { Ok(original.holding()) }).await?;
+            eventually("the slow call", || async { Ok(dub.holding()) }).await?;
             let held = REQUEST_LOCK.lock().await;
             serviceslot::retire(db, "movie", 1).await?;
             drop(held);
+            if off {
+                dub.fail("/");
+            }
             gate.add_permits(1);
             anyhow::Ok(())
         };
@@ -525,7 +526,79 @@ async fn a_server_deleted_during_a_press_gets_nothing_of_it() -> anyhow::Result<
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let statuses = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
         assert_eq!(ints(db, statuses).await?, [APPROVED, 3], "off: {off}");
-        assert!(dub.calls().is_empty(), "off: {off}: {:?}", dub.calls());
+        let added = dub.writes().iter().any(|w| w == "POST /movie");
+        assert!(!added, "off: {off}: {:?}", dub.writes());
+    }
+    Ok(())
+}
+
+/// A server that hangs doesn't keep the other copy of a press waiting,
+/// whether it is approved at once or later.
+#[tokio::test]
+async fn a_hanging_server_holds_up_no_other_copy() -> anyhow::Result<()> {
+    const FILM: i64 = 9_200_007;
+    for at_once in [true, false] {
+        let (scratch, _) = routed(&format!("targets-abreast-{at_once}")).await?;
+        let db = &scratch.db;
+        let film = json!({"id": FILM, "title": "Film", "release_date": "1999-10-15", "genres": [], "original_language": "en", "keywords": {"keywords": []}});
+        crate::tmdb::remember_title_for_tests("movie", FILM, "en", film);
+        let original = FakeArr::start(Vec::new()).await?;
+        let dub = FakeArr::start(Vec::new()).await?;
+        let mut standard = original.entry(0, None);
+        crate::settings::merge(&mut standard, json!({"tagRequests": true}));
+        let servers = json!({"radarr": [standard, dub.entry(1, Some("Dub"))]});
+        let kit = Kit::new(
+            &format!("targets-abreast-now-{at_once}"),
+            db.clone(),
+            servers.clone(),
+        )?;
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, servers))
+            .await?;
+        let gate = original.hold("/tag");
+        let press = async {
+            if at_once {
+                scratch::run(
+                    db,
+                    &[r#"UPDATE "user" SET "permissions" = 160 WHERE "id" = 5"#],
+                )
+                .await?;
+                let (status, answer) = post(&kit, (5, REQUEST | AUTO_APPROVE), movie(FILM)).await?;
+                anyhow::ensure!(status == 201, "{answer}");
+                return anyhow::Ok(());
+            }
+            let (status, answer) = post(&kit, (5, REQUEST), movie(FILM)).await?;
+            anyhow::ensure!(status == 201, "{answer}");
+            let lc = Lc {
+                state: Arc::clone(&kit.state),
+                settings: Arc::clone(&kit.settings),
+            };
+            let mut group = Vec::new();
+            for id in [1, 2] {
+                let mut request = lc.load(id).await?.context("the request")?;
+                request.row.status = APPROVED;
+                group.push(request);
+            }
+            lc.save_all(&mut group).await
+        };
+        let watch = async {
+            eventually("the hanging call", || async { Ok(original.holding()) }).await?;
+            eventually("the dub's add meanwhile", || async {
+                Ok(dub.writes().iter().any(|w| w == "POST /movie"))
+            })
+            .await?;
+            anyhow::ensure!(original.writes().is_empty(), "the other still hangs");
+            gate.add_permits(1);
+            anyhow::Ok(())
+        };
+        let (pressed, watched) = tokio::join!(press, watch);
+        watched?;
+        pressed?;
+        eventually("the standard copy's add", || async {
+            Ok(original.writes().iter().any(|w| w == "POST /movie"))
+        })
+        .await?;
     }
     Ok(())
 }

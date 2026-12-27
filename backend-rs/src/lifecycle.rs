@@ -22,6 +22,7 @@ use crate::db::{
     Bind, Db, EpisodeRequestRow, MediaRow, RequestRow, UserRecord, UserSettingsRecord,
 };
 use crate::dbtx::Exec;
+use crate::jellyfin::{join_all, Job};
 use crate::jobs::syncutil::Tx;
 use crate::media::js_string;
 use crate::notify::{self, Kind, Payload, Person, RequestInfo};
@@ -206,27 +207,27 @@ impl Lc {
         self.state.sends.replaced(e.row.id) != e.replaced
     }
 
-    /// Whether a request for a labelled server's copy was declined since `e`
-    /// was loaded, as deleting that server does with its open ones; `e` is
-    /// declined then too. Called under [`REQUEST_LOCK`], which the deletion
+    /// Whether a request for a labelled server's copy was deleted, or declined
+    /// as deleting that server does with its open ones, since `e` was loaded;
+    /// `e` is declined then too. Called under [`REQUEST_LOCK`], which the deletion
     /// holds, so that the answer still counts for what is written next.
     async fn closed(&self, e: &mut Entity) -> Result<bool> {
         if !matches!(e.row.slot(), Slot::Service(_)) {
             return Ok(false);
         }
-        let declined = self
+        let open = self
             .state
             .db
             .scalar(
-                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" = ?2"#,
+                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" <> ?2"#,
                 &[Bind::Int(e.row.id), Bind::Int(DECLINED)],
             )
             .await?;
-        if declined == 0 {
+        if open > 0 {
             return Ok(false);
         }
         tracing::info!(
-            "Request {} was declined, or its server deleted, while it was being sent; it stays declined",
+            "Request {} was declined or deleted, or its server deleted, while it was being sent; it is not sent",
             e.row.id
         );
         e.row.status = DECLINED;
@@ -277,15 +278,20 @@ impl Lc {
 
     /// The hooks of [`Self::save_all`], for the requests that `changed`.
     pub async fn after_updates(&self, group: &mut [Entity], changed: &[bool]) {
-        let mut updated: Vec<&mut Entity> = group
+        let updated: Vec<&mut Entity> = group
             .iter_mut()
             .zip(changed)
             .filter_map(|(e, changed)| changed.then_some(e))
             .collect();
         self.notify_approved_or_declined(&as_shared(&updated), false);
-        for e in &mut updated {
-            self.carry_out(e).await;
+        // All at once: a server that is slow or down doesn't keep the others
+        // of the group waiting. A scan would take a request that is approved
+        // but unknown to its server for one that was removed there.
+        let mut jobs: Vec<Job<'_, ()>> = Vec::new();
+        for e in updated {
+            jobs.push(Box::pin(self.carry_out(e)));
         }
+        join_all(jobs).await;
     }
 
     /// [`Self::save`] unless the request was replaced or closed meanwhile;
@@ -375,19 +381,27 @@ impl Lc {
             }
         }
         self.notify_approved_or_declined(&group.iter().collect::<Vec<_>>(), true);
+        // All at once, as in `after_updates`.
+        let mut jobs: Vec<Job<'_, ()>> = Vec::new();
         for e in group {
-            let mut sent = self.send_to_radarr(e).await;
-            if sent.is_ok() {
-                sent = self.send_to_sonarr(e).await;
-            }
-            if let Err(err) = sent {
-                tracing::error!("Error while sending to *arr in afterInsert subscriber: {err:#}");
-            }
-            if let Err(err) = self.update_parent_status(e).await {
-                tracing::error!(
-                    "Error while updating parent status in afterInsert subscriber: {err:#}"
-                );
-            }
+            jobs.push(Box::pin(self.send_new(e)));
+        }
+        join_all(jobs).await;
+    }
+
+    /// The subscriber's `afterInsert` for one request.
+    async fn send_new(&self, e: &mut Entity) {
+        let mut sent = self.send_to_radarr(e).await;
+        if sent.is_ok() {
+            sent = self.send_to_sonarr(e).await;
+        }
+        if let Err(err) = sent {
+            tracing::error!("Error while sending to *arr in afterInsert subscriber: {err:#}");
+        }
+        if let Err(err) = self.update_parent_status(e).await {
+            tracing::error!(
+                "Error while updating parent status in afterInsert subscriber: {err:#}"
+            );
         }
     }
 
