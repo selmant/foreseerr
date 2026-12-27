@@ -7,7 +7,6 @@
 //! TVDB episode catalog (`super::episodeselect`); replacing an ongoing
 //! episode request stays with Node.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use super::{Outcome, Ready, Table};
 use crate::auth::CurrentUser;
 use crate::db::{Bind, MediaRow, OverrideRuleRow, QuotaWindow, RequestRow};
 use crate::dbtx::Exec;
-use crate::jobs::episode_request_sync::CatalogEpisode;
+use crate::jobs::episode_request_sync::{recorded_start, CatalogEpisode, Progress};
 use crate::jobs::syncutil::Tx;
 use crate::lifecycle::{Lc, UserRel, APPROVED, COMPLETED, DECLINED, PENDING};
 use crate::settings::public::truthy;
@@ -776,7 +775,7 @@ async fn early_selection(
     let catalog = episodeselect::catalog(ctx, body.media_id)
         .await
         .map_err(|r| refused(ctx, r))?;
-    let resolved = episodeselect::resolve(selection, &catalog, specials(ctx), &HashSet::new())
+    let resolved = episodeselect::resolve(selection, &catalog, specials(ctx), &Progress::default())
         .map_err(|r| refused(ctx, r))?;
     Ok(Some((selection, Some(resolved))))
 }
@@ -1002,7 +1001,8 @@ async fn prepare(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Result<Pre
 }
 
 /// A watch-ahead selection resolved once the media row is known: past
-/// what the requester played of the series in Jellyfin.
+/// what the requester played of the series in Jellyfin, and not before
+/// where the watch-ahead request this replaces had got to.
 async fn watch_ahead(
     ctx: &Ready<'_>,
     body: &Body,
@@ -1020,8 +1020,21 @@ async fn watch_ahead(
             m.jellyfin_media_id.as_deref()
         }
     });
-    let played = episodeselect::played(ctx, request_user, series, &catalog).await;
-    episodeselect::resolve(selection, &catalog, specials(ctx), &played).map_err(|r| refused(ctx, r))
+    let requests = match &plan.existing {
+        Some(m) => answer_on_err!(ctx
+            .state
+            .db
+            .requests_of_media(m.id)
+            .await
+            .map_err(|e| format!("database: {e:#}"))),
+        None => Vec::new(),
+    };
+    let start = episodeselect::active(&requests, body.is4k_given.then_some(body.is4k))
+        .into_iter()
+        .find_map(|r| recorded_start(r, request_user, &catalog));
+    let progress = episodeselect::played(ctx, request_user, series, &catalog, start).await?;
+    episodeselect::resolve(selection, &catalog, specials(ctx), &progress)
+        .map_err(|r| refused(ctx, r))
 }
 
 /// `MediaRequest.createRequest`: the checks, the writes, the insert hooks

@@ -26,7 +26,7 @@ import { isSeasonCoveredForFullRequest } from '@shared/lib/seasonRequests';
 import type { TvDetails } from '@shared/models/Tv';
 import axios from 'axios';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useIntl } from 'react-intl';
+import { useIntl, type MessageDescriptor } from 'react-intl';
 import { Link } from 'react-router';
 import useSWR, { mutate } from 'swr';
 
@@ -56,6 +56,8 @@ const messages = defineMessages('components.RequestModal', {
   requestcancelled: 'Request for <strong>{title}</strong> canceled.',
   autoapproval: 'Automatic Approval',
   requesterror: 'Something went wrong while submitting the request.',
+  watchProgressUnavailable:
+    "Jellyfin watch progress couldn't be read, so Watch Ahead wasn't changed. Try again once Jellyfin answers.",
   noSeasonsAvailable:
     'All of the selected seasons are already requested or available.',
   noEpisodesAvailable:
@@ -284,6 +286,14 @@ const TvRequestModal = ({
       ? messages.noSeasonsAvailable
       : messages.noEpisodesAvailable;
 
+  // 502: Jellyfin didn't say how far the viewer is, so nothing was saved.
+  const failureMessage = (error: unknown, fallback: MessageDescriptor) =>
+    requestScope === 'watchAhead' &&
+    axios.isAxiosError(error) &&
+    error.response?.status === 502
+      ? messages.watchProgressUnavailable
+      : fallback;
+
   const updateRequest = async (alsoApproveRequest = false) => {
     if (!editRequest || requestInFlight.current) {
       return;
@@ -365,11 +375,16 @@ const TvRequestModal = ({
       if (onComplete) {
         onComplete(MediaStatus.PENDING);
       }
-    } catch {
-      addToast(<span>{intl.formatMessage(messages.errorediting)}</span>, {
-        appearance: 'error',
-        autoDismiss: true,
-      });
+    } catch (e) {
+      addToast(
+        <span>
+          {intl.formatMessage(failureMessage(e, messages.errorediting))}
+        </span>,
+        {
+          appearance: 'error',
+          autoDismiss: true,
+        }
+      );
     } finally {
       requestInFlight.current = false;
       setIsUpdating(false);
@@ -454,8 +469,8 @@ const TvRequestModal = ({
           autoDismiss: true,
         });
       }
-    } catch {
-      addToast(intl.formatMessage(messages.requesterror), {
+    } catch (e) {
+      addToast(intl.formatMessage(failureMessage(e, messages.requesterror)), {
         appearance: 'error',
         autoDismiss: true,
       });

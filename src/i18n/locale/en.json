@@ -1885,6 +1885,7 @@
   "components.RequestModal.watchAheadHint": "As you watch in Jellyfin, Foreseerr requests the next unwatched episodes so you do not have to pick ranges.",
   "components.RequestModal.watchAheadNotLinked": "Jellyfin is not linked, so this starts from the first episodes until watch progress is available.",
   "components.RequestModal.watchAheadTab": "Watch Ahead",
+  "components.RequestModal.watchProgressUnavailable": "Jellyfin watch progress couldn't be read, so Watch Ahead wasn't changed. Try again once Jellyfin answers.",
   "components.ResetPassword.confirmpassword": "Confirm Password",
   "components.ResetPassword.email": "Email Address",
   "components.ResetPassword.emailresetlink": "Email Recovery Link",

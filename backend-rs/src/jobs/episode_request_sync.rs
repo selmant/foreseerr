@@ -45,6 +45,12 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// two runs in a row miss it. Kept in memory: a restart only delays it.
 static MISSED: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Mutex::default);
 
+/// The downloaded children (by id) whose file the last run found gone while
+/// Sonarr still monitored them. While Sonarr swaps a file for a better one
+/// the episode briefly has none, so one is let go only when two runs in a
+/// row find it without a file. Kept in memory, as [`MISSED`].
+static LOST: LazyLock<Mutex<HashSet<i64>>> = LazyLock::new(Mutex::default);
+
 /// `episodeRequestSync.running`.
 #[must_use]
 pub fn running() -> bool {
@@ -115,21 +121,110 @@ pub fn played_tvdb_ids(catalog: &[CatalogEpisode], items: &[PlayedEpisode]) -> H
     played
 }
 
-/// `resolveWatchAheadWindow(...).desired`, with whether the regular
-/// catalog is empty.
+/// How far the viewer of a watch-ahead is, by TVDB id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The episodes in Jellyfin the viewer has played.
+    pub played: HashSet<i64>,
+    /// Every episode in Jellyfin, played or not.
+    pub in_library: HashSet<i64>,
+    /// Where the request's window started last ([`recorded_start`]).
+    pub start: Option<i64>,
+}
+
+impl Progress {
+    /// What Jellyfin lists of the series, with the recorded `start`.
+    #[must_use]
+    pub fn read(
+        catalog: &[CatalogEpisode],
+        mut items: Vec<PlayedEpisode>,
+        start: Option<i64>,
+    ) -> Self {
+        let played = played_tvdb_ids(catalog, &items);
+        for item in &mut items {
+            item.played = true;
+        }
+        Self {
+            played,
+            in_library: played_tvdb_ids(catalog, &items),
+            start,
+        }
+    }
+}
+
+/// Where the window of `user_id`'s watch-ahead request `row` started last.
+///
+/// An episode of `catalog`; `None` for another user's or another kind of
+/// request. TVDB sometimes replaces an announced episode's id: a start it no
+/// longer has is found by its number.
 #[must_use]
-pub fn watch_ahead_window<S: std::hash::BuildHasher>(
+pub fn recorded_start(row: &RequestRow, user_id: i64, catalog: &[CatalogEpisode]) -> Option<i64> {
+    if row.episode_selection_type.as_deref() != Some("watchAhead")
+        || row.requested_by_id != Some(user_id)
+    {
+        return None;
+    }
+    let start = row.episode_start_tvdb_id?;
+    let mut regular = catalog.iter().filter(|e| e.season > 0);
+    if regular.clone().any(|e| e.tvdb_id == start) {
+        return Some(start);
+    }
+    let gone = row.episodes.iter().find(|e| e.tvdb_id == start)?;
+    let number = (gone.season_number, gone.episode_number);
+    regular
+        .clone()
+        .find(|e| (e.season, e.episode) >= number)
+        .or_else(|| regular.next_back())
+        .map(|e| e.tvdb_id)
+}
+
+/// The episodes to keep ready: `count` from after the last played one.
+///
+/// Jellyfin forgets an episode when its file is deleted, so the window
+/// doesn't move back before its recorded start because fewer episodes are
+/// played than before. It does when the episodes it would move back to are
+/// still in Jellyfin: the viewer marked them unwatched, to start over say.
+#[must_use]
+pub fn watch_ahead_window(
     catalog: &[CatalogEpisode],
     count: i64,
-    played: &HashSet<i64, S>,
+    progress: &Progress,
 ) -> Vec<CatalogEpisode> {
     let regular: Vec<&CatalogEpisode> = catalog.iter().filter(|e| e.season > 0).collect();
-    let last = regular
-        .iter()
-        .rposition(|e| played.contains(&e.tvdb_id))
-        .map_or(0, |i| i + 1);
     let take = usize::try_from(watch_ahead_count(Some(count))).unwrap_or(0);
-    regular.into_iter().skip(last).take(take).cloned().collect()
+    let unplayed = regular
+        .iter()
+        .rposition(|e| progress.played.contains(&e.tvdb_id))
+        .map_or(0, |i| i + 1);
+    let start = regular
+        .iter()
+        .position(|e| progress.start == Some(e.tvdb_id))
+        .unwrap_or(0);
+    let marked_unwatched = regular
+        .iter()
+        .take(start)
+        .skip(unplayed)
+        .take(take)
+        .all(|e| progress.in_library.contains(&e.tvdb_id));
+    let first = if marked_unwatched { unplayed } else { start };
+    regular
+        .into_iter()
+        .skip(first)
+        .take(take)
+        .cloned()
+        .collect()
+}
+
+/// The start to record for a window: its first episode, or the last one of
+/// the series when the viewer has watched them all.
+#[must_use]
+pub fn window_start<'a>(
+    catalog: &'a [CatalogEpisode],
+    desired: &'a [CatalogEpisode],
+) -> Option<&'a CatalogEpisode> {
+    desired
+        .first()
+        .or_else(|| catalog.iter().rfind(|e| e.season > 0))
 }
 
 /// `Tvdb.getEpisodeCatalog({ tvId })` in its default language, in TVDB's
@@ -214,6 +309,29 @@ async fn sync(job: &JobCtx) -> Result<()> {
     Ok(())
 }
 
+/// The Sonarr server a request is followed on: its own when that is of the
+/// request's quality (as when it is sent), else the one that has its media,
+/// else the default.
+fn request_server(
+    servers: &[Value],
+    server_id: Option<i64>,
+    service_id: Option<i64>,
+    four_k: bool,
+) -> Option<&Value> {
+    let has_id =
+        |s: &Value, id: Option<i64>| id.is_some() && s.get("id").and_then(Value::as_i64) == id;
+    let same_quality = |s: &Value| s.get("is4k") == Some(&Value::Bool(four_k));
+    servers
+        .iter()
+        .find(|s| has_id(s, server_id) && same_quality(s))
+        .or_else(|| servers.iter().find(|s| has_id(s, service_id)))
+        .or_else(|| {
+            servers
+                .iter()
+                .find(|s| truthy(s.get("isDefault")) && same_quality(s))
+        })
+}
+
 async fn sonarr_get(
     job: &JobCtx,
     server: &Value,
@@ -260,24 +378,7 @@ async fn sonarr_context(
         .cloned()
         .unwrap_or_default();
     let id_of = |s: &Value| s.get("id").and_then(Value::as_i64);
-    let server = servers
-        .iter()
-        .find(|s| {
-            request
-                .row
-                .server_id
-                .is_some_and(|id| s.get("id").and_then(Value::as_i64) == Some(id))
-        })
-        .or_else(|| {
-            servers
-                .iter()
-                .find(|s| service_id.is_some() && id_of(s) == service_id)
-        })
-        .or_else(|| {
-            servers
-                .iter()
-                .find(|s| truthy(s.get("isDefault")) && s.get("is4k") == Some(&Value::Bool(four_k)))
-        });
+    let server = request_server(&servers, request.row.server_id, service_id, four_k);
     let Some(server) = server.cloned() else {
         return Ok(None);
     };
@@ -532,9 +633,9 @@ const fn takes_back_monitor(
     !has_file && monitored && status == COMPLETED && monitored_at
 }
 
-/// Whether a child missing from the order its series uses in Sonarr was
-/// missing the last time too (and so is `FAILED` now); remembered as
-/// missed once otherwise.
+/// Whether a child missing from the order its series uses in Sonarr (or
+/// without its file) was missing the last time too, and so is acted on now;
+/// remembered as missed once otherwise.
 fn missed_again(missed: &mut HashSet<i64>, child: i64) -> bool {
     if missed.remove(&child) {
         true
@@ -655,11 +756,16 @@ async fn reconcile(job: &JobCtx, lc: &Lc, request: &mut Entity, context: &Contex
             newly_monitored.push(child.id);
         }
         if takes_back_monitor(has_file, monitored, child.status, monitored_at) {
-            deleted.push((
-                child.id,
-                episode.get("id").cloned().unwrap_or(Value::Null),
-                episode_code(child),
-            ));
+            let again = missed_again(&mut crate::sync::lock(&LOST), child.id);
+            if again {
+                deleted.push((
+                    child.id,
+                    episode.get("id").cloned().unwrap_or(Value::Null),
+                    episode_code(child),
+                ));
+            }
+        } else {
+            crate::sync::lock(&LOST).remove(&child.id);
         }
         if let Some(window) = &window {
             let gone = window.contains(&child.tvdb_id)
@@ -1048,6 +1154,18 @@ async fn save_inactive_at(db: &Db, request_id: i64, at: Option<i64>) -> Result<(
     Ok(())
 }
 
+/// `episodeStartTvdbId` alone, for the same reason: how far the viewer got,
+/// which Jellyfin no longer knows once the watched files are deleted.
+/// `updatedAt` stays, so watching doesn't list the request as just modified.
+async fn save_window_start(db: &Db, request_id: i64, start: i64) -> Result<()> {
+    db.execute(
+        r#"UPDATE "media_request" SET "episodeStartTvdbId" = ?1 WHERE "id" = ?2"#,
+        &[Bind::Int(start), Bind::Int(request_id)],
+    )
+    .await?;
+    Ok(())
+}
+
 /// What `expandWatchAhead` found.
 #[derive(Default)]
 struct Expansion {
@@ -1090,20 +1208,44 @@ async fn expand_watch_ahead(
         media.jellyfin_media_id.clone()
     };
     let user_id = request.row.requested_by_id.unwrap_or(0);
-    let Some(played) = played_for_series(job, user_id, series_id.as_deref(), &catalog).await else {
+    let start = recorded_start(&request.row, user_id, &catalog);
+    let Some(progress) =
+        played_for_series(job, user_id, series_id.as_deref(), &catalog, start).await
+    else {
         return Ok(Expansion::default());
     };
+    slide_window(job, &request.row, by_tvdb, additions, &catalog, &progress).await
+}
+
+/// Move a watch-ahead's window to where its viewer is: its start is
+/// recorded and the episodes it doesn't have yet become children.
+async fn slide_window(
+    job: &JobCtx,
+    request: &RequestRow,
+    by_tvdb: &HashMap<i64, &Value>,
+    additions: &mut HashSet<i64>,
+    catalog: &[CatalogEpisode],
+    progress: &Progress,
+) -> Result<Expansion> {
     let desired = watch_ahead_window(
-        &catalog,
-        watch_ahead_count(request.row.watch_ahead_count),
-        &played,
+        catalog,
+        watch_ahead_count(request.watch_ahead_count),
+        progress,
     );
+    let start = window_start(catalog, &desired);
+    if let Some(start) = start.filter(|s| request.episode_start_tvdb_id != Some(s.tvdb_id)) {
+        save_window_start(&job.state.db, request.id, start.tvdb_id).await?;
+    }
     let window: HashSet<i64> = desired.iter().map(|e| e.tvdb_id).collect();
-    let known: HashSet<i64> = request.row.episodes.iter().map(|e| e.tvdb_id).collect();
+    let known: HashSet<i64> = request.episodes.iter().map(|e| e.tvdb_id).collect();
+    let caught_up = desired.is_empty();
     // Downloaded window episodes are tracked too, as completed children, so
-    // a file deleted before it was watched is not requested again later.
+    // a file deleted before it was watched is not requested again later. So
+    // is the last episode once all are watched: the window starts at it when
+    // its file is deleted.
     let fresh: Vec<NewEpisode> = desired
         .iter()
+        .chain(start.filter(|_| caught_up))
         .filter(|e| !known.contains(&e.tvdb_id))
         .map(|e| {
             let sonarr = by_tvdb.get(&e.tvdb_id);
@@ -1116,7 +1258,7 @@ async fn expand_watch_ahead(
                     .air_date
                     .clone()
                     .or_else(|| sonarr.and_then(|s| sonarr_text(s, "airDate"))),
-                status: if sonarr.is_some_and(|s| truthy(s.get("hasFile"))) {
+                status: if caught_up || sonarr.is_some_and(|s| truthy(s.get("hasFile"))) {
                     COMPLETED
                 } else {
                     APPROVED
@@ -1124,15 +1266,7 @@ async fn expand_watch_ahead(
             }
         })
         .collect();
-    if fresh.is_empty() {
-        return Ok(Expansion {
-            ready: true,
-            caught_up: desired.is_empty(),
-            inserted: false,
-            window: Some(window),
-        });
-    }
-    insert_episodes(job, request.row.id, &fresh).await?;
+    insert_episodes(job, request.id, &fresh).await?;
     additions.extend(
         fresh
             .iter()
@@ -1141,23 +1275,29 @@ async fn expand_watch_ahead(
     );
     Ok(Expansion {
         ready: true,
-        caught_up: false,
-        inserted: true,
+        caught_up,
+        inserted: !fresh.is_empty(),
         window: Some(window),
     })
 }
 
 /// `loadPlayedTvdbIdsForSeries`: `None` when the play history couldn't be
 /// read. Unknown progress is not "nothing watched": an empty set would move
-/// the window back to the first episodes and download them again.
+/// the window back to the first episodes and download them again. Without
+/// the series in Jellyfin or a linked account only `start` is known.
 async fn played_for_series(
     job: &JobCtx,
     user_id: i64,
     series_id: Option<&str>,
     catalog: &[CatalogEpisode],
-) -> Option<HashSet<i64>> {
+    start: Option<i64>,
+) -> Option<Progress> {
+    let recorded = Progress {
+        start,
+        ..Progress::default()
+    };
     let Some(series_id) = series_id.filter(|s| !s.is_empty()) else {
-        return Some(HashSet::new());
+        return Some(recorded);
     };
     let lib = Lib {
         state: &job.state,
@@ -1170,7 +1310,7 @@ async fn played_for_series(
             .series_episodes(series_id)
             .await
             .map_err(|e| format!("{e:?}")),
-        Ok(Link::Code(_)) => return Some(HashSet::new()),
+        Ok(Link::Code(_)) => return Some(recorded),
         Err(why) => Err(why),
     };
     match items {
@@ -1184,7 +1324,7 @@ async fn played_for_series(
                     played: i.played(),
                 })
                 .collect();
-            Some(played_tvdb_ids(catalog, &items))
+            Some(Progress::read(catalog, items, start))
         }
         Err(why) => {
             tracing::warn!(
@@ -1221,6 +1361,15 @@ mod tests {
             ep(103, 1, 3),
             ep(201, 2, 1),
         ]
+    }
+
+    /// The viewer has played these, all in Jellyfin.
+    fn watched(ids: &[i64]) -> Progress {
+        Progress {
+            played: ids.iter().copied().collect(),
+            in_library: ids.iter().copied().collect(),
+            start: None,
+        }
     }
 
     /// The ids, seasons and numbers of new children.
@@ -1362,16 +1511,189 @@ mod tests {
 
     #[test]
     fn window_starts_after_the_last_played_episode() {
-        let played: HashSet<i64> = std::iter::once(102).collect();
-        let window = watch_ahead_window(&catalog(), 2, &played);
+        let window = watch_ahead_window(&catalog(), 2, &watched(&[102]));
         let ids: Vec<i64> = window.iter().map(|e| e.tvdb_id).collect();
         assert_eq!(ids, vec![103, 201], "two after the played one");
-        let none = watch_ahead_window(&catalog(), 3, &HashSet::new());
+        let none = watch_ahead_window(&catalog(), 3, &Progress::default());
         assert_eq!(
             none.first().map(|e| e.tvdb_id),
             Some(101),
             "specials skipped"
         );
+    }
+
+    /// The window of 2 from `start` when Jellyfin lists `in_library` and
+    /// has `played` as played.
+    fn resumed(start: i64, played: &[i64], in_library: &[i64]) -> Vec<i64> {
+        let progress = Progress {
+            played: played.iter().copied().collect(),
+            in_library: in_library.iter().copied().collect(),
+            start: Some(start),
+        };
+        watch_ahead_window(&catalog(), 2, &progress)
+            .iter()
+            .map(|e| e.tvdb_id)
+            .collect()
+    }
+
+    #[test]
+    fn the_window_keeps_its_place_without_the_watched_files() {
+        assert_eq!(resumed(103, &[], &[103]), [103, 201], "all deleted");
+        assert_eq!(resumed(103, &[], &[]), [103, 201], "nothing in Jellyfin");
+        assert_eq!(
+            resumed(201, &[101], &[101, 103]),
+            [201],
+            "one watched file left"
+        );
+        assert_eq!(resumed(102, &[103], &[103]), [201], "watched further");
+        assert_eq!(
+            resumed(201, &[], &[103]),
+            [201],
+            "playing the last watched one again clears it in Jellyfin"
+        );
+    }
+
+    #[test]
+    fn the_window_goes_back_for_a_viewer_who_starts_over() {
+        assert_eq!(
+            resumed(201, &[], &[101, 102, 103]),
+            [101, 102],
+            "all marked unwatched"
+        );
+        assert_eq!(
+            resumed(201, &[101], &[101, 102, 103]),
+            [102, 103],
+            "marked unwatched from the second on"
+        );
+    }
+
+    #[test]
+    fn recorded_starts() {
+        let mut row = RequestRow {
+            requested_by_id: Some(1),
+            episode_selection_type: Some(String::from("watchAhead")),
+            episode_start_tvdb_id: Some(103),
+            episodes: vec![EpisodeRequestRow {
+                tvdb_id: 999,
+                season_number: 1,
+                episode_number: 3,
+                ..EpisodeRequestRow::default()
+            }],
+            ..RequestRow::default()
+        };
+        assert_eq!(recorded_start(&row, 1, &catalog()), Some(103), "as stored");
+        assert_eq!(
+            recorded_start(&row, 2, &catalog()),
+            None,
+            "another viewer's progress"
+        );
+        row.episode_start_tvdb_id = Some(999);
+        assert_eq!(
+            recorded_start(&row, 1, &catalog()),
+            Some(103),
+            "a replaced TVDB id is found by its number"
+        );
+        row.episode_selection_type = Some(String::from("after"));
+        assert_eq!(
+            recorded_start(&row, 1, &catalog()),
+            None,
+            "a chosen start isn't progress"
+        );
+    }
+
+    #[tokio::test]
+    async fn watched_and_deleted_episodes_are_not_requested_again() -> Result<()> {
+        use crate::dbtx::scratch;
+        use anyhow::Context as _;
+
+        let scratch = scratch::sqlite("episode-sync-window").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'tv', 55, 3)"#,
+                // The viewer had seen 101 before asking for it.
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "episodeSelectionType", "episodeStartTvdbId", "watchAheadCount") VALUES (1, 2, 'tv', 1, 1, 'watchAhead', 102, 1)"#,
+            ],
+        )
+        .await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-episode-sync-window-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let state = Arc::new(crate::state::AppState::for_tests(db.clone(), &dir)?);
+        let settings = Arc::new(crate::settings::Settings::from_file_value(
+            serde_json::json!({}),
+            None,
+        )?);
+        let job = JobCtx::new(state, settings);
+        let catalog = catalog();
+        let sonarr = HashMap::new();
+        // What the viewer has played, then the children's TVDB ids.
+        let mut seen = Vec::new();
+        for played in [&[101][..], &[102], &[], &[103, 201], &[]] {
+            let row = db.request_by_id(1).await?.context("request 1")?;
+            let progress = Progress {
+                start: recorded_start(&row, 1, &catalog),
+                ..watched(played)
+            };
+            let mut additions = HashSet::new();
+            slide_window(&job, &row, &sonarr, &mut additions, &catalog, &progress).await?;
+            let row = db.request_by_id(1).await?.context("request 1")?;
+            let children: Vec<i64> = row.episodes.iter().map(|e| e.tvdb_id).collect();
+            seen.push((row.episode_start_tvdb_id, children));
+        }
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(
+            seen,
+            [
+                (Some(102), vec![102]),
+                (Some(103), vec![102, 103]),
+                // Every watched file is deleted: the window stays.
+                (Some(103), vec![102, 103]),
+                // Caught up: the last episode is recorded as done.
+                (Some(201), vec![102, 103, 201]),
+                (Some(201), vec![102, 103, 201]),
+            ],
+            "101 is never requested"
+        );
+        let row = db.request_by_id(1).await?.context("request 1")?;
+        assert_eq!(
+            row.episodes.last().map(|e| e.status),
+            Some(COMPLETED),
+            "the last episode isn't fetched either"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn requests_are_followed_on_a_server_of_their_quality() {
+        use serde_json::json;
+        let servers = [
+            json!({"id": 1, "isDefault": true, "is4k": false}),
+            json!({"id": 2, "isDefault": true, "is4k": true}),
+            json!({"id": 3, "isDefault": false, "is4k": true}),
+        ];
+        let id = |server_id, service_id, four_k| {
+            request_server(&servers, server_id, service_id, four_k)
+                .and_then(|s| s.get("id"))
+                .and_then(Value::as_i64)
+        };
+        assert_eq!(id(Some(3), Some(2), true), Some(3), "its own server");
+        assert_eq!(
+            id(Some(1), Some(2), true),
+            Some(2),
+            "server 1 isn't 4K anymore, so the request went to the default"
+        );
+        assert_eq!(
+            id(Some(1), Some(1), true),
+            Some(1),
+            "sent there before the server changed"
+        );
+        assert_eq!(id(Some(1), None, true), Some(2), "not sent yet");
     }
 
     #[test]
@@ -1413,8 +1735,7 @@ mod tests {
     }
 
     fn window(count: i64, played: &[i64]) -> Vec<i64> {
-        let played: HashSet<i64> = played.iter().copied().collect();
-        watch_ahead_window(&node_catalog(), count, &played)
+        watch_ahead_window(&node_catalog(), count, &watched(played))
             .iter()
             .map(|e| e.tvdb_id)
             .collect()
@@ -1624,10 +1945,19 @@ mod tests {
     /// What Sonarr was sent (method, path, body).
     type Writes = Vec<(String, String, Value)>;
 
-    /// Two syncs of watch-ahead request 1, whose five children are each a
-    /// case of [`takes_back_monitor`], after `seed`; what Sonarr was sent
-    /// and which children still have `monitoredAt`.
-    async fn sync_deleted(tag: &str, seed: &[&str]) -> Result<(Writes, Vec<bool>)> {
+    /// Syncs of watch-ahead request 1, whose five children are each a case
+    /// of [`takes_back_monitor`], after `seed`: one for each of `file_1`,
+    /// whether child 1 has its file then. What Sonarr was sent and which
+    /// children still have `monitoredAt`.
+    ///
+    /// `first` is the id of the first child: tests have their own, as
+    /// [`LOST`] is shared.
+    async fn sync_deleted(
+        tag: &str,
+        first: i64,
+        seed: &[&str],
+        file_1: &[bool],
+    ) -> Result<(Writes, Vec<bool>)> {
         use crate::dbtx::scratch;
         use anyhow::Context as _;
         use serde_json::json;
@@ -1642,15 +1972,27 @@ mod tests {
                 // doesn't need.
                 r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'tv', 0, 3)"#,
                 r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "episodeSelectionType") VALUES (1, 2, 'tv', 1, 1, 'watchAhead')"#,
-                r#"INSERT INTO "episode_request" ("id", "tvdbId", "seasonNumber", "episodeNumber", "status", "requestId") VALUES (1, 101, 1, 1, 5, 1), (2, 102, 1, 2, 5, 1), (3, 103, 1, 3, 5, 1), (4, 104, 1, 4, 2, 1), (5, 105, 1, 5, 5, 1)"#,
+                &format!(
+                    r#"INSERT INTO "episode_request" ("id", "tvdbId", "seasonNumber", "episodeNumber", "status", "requestId") VALUES ({first}, 101, 1, 1, 5, 1), ({first} + 1, 102, 1, 2, 5, 1), ({first} + 2, 103, 1, 3, 5, 1), ({first} + 3, 104, 1, 4, 2, 1), ({first} + 4, 105, 1, 5, 5, 1)"#
+                ),
             ],
         )
         .await?;
         scratch::run(db, seed).await?;
         let at = Some(1_789_000_000_000);
         // 3 was downloaded before the request: Foreseerr never monitored it.
-        save_child_dates(db, "monitoredAt", &[(1, at), (2, at), (4, at), (5, at)]).await?;
-        save_child_dates(db, "searchTriggeredAt", &[(4, at)]).await?;
+        save_child_dates(
+            db,
+            "monitoredAt",
+            &[
+                (first, at),
+                (first + 1, at),
+                (first + 3, at),
+                (first + 4, at),
+            ],
+        )
+        .await?;
+        save_child_dates(db, "searchTriggeredAt", &[(first + 3, at)]).await?;
 
         let (port, writes) = fake_sonarr().await?;
         // Sonarr's episode `n` is child `n`'s, TVDB id 100 + n.
@@ -1660,11 +2002,11 @@ mod tests {
                 "hasFile": has_file, "monitored": monitored,
             })
         };
-        let context = Context {
+        let context = |has_file: bool| Context {
             server: json!({"hostname": "127.0.0.1", "port": port, "apiKey": "k", "useSsl": false, "baseUrl": ""}),
             series: json!({"id": 7, "tvdbId": 72227, "status": "continuing"}),
             episodes: vec![
-                episode(1, false, true),
+                episode(1, has_file, true),
                 episode(2, true, true),
                 episode(3, false, true),
                 episode(4, false, true),
@@ -1683,11 +2025,11 @@ mod tests {
         let settings = Arc::new(crate::settings::Settings::from_file_value(json!({}), None)?);
         let job = JobCtx::new(Arc::clone(&state), Arc::clone(&settings));
         let lc = Lc { state, settings };
-        // Sonarr answers the same both times: the second run sees the
-        // episode monitored again, as if someone had.
-        for _ in 0..2 {
+        // Sonarr always answers it is monitored: the runs after it was
+        // unmonitored see it monitored again, as if someone had.
+        for has_file in file_1 {
             let mut request = lc.load(1).await?.context("request 1")?;
-            reconcile(&job, &lc, &mut request, &context).await?;
+            reconcile(&job, &lc, &mut request, &context(*has_file)).await?;
         }
         std::fs::remove_dir_all(&dir)?;
 
@@ -1703,7 +2045,8 @@ mod tests {
 
     #[tokio::test]
     async fn deleted_files_are_unmonitored_once() -> Result<()> {
-        let (writes, monitored) = sync_deleted("episode-sync-deleted", &[]).await?;
+        let (writes, monitored) =
+            sync_deleted("episode-sync-deleted", 7000, &[], &[false; 4]).await?;
         assert_eq!(
             writes,
             vec![(
@@ -1722,12 +2065,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_being_upgraded_is_not_taken_for_deleted() -> Result<()> {
+        let (writes, monitored) = sync_deleted(
+            "episode-sync-upgrade",
+            7200,
+            &[],
+            &[false, true, false, true],
+        )
+        .await?;
+        assert!(
+            writes.is_empty(),
+            "the file was only gone for one run at a time"
+        );
+        assert_eq!(
+            monitored,
+            [true, true, false, true, true],
+            "nothing cleared"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn deleted_files_of_a_shared_series_stay_monitored() -> Result<()> {
         let (writes, monitored) = sync_deleted(
             "episode-sync-shared",
+            7100,
             &[
                 r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById") VALUES (2, 2, 'tv', 1, 1)"#,
             ],
+            &[false; 2],
         )
         .await?;
         assert!(
