@@ -11,7 +11,7 @@ use super::nodestate::{
 use super::{Outcome, Ready, Table};
 use crate::requesttargets;
 use crate::servarr::api_timeout;
-use crate::serviceslot::{self, button_label};
+use crate::serviceslot::{self, button_label, reads_as};
 use crate::settings::public::truthy;
 
 /// This module's routes.
@@ -264,10 +264,6 @@ fn refuse_shared_instance(
 /// the standard copy's: the name is all that tells the versions of a title
 /// apart in the UI and in notifications. `index` is the entry being replaced.
 fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> Result<(), String> {
-    let reads_as = |label: &str| {
-        let words: Vec<&str> = label.split_whitespace().collect();
-        words.join(" ").to_lowercase()
-    };
     let Some(label) = button_label(server) else {
         return Ok(());
     };

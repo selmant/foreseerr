@@ -24,6 +24,8 @@ pub mod env;
 pub mod episodeorder;
 #[cfg(test)]
 pub mod fakearr;
+#[cfg(test)]
+pub mod fakejellyfin;
 pub mod github;
 pub mod i18n;
 pub mod imagecache;
@@ -35,6 +37,7 @@ pub mod jsval;
 pub mod library;
 pub mod libraryimagecache;
 pub mod librarymap;
+pub mod libraryversions;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mapping;

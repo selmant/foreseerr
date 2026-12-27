@@ -82,6 +82,14 @@ pub fn button_label(server: &Value) -> Option<&str> {
         .filter(|label| !label.is_empty())
 }
 
+/// How a version name reads: two that differ only in case or spacing are
+/// one name.
+#[must_use]
+pub fn reads_as(label: &str) -> String {
+    let words: Vec<&str> = label.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
 /// Whether a Radarr or Sonarr entry holds a version of its own. The
 /// default server never does: it holds the copy `media` describes.
 #[must_use]

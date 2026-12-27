@@ -21,6 +21,7 @@ use super::scantmdb::{resolve_imdb, seasons_of, show_by_tvdb, tv_show};
 use super::JobCtx;
 use crate::db::Bind;
 use crate::jellyfin::{axios_url, hostname, BROWSE_ITEM_FIELDS};
+use crate::libraryversions::NamedVersions;
 use crate::media::js_string;
 
 /// `jellyfinFullScanner`.
@@ -330,6 +331,10 @@ struct Jellyfin<'s> {
     client: JfClient,
     /// `processedAnidbSeason`: per show, per season, the episodes seen.
     anidb_seasons: Mutex<HashMap<i64, HashMap<i64, i64>>>,
+    /// The versions that belong to a named Radarr.
+    named_movies: NamedVersions,
+    /// The versions that belong to a named Sonarr.
+    named_shows: NamedVersions,
 }
 
 async fn scan_libraries(scan: &Scan<'_>, recent: bool) -> Result<()> {
@@ -383,6 +388,8 @@ async fn scan_libraries(scan: &Scan<'_>, recent: bool) -> Result<()> {
         scan,
         client,
         anidb_seasons: Mutex::new(HashMap::new()),
+        named_movies: NamedVersions::of(&job.settings, "/radarr"),
+        named_shows: NamedVersions::of(&job.settings, "/sonarr"),
     };
     for library in &libraries {
         scan.set_current(library);
@@ -564,16 +571,22 @@ impl Jellyfin<'_> {
         let Some(ids) = self.movie_ids(item).await? else {
             return Ok(());
         };
-        let metadata = &ids.metadata;
-        let four_k = video_width(metadata, true) == Some(true);
-        let other = video_width(metadata, false) == Some(true);
+        let Some(metadata) = self.named_movies.without_named(ids.metadata) else {
+            self.debug_item(
+                "Only a named server's version of this title. Skipping",
+                item,
+            );
+            return Ok(());
+        };
+        let four_k = video_width(&metadata, true) == Some(true);
+        let other = video_width(&metadata, false) == Some(true);
         let enable4k = self.scan.enable4k_movie;
         let base = MovieOpts {
-            media_added_at: str_of(metadata, "DateCreated")
+            media_added_at: str_of(&metadata, "DateCreated")
                 .filter(|d| !d.is_empty())
                 .and_then(parse_date),
-            jellyfin_media_id: Some(id_of(metadata)),
-            imdb_id: ids.imdb_id.clone(),
+            jellyfin_media_id: Some(id_of(&metadata)),
+            imdb_id: ids.imdb_id,
             ..MovieOpts::new(&js_string(metadata.get("Name")))
         };
         if other || (!enable4k && four_k) {
@@ -669,7 +682,13 @@ impl Jellyfin<'_> {
             );
             return Ok(());
         };
-        let seasons = self.scan_seasons(&show, &id, anidb_season).await?;
+        let Some(seasons) = self.scan_seasons(&show, &id, anidb_season).await? else {
+            self.debug_item(
+                "Only a named server's version of this title. Skipping",
+                item,
+            );
+            return Ok(());
+        };
         let o = ShowOpts {
             media_added_at: str_of(&metadata, "DateCreated")
                 .filter(|d| !d.is_empty())
@@ -689,18 +708,21 @@ impl Jellyfin<'_> {
         self.scan.process_show(show_id, tvdb_id, &seasons, &o).await
     }
 
-    /// The seasons of `processJellyfinShow`.
+    /// The seasons of `processJellyfinShow`; `None` when all the episodes
+    /// are a named server's, as if the show weren't in the library.
     async fn scan_seasons(
         &self,
         show: &Value,
         series_id: &str,
         anidb_season: Option<i64>,
-    ) -> Result<Vec<ProcessableSeason>> {
+    ) -> Result<Option<Vec<ProcessableSeason>>> {
         let jellyfin_seasons = self.client.seasons(series_id).await?;
         let settings = self.scan.job.current_settings().await?;
         let specials = js_truthy(settings.get("/main/enableSpecialEpisodes"));
         let show_id = show.get("id").and_then(Value::as_i64).unwrap_or(0);
         let mut out = Vec::new();
+        let mut any_named = false;
+        let mut any_other = false;
         for (number, total) in seasons_of(show, specials) {
             let matched = jellyfin_seasons
                 .iter()
@@ -713,7 +735,10 @@ impl Jellyfin<'_> {
                 });
                 continue;
             };
-            let (mut standard, uhd) = self.count_episodes(series_id, &id_of(matched)).await?;
+            let (mut standard, uhd, named) =
+                self.count_episodes(series_id, &id_of(matched)).await?;
+            any_named |= named;
+            any_other |= standard > 0 || uhd > 0;
             if anidb_season.is_some() {
                 standard = remember_anidb(&self.anidb_seasons, show_id, number, standard);
             }
@@ -722,34 +747,48 @@ impl Jellyfin<'_> {
                 total_episodes: total,
                 episodes: standard,
                 episodes4k: uhd,
+                named,
                 ..ProcessableSeason::default()
             });
         }
-        Ok(out)
+        Ok((any_other || !any_named).then_some(out))
     }
 
-    /// The standard and 4K episodes of a Jellyfin season.
-    async fn count_episodes(&self, series_id: &str, season_id: &str) -> Result<(i64, i64)> {
+    /// The standard and 4K episodes of a Jellyfin season, and whether it has
+    /// an episode only a named server has.
+    async fn count_episodes(&self, series_id: &str, season_id: &str) -> Result<(i64, i64, bool)> {
         let enable4k = self.scan.enable4k_show;
-        let episodes = self.client.episodes(series_id, season_id, enable4k).await?;
+        let media_info = enable4k || !self.named_shows.is_empty();
+        let episodes = self
+            .client
+            .episodes(series_id, season_id, media_info)
+            .await?;
         let mut standard = 0;
         let mut uhd = 0;
-        for episode in &episodes {
-            let count = episode_count(episode);
+        let mut named = false;
+        for episode in episodes {
+            let Some(episode) = self.named_shows.without_named(episode) else {
+                named = true;
+                continue;
+            };
+            let count = episode_count(&episode);
             if !enable4k {
                 standard += count;
                 continue;
             }
-            if video_width(episode, false) == Some(true) {
+            if video_width(&episode, false) == Some(true) {
                 standard += count;
             }
-            if video_width(episode, true) == Some(true) {
+            if video_width(&episode, true) == Some(true) {
                 uhd += count;
             }
         }
-        Ok((standard, uhd))
+        Ok((standard, uhd, named))
     }
 }
+
+#[cfg(test)]
+mod versiontests;
 
 #[cfg(test)]
 mod tests {

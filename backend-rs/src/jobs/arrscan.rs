@@ -930,6 +930,7 @@ fn sonarr_seasons(
                 episodes4k: if four_k { files } else { 0 },
                 is4k_override: four_k,
                 processing: monitored && files == 0,
+                named: false,
             }
         })
         .collect()

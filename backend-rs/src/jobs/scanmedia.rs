@@ -126,6 +126,10 @@ pub struct ProcessableSeason {
     pub is4k_override: bool,
     /// `processing` (`undefined` is `false`).
     pub processing: bool,
+    /// A named server's copy has episodes of it that aren't counted (see
+    /// `crate::libraryversions`): the media server has the season, which
+    /// says nothing about a request for the original.
+    pub named: bool,
 }
 
 /// `nextSeasonStatus`.
@@ -513,22 +517,36 @@ fn scanned_statuses(
     enable4k: bool,
 ) -> (i64, i64) {
     let (episodes, episodes4k) = counted(season);
+    let asked = |previous: Option<i64>, next: i64| {
+        if season.named && previous == Some(PROCESSING) && next == UNKNOWN {
+            PROCESSING
+        } else {
+            next
+        }
+    };
+    let (standard, uhd) = (previous.map(|p| p.0), previous.map(|p| p.1));
     (
-        next_season_status(
-            previous.map(|p| p.0),
-            season.total_episodes,
-            episodes,
-            true,
-            !season.is4k_override,
-            season.processing,
+        asked(
+            standard,
+            next_season_status(
+                standard,
+                season.total_episodes,
+                episodes,
+                true,
+                !season.is4k_override,
+                season.processing,
+            ),
         ),
-        next_season_status(
-            previous.map(|p| p.1),
-            season.total_episodes,
-            episodes4k,
-            enable4k,
-            season.is4k_override,
-            season.processing,
+        asked(
+            uhd,
+            next_season_status(
+                uhd,
+                season.total_episodes,
+                episodes4k,
+                enable4k,
+                season.is4k_override,
+                season.processing,
+            ),
         ),
     )
 }

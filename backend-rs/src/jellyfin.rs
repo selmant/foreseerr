@@ -337,6 +337,32 @@ fn items_or_empty(body: &Map<String, Value>) -> Result<Vec<Item>, JfError> {
     }
 }
 
+/// The items of a list that has to be complete: an answer without `Items`,
+/// or with fewer than it counts, says nothing about what isn't in it.
+fn whole(body: &Map<String, Value>) -> Result<Vec<Item>, JfError> {
+    let listed = body
+        .get("Items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| JfError::unsure("a list without its Items"))?;
+    let total = body.get("TotalRecordCount").and_then(safe_int).unwrap_or(0);
+    if i64::try_from(listed.len()).is_ok_and(|count| count < total) {
+        return Err(JfError::unsure("a list that isn't complete"));
+    }
+    items_or_empty(body)
+}
+
+/// The episodes of season `id` that have files.
+fn of_season(items: Vec<Item>, id: &str) -> Vec<Item> {
+    // Some servers answer with other seasons' episodes as well.
+    not_virtual(items)
+        .into_iter()
+        .filter(|item| {
+            item.str("SeasonId")
+                .is_none_or(|season| season.is_empty() || season == id)
+        })
+        .collect()
+}
+
 fn not_virtual(items: Vec<Item>) -> Vec<Item> {
     items
         .into_iter()
@@ -566,6 +592,23 @@ impl JellyfinClient {
     ///
     /// When the call fails or the answer is unusual.
     pub async fn items_data(&self, ids: &[String]) -> Result<Vec<Item>, JfError> {
+        let body = self.items_body(ids).await?;
+        body.map_or_else(|| Ok(Vec::new()), |body| items_or_empty(&body))
+    }
+
+    /// [`items_data`](Self::items_data), with an error when Jellyfin leaves
+    /// the list out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_items(&self, ids: &[String]) -> Result<Vec<Item>, JfError> {
+        let body = self.items_body(ids).await?;
+        body.map_or_else(|| Ok(Vec::new()), |body| whole(&body))
+    }
+
+    /// The answer of `getItemsData(ids)`; `None` for no ids.
+    async fn items_body(&self, ids: &[String]) -> Result<Option<Map<String, Value>>, JfError> {
         let mut unique: Vec<&str> = Vec::new();
         for id in ids {
             if !id.is_empty() && !unique.contains(&id.as_str()) {
@@ -573,7 +616,7 @@ impl JellyfinClient {
             }
         }
         if unique.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let body = self
             .get(
@@ -589,7 +632,39 @@ impl JellyfinClient {
                 ],
             )
             .await?;
-        items_or_empty(&body)
+        Ok(Some(body))
+    }
+
+    /// Every film (`movie`) or series (`tv`) of a library with its provider
+    /// ids; those in a box set by themselves, as the library scans list them.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn library_titles(
+        &self,
+        library: &str,
+        media_type: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .get(
+                "/Items",
+                &[
+                    ("userId", self.user()),
+                    ("ParentId", library.to_owned()),
+                    (
+                        "IncludeItemTypes",
+                        String::from(include_types(Some(media_type))),
+                    ),
+                    ("Recursive", String::from("true")),
+                    ("collapseBoxSetItems", String::from("false")),
+                    ("Fields", String::from("ProviderIds")),
+                    ("EnableUserData", String::from("false")),
+                    ("EnableImages", String::from("false")),
+                ],
+            )
+            .await?;
+        Ok(not_virtual(whole(&body)?))
     }
 
     /// `getItemData(id)`: the first item of the answer.
@@ -607,17 +682,7 @@ impl JellyfinClient {
     ///
     /// When the call fails or the answer is unusual.
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<Item>, JfError> {
-        let path = format!("/Shows/{series_id}/Seasons");
-        let body = self
-            .get(
-                &path,
-                &[
-                    ("userId", self.user()),
-                    ("EnableUserData", String::from("true")),
-                    ("Fields", String::from("ProviderIds,Overview")),
-                ],
-            )
-            .await?;
+        let body = self.seasons_body(series_id).await?;
         let raw = match body.get("Items") {
             None | Some(Value::Null) => return Ok(Vec::new()),
             Some(Value::Array(items)) => items,
@@ -633,35 +698,75 @@ impl JellyfinClient {
         Ok(seasons)
     }
 
+    /// [`seasons`](Self::seasons), with an error when some are left out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_seasons(&self, series_id: &str) -> Result<Vec<Item>, JfError> {
+        whole(&self.seasons_body(series_id).await?)
+    }
+
+    async fn seasons_body(&self, series_id: &str) -> Result<Map<String, Value>, JfError> {
+        self.get(
+            &format!("/Shows/{series_id}/Seasons"),
+            &[
+                ("userId", self.user()),
+                ("EnableUserData", String::from("true")),
+                ("Fields", String::from("ProviderIds,Overview")),
+            ],
+        )
+        .await
+    }
+
     /// `getEpisodes(seriesId, seasonId)`: a missing `Items` throws there.
     ///
     /// # Errors
     ///
     /// When the call fails or the answer is unusual.
     pub async fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Item>, JfError> {
-        let path = format!("/Shows/{series_id}/Episodes");
         let body = self
-            .get(
-                &path,
-                &[
-                    ("seasonId", season_id.to_owned()),
-                    ("userId", self.user()),
-                    ("EnableUserData", String::from("true")),
-                    ("Fields", String::from("ProviderIds,Overview")),
-                ],
-            )
+            .episodes_body(series_id, season_id, "ProviderIds,Overview")
             .await?;
         match body.get("Items") {
             None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
-            // Some servers answer with other seasons' episodes as well.
-            Some(_) => Ok(not_virtual(items_or_empty(&body)?)
-                .into_iter()
-                .filter(|item| {
-                    item.str("SeasonId")
-                        .is_none_or(|id| id.is_empty() || id == season_id)
-                })
-                .collect()),
+            Some(_) => Ok(of_season(items_or_empty(&body)?, season_id)),
         }
+    }
+
+    /// [`episodes`](Self::episodes) with their versions, and an error when
+    /// some are left out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_episodes(
+        &self,
+        series_id: &str,
+        season_id: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .episodes_body(series_id, season_id, "MediaSources,ProviderIds,Overview")
+            .await?;
+        Ok(of_season(whole(&body)?, season_id))
+    }
+
+    async fn episodes_body(
+        &self,
+        series_id: &str,
+        season_id: &str,
+        fields: &str,
+    ) -> Result<Map<String, Value>, JfError> {
+        self.get(
+            &format!("/Shows/{series_id}/Episodes"),
+            &[
+                ("seasonId", season_id.to_owned()),
+                ("userId", self.user()),
+                ("EnableUserData", String::from("true")),
+                ("Fields", fields.to_owned()),
+            ],
+        )
+        .await
     }
 
     /// `getSeriesEpisodes(seriesId)`.

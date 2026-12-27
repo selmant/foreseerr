@@ -27,6 +27,8 @@ use crate::routes::mediasave::{self, MediaEdit};
 use crate::serviceslot::{default_servers, Slot};
 use crate::settings::public::truthy;
 
+mod named;
+
 const PAGE_SIZE: i64 = 50;
 /// `MediaStatus`.
 const PARTIAL: i64 = 4;
@@ -186,6 +188,26 @@ enum Probe {
     Error,
 }
 
+/// What a lookup in Jellyfin found.
+struct InJellyfin {
+    exists: bool,
+    /// The available seasons that exist, `None` when they couldn't be
+    /// checked.
+    seasons: Option<Vec<(i64, bool)>>,
+    /// See [`named::Found`].
+    short: Vec<(i64, i64)>,
+}
+
+impl InJellyfin {
+    const fn new(exists: bool, seasons: Option<Vec<(i64, bool)>>) -> Self {
+        Self {
+            exists,
+            seasons,
+            short: Vec::new(),
+        }
+    }
+}
+
 /// One run's state (`AvailabilitySync`'s fields).
 struct Sync<'a> {
     job: &'a JobCtx,
@@ -205,6 +227,7 @@ struct Sync<'a> {
     plex_probes: HashMap<String, Probe>,
     jellyfin_seasons: HashMap<String, Vec<Item>>,
     jellyfin_episode_exists: HashMap<String, bool>,
+    named: named::Named,
     sonarr_seasons: HashMap<String, Value>,
 }
 
@@ -238,6 +261,8 @@ async fn sync(job: &JobCtx) -> Result<()> {
     // server they are other titles, which would pass for these.
     let radarr = default_servers(settings, "/radarr");
     let sonarr = default_servers(settings, "/sonarr");
+    let enable_4k_movie = radarr.iter().any(|r| truthy(r.get("is4k")));
+    let enable_4k_show = sonarr.iter().any(|r| truthy(r.get("is4k")));
     let mut s = Sync {
         job,
         lc: Lc {
@@ -247,8 +272,8 @@ async fn sync(job: &JobCtx) -> Result<()> {
         server_type,
         plex: None,
         jellyfin: None,
-        enable_4k_movie: radarr.iter().any(|r| truthy(r.get("is4k"))),
-        enable_4k_show: sonarr.iter().any(|r| truthy(r.get("is4k"))),
+        enable_4k_movie,
+        enable_4k_show,
         radarr,
         sonarr,
         plex_seasons: HashMap::new(),
@@ -257,6 +282,7 @@ async fn sync(job: &JobCtx) -> Result<()> {
         plex_probes: HashMap::new(),
         jellyfin_seasons: HashMap::new(),
         jellyfin_episode_exists: HashMap::new(),
+        named: named::Named::of(settings, (enable_4k_movie, enable_4k_show)),
         sonarr_seasons: HashMap::new(),
     };
     if !s.connect().await? {
@@ -460,8 +486,8 @@ impl Sync<'_> {
             }
             (plex || radarr, plex4k || radarr4k)
         } else if self.uses_jellyfin() {
-            let jf = self.exists_in_jellyfin(&media, false).await.0;
-            let jf4k = self.exists_in_jellyfin(&media, true).await.0;
+            let jf = self.exists_in_jellyfin(&media, false).await.exists;
+            let jf4k = self.exists_in_jellyfin(&media, true).await.exists;
             (jf || radarr, jf4k || radarr4k)
         } else {
             (false, false)
@@ -488,14 +514,14 @@ impl Sync<'_> {
             }
         }
         let ((plex, plex_seasons), (plex4k, plex_seasons4k)) = (plex, plex4k);
-        let (jf, jf_seasons) = self.exists_in_jellyfin(&media, false).await;
-        let (jf4k, jf_seasons4k) = self.exists_in_jellyfin(&media, true).await;
+        let jf = self.exists_in_jellyfin(&media, false).await;
+        let jf4k = self.exists_in_jellyfin(&media, true).await;
         let (sonarr, sonarr_seasons) = self.exists_in_sonarr(&media, false).await;
         let (sonarr4k, sonarr_seasons4k) = self.exists_in_sonarr(&media, true).await;
         let (exists, exists4k) = if self.uses_plex() {
             (plex || sonarr, plex4k || sonarr4k)
         } else if self.uses_jellyfin() {
-            (jf || sonarr, jf4k || sonarr4k)
+            (jf.exists || sonarr, jf4k.exists || sonarr4k)
         } else {
             (false, false)
         };
@@ -513,7 +539,7 @@ impl Sync<'_> {
         let (server_seasons, server_seasons4k) = if self.uses_plex() {
             (plex_seasons, plex_seasons4k)
         } else {
-            (jf_seasons, jf_seasons4k)
+            (jf.seasons, jf4k.seasons)
         };
         // A media server or Sonarr lookup that failed leaves the seasons
         // unknown, so that quality's seasons keep their availability.
@@ -531,7 +557,11 @@ impl Sync<'_> {
             &mut finals4k,
             sonarr_seasons4k.as_deref().unwrap_or_default(),
         );
+        let mut partial = Vec::new();
+        let mut partial4k = Vec::new();
         if let Some(show) = self.tmdb_show(&media).await {
+            partial = self.partly_there(&media, &show, &jf.short, false);
+            partial4k = self.partly_there(&media, &show, &jf4k.short, true);
             for season in media.seasons.iter().filter(|s| s.season_number != 0) {
                 let has_episodes = show
                     .get("seasons")
@@ -569,15 +599,59 @@ impl Sync<'_> {
                 media = self.media_updater(media, four_k, &mut detach).await;
             }
         }
-        if !unknown && finals.iter().any(|(_, e)| !e) {
+        if !unknown && (finals.iter().any(|(_, e)| !e) || !partial.is_empty()) {
             media = self
-                .season_updater(media, &finals, false, &mut detach)
+                .season_updater(media, &finals, &partial, false, &mut detach)
                 .await;
         }
-        if !unknown4k && finals4k.iter().any(|(_, e)| !e) {
-            self.season_updater(media, &finals4k, true, &mut detach)
+        if !unknown4k && (finals4k.iter().any(|(_, e)| !e) || !partial4k.is_empty()) {
+            self.season_updater(media, &finals4k, &partial4k, true, &mut detach)
                 .await;
         }
+    }
+
+    /// The available seasons that a scan would find only partly there: of
+    /// `short` (see [`named::Found`]), those with fewer episodes than `show`
+    /// lists that the default Sonarr doesn't have all of either.
+    fn partly_there(
+        &self,
+        media: &MediaRow,
+        show: &Value,
+        short: &[(i64, i64)],
+        four_k: bool,
+    ) -> Vec<i64> {
+        let totals = super::scantmdb::seasons_of(show, true);
+        media
+            .seasons
+            .iter()
+            .filter(|s| season_status(s, four_k) == AVAILABLE)
+            .map(|s| s.season_number)
+            .filter(|number| {
+                let has = short.iter().find(|(n, _)| n == number);
+                let total = totals.iter().find(|(n, _)| n == number);
+                has.zip(total)
+                    .is_some_and(|((_, has), (_, total))| has < total)
+                    && !self.whole_season_in_sonarr(media, *number, four_k)
+            })
+            .collect()
+    }
+
+    /// Whether the Sonarr scan would call the season available.
+    fn whole_season_in_sonarr(&self, media: &MediaRow, number: i64, four_k: bool) -> bool {
+        let external = if four_k {
+            media.external_service_id4k
+        } else {
+            media.external_service_id
+        };
+        self.sonarr
+            .iter()
+            .filter(|s| s.get("is4k") == Some(&Value::Bool(four_k)))
+            .filter_map(|server| self.sonarr_season(server, external, number))
+            .any(|season| {
+                let count = |key: &str| season.pointer(key).and_then(Value::as_i64);
+                let files = count("/statistics/episodeFileCount");
+                files > Some(0) && files == count("/statistics/totalEpisodeCount")
+            })
     }
 
     /// `getTvShowForScan` / `getShowByTvdbIdForScan`, `None` on failure.
@@ -707,11 +781,13 @@ impl Sync<'_> {
         edit.after
     }
 
-    /// `seasonUpdater`.
+    /// `seasonUpdater`; `partial` are available seasons that are only partly
+    /// there.
     async fn season_updater(
         &self,
         media: MediaRow,
         seasons: &[(i64, bool)],
+        partial: &[i64],
         four_k: bool,
         detach: &mut Vec<i64>,
     ) -> MediaRow {
@@ -731,7 +807,29 @@ impl Sync<'_> {
                 } else {
                     season.status = DELETED;
                 }
+            } else if partial.contains(&season.season_number) {
+                if four_k {
+                    season.status4k = PARTIAL;
+                } else {
+                    season.status = PARTIAL;
+                }
             }
+        }
+        if !partial.is_empty() {
+            if media_status(&edit.after, four_k) == AVAILABLE && partial.iter().any(|n| *n != 0) {
+                if four_k {
+                    edit.after.status4k = PARTIAL;
+                } else {
+                    edit.after.status = PARTIAL;
+                }
+            }
+            tracing::debug!(
+                label = "AvailabilitySync",
+                "Marking season(s) [{}] of the {} show [TMDB ID {}] as PARTIALLY_AVAILABLE because some episodes exist only as a named server's version.",
+                partial.iter().map(i64::to_string).collect::<Vec<_>>().join(","),
+                if four_k { "4K" } else { "non-4K" },
+                edit.after.tmdb_id,
+            );
         }
         if !non_special.is_empty() && media_status(&edit.after, four_k) == AVAILABLE {
             if four_k {
@@ -986,23 +1084,26 @@ impl Sync<'_> {
     }
 
     fn season_in_sonarr(&self, servers: &[Value], external: Option<i64>, number: i64) -> bool {
-        let Some(id) = external.filter(|id| *id != 0) else {
-            return false;
-        };
-        servers.iter().any(|server| {
-            let key = format!("{}-{id}", crate::media::js_string(server.get("id")));
-            self.sonarr_seasons
-                .get(&key)
-                .and_then(Value::as_array)
-                .is_some_and(|list| {
-                    list.iter().any(|s| {
-                        s.get("seasonNumber").and_then(Value::as_i64) == Some(number)
-                            && s.pointer("/statistics/episodeFileCount")
-                                .and_then(Value::as_f64)
-                                .is_some_and(|n| n > 0.0)
-                    })
-                })
-        })
+        servers
+            .iter()
+            .filter_map(|server| self.sonarr_season(server, external, number))
+            .any(|season| {
+                season
+                    .pointer("/statistics/episodeFileCount")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|n| n > 0.0)
+            })
+    }
+
+    /// The season as this Sonarr answered it for the title.
+    fn sonarr_season(&self, server: &Value, external: Option<i64>, number: i64) -> Option<&Value> {
+        let id = external.filter(|id| *id != 0)?;
+        let key = format!("{}-{id}", crate::media::js_string(server.get("id")));
+        self.sonarr_seasons
+            .get(&key)?
+            .as_array()?
+            .iter()
+            .find(|s| s.get("seasonNumber").and_then(Value::as_i64) == Some(number))
     }
 
     /// `mediaHasAvailableTier`: whether the quality has anything available
@@ -1286,29 +1387,30 @@ impl Sync<'_> {
         saw_error
     }
 
-    /// `mediaExistsInJellyfin`: the seasons are `None` when they couldn't
-    /// be checked.
-    async fn exists_in_jellyfin(
-        &mut self,
-        media: &MediaRow,
-        four_k: bool,
-    ) -> (bool, Option<Vec<(i64, bool)>>) {
+    /// `mediaExistsInJellyfin`.
+    async fn exists_in_jellyfin(&mut self, media: &MediaRow, four_k: bool) -> InJellyfin {
+        if self.named.concerns(media) {
+            return match self.beside_named(media, four_k).await {
+                Ok(found) => InJellyfin {
+                    exists: found.exists,
+                    seasons: Some(found.seasons),
+                    short: found.short,
+                },
+                Err(e) => {
+                    log_jellyfin_failure(media, four_k, &e);
+                    InJellyfin::new(true, None)
+                }
+            };
+        }
         let (exists, prevent) = match self.jellyfin_lookup(media, four_k).await {
             Ok(found) => (found, false),
             Err(e) => {
-                tracing::debug!(
-                    label = "AvailabilitySync",
-                    error_message = %e,
-                    "Failure retrieving the {} {} [TMDB ID {}] from Jellyfin.",
-                    if four_k { "4K" } else { "non-4K" },
-                    if media.media_type == "tv" { "show" } else { "movie" },
-                    media.tmdb_id
-                );
+                log_jellyfin_failure(media, four_k, &e);
                 (true, true)
             }
         };
         if prevent {
-            return (exists, None);
+            return InJellyfin::new(exists, None);
         }
         let mut seasons = Vec::new();
         if media.media_type == "tv" {
@@ -1325,7 +1427,28 @@ impl Sync<'_> {
                 }
             }
         }
-        (exists, Some(seasons))
+        InJellyfin::new(exists, Some(seasons))
+    }
+
+    /// The lookup while a server of the title's kind is named; an error
+    /// when an answer is missing.
+    async fn beside_named(
+        &mut self,
+        media: &MediaRow,
+        four_k: bool,
+    ) -> Result<named::Found, String> {
+        let key = if four_k {
+            &media.jellyfin_media_id4k
+        } else {
+            &media.jellyfin_media_id
+        };
+        let Some(key) = key.as_deref().filter(|k| !k.is_empty()) else {
+            return Ok(named::Found::default());
+        };
+        let Some(client) = &self.jellyfin else {
+            return Ok(named::Found::default());
+        };
+        self.named.beside(client, media, four_k, key).await
     }
 
     async fn jellyfin_lookup(&mut self, media: &MediaRow, four_k: bool) -> Result<bool, String> {
@@ -1389,6 +1512,17 @@ impl Sync<'_> {
     }
 }
 
+fn log_jellyfin_failure(media: &MediaRow, four_k: bool, e: &str) {
+    tracing::debug!(
+        label = "AvailabilitySync",
+        error_message = %e,
+        "Failure retrieving the {} {} [TMDB ID {}] from Jellyfin.",
+        if four_k { "4K" } else { "non-4K" },
+        if media.media_type == "tv" { "show" } else { "movie" },
+        media.tmdb_id
+    );
+}
+
 fn log_failure(media: &MediaRow, four_k: bool, e: &anyhow::Error) {
     tracing::debug!(
         label = "AvailabilitySync",
@@ -1410,6 +1544,9 @@ fn merge(into: &mut Vec<(i64, bool)>, from: &[(i64, bool)]) {
         }
     }
 }
+
+#[cfg(test)]
+mod versiontests;
 
 #[cfg(test)]
 pub mod tests {
