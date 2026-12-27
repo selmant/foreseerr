@@ -1606,9 +1606,9 @@ fn unavailable_extra(row: &RequestRow) -> Option<(String, String)> {
     (!seasons.is_empty()).then(|| (String::from("Unavailable Seasons"), season_ranges(&seasons)))
 }
 
-/// The longest an extra field's list runs before the rest is counted, well
-/// under the 1024 characters of a Discord embed field.
-const EXTRA_MAX: usize = 400;
+/// The longest an extra field's list runs before the rest is counted: with
+/// the count it stays under the 1024 characters of a Discord embed field.
+const EXTRA_MAX: usize = 980;
 
 /// Runs of consecutive numbers, sorted: first and last of each.
 fn runs<K: Ord + Copy>(items: &[(K, i64)]) -> Vec<(K, i64, i64)> {
@@ -1680,17 +1680,26 @@ fn capped(parts: &[(String, i64)], (one, many): (&str, &str)) -> String {
     out
 }
 
-/// `Requested Episodes` or `Requested Seasons` for a TV notification.
+/// `Requested Episodes` or `Requested Seasons` for a TV notification: each
+/// of them, or their ranges when that list is too long for a Discord field.
 fn requested_extra(row: &RequestRow) -> (String, String) {
     let code = |s: i64, e: i64| format!("S{s:02}E{e:02}");
+    let fitting = |list: Vec<String>, ranges: String| {
+        let list = list.join(", ");
+        if list.len() > notify::agents::DISCORD_VALUE_MAX {
+            ranges
+        } else {
+            list
+        }
+    };
     if row.episodes.is_empty() {
+        let seasons: Vec<i64> = row.seasons.iter().map(|s| s.season_number).collect();
         (
             String::from("Requested Seasons"),
-            row.seasons
-                .iter()
-                .map(|s| s.season_number.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
+            fitting(
+                seasons.iter().map(i64::to_string).collect(),
+                season_ranges(&seasons),
+            ),
         )
     } else {
         let value = match row.episode_selection_type.as_deref() {
@@ -1705,12 +1714,17 @@ fn requested_extra(row: &RequestRow) -> (String, String) {
                 )
             }
             Some("watchAhead") => format!("Keep {} ahead", row.watch_ahead_count.unwrap_or(10)),
-            _ => row
-                .episodes
-                .iter()
-                .map(|x| code(x.season_number, x.episode_number))
-                .collect::<Vec<_>>()
-                .join(", "),
+            _ => {
+                let episodes: Vec<(i64, i64)> = row
+                    .episodes
+                    .iter()
+                    .map(|x| (x.season_number, x.episode_number))
+                    .collect();
+                fitting(
+                    episodes.iter().map(|(s, e)| code(*s, *e)).collect(),
+                    episode_ranges(&episodes),
+                )
+            }
         };
         (String::from("Requested Episodes"), value)
     }
@@ -1946,6 +1960,34 @@ mod tests {
             format!("{} and 1 more episode", "x".repeat(EXTRA_MAX)),
             "one more"
         );
+    }
+
+    #[test]
+    fn requested_lists_fit_a_discord_field() {
+        let request = |last: i64| RequestRow {
+            episode_selection_type: Some(String::from("range")),
+            episodes: (1..=last).map(|n| episode(1, n, PENDING)).collect(),
+            ..RequestRow::default()
+        };
+        assert_eq!(
+            requested_extra(&request(3)).1,
+            "S01E01, S01E02, S01E03",
+            "a short list in full"
+        );
+        assert_eq!(requested_extra(&request(99)).1.len(), 790, "still in full");
+        assert_eq!(
+            requested_extra(&request(400)),
+            (
+                String::from("Requested Episodes"),
+                String::from("S01E01–E400")
+            ),
+            "a long one as ranges"
+        );
+        let seasons = RequestRow {
+            seasons: (1800..2000).map(|n| season(n, PENDING)).collect(),
+            ..RequestRow::default()
+        };
+        assert_eq!(requested_extra(&seasons).1, "1800–1999", "and seasons");
     }
 
     /// The request hooks over `db`, with these settings; the directory to

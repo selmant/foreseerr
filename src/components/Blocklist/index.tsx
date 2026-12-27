@@ -15,6 +15,7 @@ import Header from '@app/components/Common/Header';
 import LinkButton from '@app/components/Common/LinkButton';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
@@ -122,7 +123,7 @@ const Blocklist = () => {
     isValidating,
     mutate: revalidate,
   } = useSWR<BlocklistResultsResponse>(
-    `/api/v1/blocklist/?take=${state.pageSize}&skip=${(state.page - 1) * state.pageSize}&filter=${state.filter}${state.q ? `&search=${encodeURIComponent(state.q)}` : ''}`,
+    `/api/v1/blocklist/?take=${state.pageSize}&skip=${(state.page - 1) * state.pageSize}&filter=${state.filter}${state.q ? `&search=${encodeURIExtraParams(state.q)}` : ''}`,
     { refreshInterval: 0, revalidateOnFocus: false }
   );
   const hasFilters = state.filter !== 'all' || Boolean(searchInput.trim());

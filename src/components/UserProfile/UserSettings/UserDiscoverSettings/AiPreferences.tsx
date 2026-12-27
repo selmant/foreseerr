@@ -21,7 +21,7 @@ const messages = defineMessages(
     account: 'Manage AI account',
     history: 'Use my watch history',
     historyHint:
-      'Include a summary of what you have watched, rated and saved from your media server and linked trackers. Your prompt, taste card and feedback can still be sent to your AI provider when this is off. With web search enabled, searches based on your request and taste are sent through SearXNG.',
+      'Include a summary of what you have watched and rated on Jellyfin, Trakt, AniList and Simkl, and of your watchlist. Plex and Emby history isn’t included. Your prompt, taste card and feedback can still be sent to your AI provider when this is off. With web search enabled, searches based on your request and taste are sent through SearXNG.',
     historySince: 'On since {date}.',
     weekly: 'Weekly picks',
     weeklyHint:

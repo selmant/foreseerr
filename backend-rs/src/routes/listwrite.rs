@@ -486,7 +486,6 @@ fn collection_add<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         forward_on_err!(ctx.no_query());
         let user = forward_on_err!(ctx.authenticated(MANAGE_BLOCKLIST));
-        forward_on_err!(body_object(ctx));
         let collection = forward_on_err!(collection(ctx, user.locale.as_deref()).await);
         let parts = forward_on_err!(unique_parts(&collection));
         let db = &ctx.state.db;
@@ -720,6 +719,39 @@ mod tests {
             scratch::ints(db, &tvdb(fresh)).await?,
             vec![5],
             "a free one is kept"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_collection_is_blocklisted_without_a_body() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("listwrite-collection").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#],
+        )
+        .await?;
+        crate::tmdb::remember_for_tests(
+            "/collection/987001",
+            &[("language", "en")],
+            json!({"id": 987_001, "parts": [{"id": 1, "title": "A"}, {"id": 2, "title": "B"}]}),
+        );
+        let kit = crate::routes::testkit::Kit::new("collection", db.clone(), json!({}))?;
+        // The page posts without a body.
+        let (status, _) = kit
+            .call(
+                collection_add,
+                (Method::POST, "/api/v1/blocklist/collection/987001"),
+                Some((1, 2)),
+                None,
+            )
+            .await?;
+        assert_eq!(status, 201, "created");
+        assert_eq!(
+            scratch::ints(db, r#"SELECT "tmdbId" FROM "blocklist" ORDER BY "tmdbId""#).await?,
+            [1, 2],
+            "every part"
         );
         Ok(())
     }

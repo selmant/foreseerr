@@ -2,10 +2,12 @@
 //! the HTML each template renders, a plain-text part, PGP/MIME for users
 //! with a key, and SMTP delivery with the agent's TLS settings.
 
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use lettre::address::AddressError;
 use lettre::message::{header::ContentType, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
@@ -417,6 +419,81 @@ pub fn is_email(address: &str) -> bool {
     Address::from_str(address).is_ok()
 }
 
+/// A domain in its ASCII form (punycode for an internationalised one).
+fn ascii_domain(domain: &str) -> Option<String> {
+    if domain.is_ascii() {
+        return Some(domain.to_owned());
+    }
+    reqwest::Url::parse(&format!("http://{domain}"))
+        .ok()?
+        .host_str()
+        .map(str::to_owned)
+}
+
+/// An address as it goes on the wire. An internationalised domain is sent in
+/// its ASCII form, which mail servers without SMTPUTF8 take too; that is of
+/// no use when the part before the `@` isn't ASCII either.
+fn wire_address(text: &str) -> Result<Address, AddressError> {
+    let address = Address::from_str(text)?;
+    if address.user().is_ascii() && !address.domain().is_ascii() {
+        if let Some(domain) = ascii_domain(address.domain()) {
+            return Address::new(address.user(), domain);
+        }
+    }
+    Ok(address)
+}
+
+/// The name to greet the mail server with: the application URL's host, else
+/// this machine's name. Relays that check the greeting refuse a bare name,
+/// like the container id in Docker, so the loopback address replaces it.
+fn greeting(application_url: &str, machine: ClientId) -> ClientId {
+    if let Some(host) = reqwest::Url::parse(application_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+    {
+        return ClientId::Domain(host);
+    }
+    if matches!(&machine, ClientId::Domain(name) if !name.contains('.')) {
+        return ClientId::Ipv4(Ipv4Addr::LOCALHOST);
+    }
+    machine
+}
+
+/// The message to send. lettre insists on a From header, so without a
+/// sender it gets a stand-in.
+fn compose(
+    from: Option<&Address>,
+    sender_name: String,
+    to: &str,
+    rendered: &Rendered,
+) -> Result<Message> {
+    // lettre adds no Message-ID by itself, and mail without one may be
+    // taken for spam. `None` has it use this machine's name.
+    let message_id = match from.and_then(|a| ascii_domain(a.domain())) {
+        Some(domain) => Some(format!(
+            "<{}@{domain}>",
+            crate::standalone::settingsfile::uuid_v4()?
+        )),
+        None => None,
+    };
+    let from = Mailbox::new(
+        Some(sender_name).filter(|n| !n.is_empty()),
+        from.cloned()
+            .map_or_else(|| Address::new("from", "invalid"), Ok)
+            .context("emailFrom")?,
+    );
+    Message::builder()
+        .message_id(message_id)
+        .from(from)
+        .to(Mailbox::new(None, wire_address(to).context("recipient")?))
+        .subject(rendered.subject.clone())
+        .multipart(MultiPart::alternative_plain_html(
+            text_part(&rendered.html),
+            rendered.html.clone(),
+        ))
+        .context("building the message")
+}
+
 /// Send a rendered email with the email agent's SMTP settings, encrypted
 /// to `pgp_key` when one is given.
 ///
@@ -435,33 +512,15 @@ pub async fn send(
         other => js_string(other).into_owned(),
     };
     // nodemailer leaves the From header out and sends `MAIL FROM:<>` for an
-    // empty `emailFrom`; lettre insists on one, so a stand-in is removed
-    // from the formatted message below.
+    // empty `emailFrom`; the stand-in `compose` puts there is removed from
+    // the formatted message below.
     let sender = text("emailFrom");
     let from_address = if sender.is_empty() {
         None
     } else {
-        Some(Address::from_str(&sender).context("emailFrom")?)
+        Some(wire_address(&sender).context("emailFrom")?)
     };
-    let from = Mailbox::new(
-        Some(text("senderName")).filter(|n| !n.is_empty()),
-        from_address
-            .clone()
-            .map_or_else(|| Address::new("from", "invalid"), Ok)
-            .context("emailFrom")?,
-    );
-    let message = Message::builder()
-        .from(from)
-        .to(Mailbox::new(
-            None,
-            Address::from_str(to).context("recipient")?,
-        ))
-        .subject(rendered.subject.clone())
-        .multipart(MultiPart::alternative_plain_html(
-            text_part(&rendered.html),
-            rendered.html.clone(),
-        ))
-        .context("building the message")?;
+    let message = compose(from_address.as_ref(), text("senderName"), to, rendered)?;
     // `getSocket` (used for every host that isn't an IP address) wants a
     // host and a numeric port; with an IP address nodemailer connects
     // itself, a port that is `0`/`NaN` meaning the default.
@@ -504,17 +563,14 @@ pub async fn send(
     let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
         .port(port)
         .tls(tls)
-        .timeout(Some(Duration::from_mins(1)));
+        .timeout(Some(Duration::from_mins(1)))
+        .hello_name(greeting(
+            settings.str("/main/applicationUrl"),
+            ClientId::default(),
+        ));
     let (user, pass) = (text("authUser"), text("authPass"));
     if !user.is_empty() && !pass.is_empty() {
         builder = builder.credentials(Credentials::new(user, pass));
-    }
-    let application_url = settings.str("/main/applicationUrl");
-    if let Some(host) = reqwest::Url::parse(application_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-    {
-        builder = builder.hello_name(ClientId::Domain(host));
     }
     let transport = builder.build();
     if from_address.is_none() {
@@ -722,6 +778,120 @@ mod tests {
             without_from(raw),
             b"To: a@b\r\n\r\nbody\r\nFrom: kept".to_vec(),
             "header only"
+        );
+    }
+
+    /// A mail server without extensions that takes one mail; its port and
+    /// the lines it gets.
+    async fn mail_server() -> Result<(u16, tokio::task::JoinHandle<Result<Vec<String>>>)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let session = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let mut got = Vec::new();
+            let mut in_data = false;
+            write.write_all(b"220 mail\r\n").await?;
+            while let Some(line) = lines.next_line().await? {
+                let reply: &[u8] = match line.as_str() {
+                    "." => b"250 taken\r\n",
+                    _ if in_data => b"",
+                    "DATA" => b"354 go on\r\n",
+                    _ => b"250 mail\r\n",
+                };
+                in_data = line != "." && (in_data || line == "DATA");
+                write.write_all(reply).await?;
+                let done = line == ".";
+                got.push(line);
+                if done {
+                    break;
+                }
+            }
+            Ok(got)
+        });
+        Ok((port, session))
+    }
+
+    #[tokio::test]
+    async fn plain_mail_servers_take_the_mail() -> Result<()> {
+        crate::install_tls_provider();
+        let (port, session) = mail_server().await?;
+        let settings = Settings::from_file_value(
+            serde_json::json!({"notifications": {"agents": {"email": {"options": {
+                "emailFrom": "seerr@müller.de",
+                "smtpHost": "127.0.0.1",
+                "smtpPort": port,
+                "ignoreTls": true,
+            }}}}}),
+            None,
+        )?;
+        let rendered = Rendered {
+            subject: String::from("Hi"),
+            html: String::from("<p>Hi</p>"),
+        };
+        send(&settings, "ann@jõgeva.ee", &rendered, None).await?;
+        let got = session.await??;
+        let line = |start: &str| got.iter().find_map(|l| l.strip_prefix(start));
+        assert!(
+            line("EHLO ").is_some_and(|name| name.contains('.')),
+            "a full name or an address: {got:?}"
+        );
+        assert_eq!(line("MAIL FROM:"), Some("<seerr@xn--mller-kva.de>"));
+        assert_eq!(line("RCPT TO:"), Some("<ann@xn--jgeva-dua.ee>"));
+        assert!(
+            line("Message-ID: ").is_some_and(|id| id.ends_with("@xn--mller-kva.de>")),
+            "{got:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mails_have_a_message_id() -> Result<()> {
+        let rendered = Rendered {
+            subject: String::from("Hi"),
+            html: String::from("<p>Hi</p>"),
+        };
+        let id = |from: Option<&str>| -> Result<String> {
+            let from = from.map(wire_address).transpose()?;
+            let raw = compose(from.as_ref(), String::new(), "a@b.c", &rendered)?.formatted();
+            String::from_utf8(raw)?
+                .lines()
+                .find_map(|l| l.strip_prefix("Message-ID: "))
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("no Message-ID"))
+        };
+        let (first, second) = (id(Some("me@müller.de"))?, id(Some("me@müller.de"))?);
+        assert!(
+            first.starts_with('<') && first.ends_with("@xn--mller-kva.de>"),
+            "of the sender's domain: {first}"
+        );
+        assert_ne!(first, second, "one per mail");
+        assert!(id(None)?.contains('@'), "without a sender too");
+        Ok(())
+    }
+
+    #[test]
+    fn internationalised_domains_go_out_as_ascii() -> Result<()> {
+        let wire = |text: &str| wire_address(text).map(|a| a.to_string());
+        assert_eq!(wire("info@müller.de")?, "info@xn--mller-kva.de");
+        assert_eq!(wire("Info@Example.com")?, "Info@Example.com", "as it was");
+        assert_eq!(wire("jörg@müller.de")?, "jörg@müller.de", "needs SMTPUTF8");
+        assert!(wire("info@mül ler.de").is_err(), "not a domain");
+        Ok(())
+    }
+
+    #[test]
+    fn greets_with_a_full_name_or_an_address() {
+        let named = |name: &str| ClientId::Domain(name.to_owned());
+        let hello = |url: &str, name: &str| greeting(url, named(name)).to_string();
+        assert_eq!(hello("", "3f2a9c1b7d10"), "[127.0.0.1]", "a container id");
+        assert_eq!(hello("", "nas.example.com"), "nas.example.com");
+        assert_eq!(
+            hello("https://seerr.example.com/x", "3f2a9c1b7d10"),
+            "seerr.example.com",
+            "the application URL first"
         );
     }
 

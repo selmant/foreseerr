@@ -221,7 +221,7 @@ const SettingsMain = () => {
                 blocklistRegion: values.blocklistRegion,
                 blocklistLanguage: values.blocklistLanguage,
                 blocklistedTags: values.blocklistedTags,
-                blocklistedTagsLimit: values.blocklistedTagsLimit,
+                blocklistedTagsLimit: Number(values.blocklistedTagsLimit),
                 partialRequestsEnabled: values.partialRequestsEnabled,
                 enableSpecialEpisodes: values.enableSpecialEpisodes,
                 cacheImages: values.cacheImages,
