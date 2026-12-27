@@ -3,7 +3,8 @@
 //!
 //! One refresh per user at a time,
 //! callers queued behind it reuse the new pair, a rejected refresh token
-//! clears the link.
+//! clears the link. Linking and unlinking don't take the lock, so the row is
+//! only written while it still holds the pair the refresh started from.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -22,6 +23,8 @@ const RAW_TIMEOUT: Duration = Duration::from_secs(15);
 const RAW_USER_AGENT: &str = "axios/1.18.0";
 /// `TraktReconnectRequiredError`'s default message.
 const RECONNECT: &str = "Trakt authorization expired; reconnect your account";
+/// Why an action stops when the user linked another account while it ran.
+const ACCOUNT_CHANGED: &str = "The linked Trakt account changed meanwhile; try again";
 
 /// `traktRefreshLock`.
 static LOCKS: LazyLock<KeyLock> = LazyLock::new(KeyLock::default);
@@ -37,8 +40,12 @@ fn thrown(name: &str, message: &str) -> Thrown {
 pub async fn answer(state: &AppState, body: Option<&Value>) -> Answer {
     let user_id = crate::jsval::number_of(body.and_then(|b| b.get("userId")));
     let caller = body.and_then(|b| b.get("tokens"));
+    let account = body
+        .and_then(|b| b.get("account"))
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty());
     let mut out = Map::new();
-    match refresh(state, user_id, caller).await {
+    match refresh(state, TOKEN_URL, user_id, caller, account).await {
         Ok(tokens) => {
             out.insert(String::from("tokens"), Value::Object(tokens));
         }
@@ -55,11 +62,13 @@ struct Latest {
     access: String,
     refresh: String,
     expires_at: f64,
-    has_user_id: bool,
+    /// `traktUserId`: which Trakt account the pair is for, unless it was
+    /// linked before that was stored.
+    account: Option<String>,
 }
 
 /// `getUserTraktSettings(userId)` and `tokenStateFromSettings`.
-async fn latest(state: &AppState, user_id: i64) -> Result<Option<Latest>, Thrown> {
+async fn stored(state: &AppState, user_id: i64) -> Result<Option<Latest>, Thrown> {
     let rows = state
         .db
         .rows(
@@ -93,8 +102,25 @@ async fn latest(state: &AppState, user_id: i64) -> Result<Option<Latest>, Thrown
         access,
         refresh,
         expires_at,
-        has_user_id: text("traktUserId").is_some(),
+        account: text("traktUserId"),
     }))
+}
+
+/// The stored pair for a caller that holds another one: a refresh or a new
+/// link replaced it. Never another account's, which would send the rest of
+/// the caller's work there.
+fn replaced(latest: Option<Latest>, account: Option<&str>) -> Result<Map<String, Value>, Thrown> {
+    let Some(latest) = latest else {
+        return Err(thrown("TraktReconnectRequiredError", RECONNECT));
+    };
+    if latest.account.as_deref() != account {
+        return Err(thrown("TraktAccountChangedError", ACCOUNT_CHANGED));
+    }
+    Ok(token_state(
+        Some(Value::from(latest.access)),
+        Some(Value::from(latest.refresh)),
+        latest.expires_at,
+    ))
 }
 
 fn token_state(
@@ -113,22 +139,19 @@ fn token_state(
     out
 }
 
-/// `refreshUserTraktTokens`.
+/// `refreshUserTraktTokens`, for a caller working on `account`.
 async fn refresh(
     state: &AppState,
+    token_url: &str,
     user_id: f64,
     caller: Option<&Value>,
+    account: Option<&str>,
 ) -> Result<Map<String, Value>, Thrown> {
-    let id = format!("{user_id}").parse::<i64>().ok();
-    let _guard = match id {
-        Some(id) => Some(LOCKS.acquire(id).await),
-        None => None,
+    let Ok(id) = format!("{user_id}").parse::<i64>() else {
+        return Err(thrown("TraktReconnectRequiredError", RECONNECT));
     };
-    let latest = match id {
-        Some(id) => latest(state, id).await?,
-        None => None,
-    };
-    let Some(latest) = latest else {
+    let _guard = LOCKS.acquire(id).await;
+    let Some(latest) = stored(state, id).await? else {
         return Err(thrown("TraktReconnectRequiredError", RECONNECT));
     };
     let Some(caller) = caller.filter(|c| !c.is_null()) else {
@@ -136,11 +159,7 @@ async fn refresh(
     };
     let same = |key: &str, stored: &str| caller.get(key).and_then(Value::as_str) == Some(stored);
     if !same("accessToken", &latest.access) || !same("refreshToken", &latest.refresh) {
-        return Ok(token_state(
-            Some(Value::from(latest.access)),
-            Some(Value::from(latest.refresh)),
-            latest.expires_at,
-        ));
+        return replaced(Some(latest), account);
     }
     let settings = super::settings(state)
         .await
@@ -153,14 +172,22 @@ async fn refresh(
             "Trakt application credentials are not configured",
         ));
     }
-    let payload = match post_refresh(state, &client_id, &client_secret, &latest.refresh).await? {
+    let posted = post_refresh(
+        state,
+        token_url,
+        (&client_id, &client_secret),
+        &latest.refresh,
+    );
+    let payload = match posted.await? {
         Refreshed::Payload(payload) => payload,
         Refreshed::Rejected(status) => {
             tracing::warn!(
                 "Trakt refresh token rejected; account must reconnect (user {user_id}, status {status})"
             );
-            clear_credentials(state, latest.settings_id, id).await?;
-            return Err(thrown("TraktReconnectRequiredError", RECONNECT));
+            if clear_credentials(state, &latest, id).await? {
+                return Err(thrown("TraktReconnectRequiredError", RECONNECT));
+            }
+            return replaced(stored(state, id).await?, account);
         }
     };
     let applied = apply_tokens(&payload, &latest);
@@ -175,7 +202,7 @@ async fn refresh(
         "traktTokenExpiresAt",
         Value::from(crate::jsnum::to_string(applied.expires_at)),
     ));
-    if !latest.has_user_id {
+    if latest.account.is_none() {
         let client = TraktClient::with_tokens(
             state.outbound.clone(),
             client_id,
@@ -194,7 +221,9 @@ async fn refresh(
             ),
         }
     }
-    save(state, latest.settings_id, &writes).await?;
+    if !save(state, &latest, &writes).await? {
+        return replaced(stored(state, id).await?, account);
+    }
     Ok(token_state(
         applied.access,
         applied.refresh,
@@ -210,8 +239,8 @@ enum Refreshed {
 /// `refreshAccessToken()` without a callback: the `rawAxios` POST.
 async fn post_refresh(
     state: &AppState,
-    client_id: &str,
-    client_secret: &str,
+    token_url: &str,
+    (client_id, client_secret): (&str, &str),
     refresh_token: &str,
 ) -> Result<Refreshed, Thrown> {
     let mut body = Map::new();
@@ -225,7 +254,7 @@ async fn post_refresh(
     body.insert(String::from("grant_type"), Value::from("refresh_token"));
     let res = state
         .outbound
-        .post(TOKEN_URL)
+        .post(token_url)
         .timeout(RAW_TIMEOUT)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "application/json")
@@ -306,10 +335,10 @@ fn apply_tokens_at(payload: &Value, latest: &Latest, now_ms: i64) -> Applied {
 }
 
 /// `getRepository(UserSettings).save(latestSettings)` for the columns the
-/// refresh set.
-async fn save(state: &AppState, settings_id: i64, writes: &[(&str, Value)]) -> Result<(), Thrown> {
+/// refresh set, while the row still holds the pair it read. Whether it did.
+async fn save(state: &AppState, read: &Latest, writes: &[(&str, Value)]) -> Result<bool, Thrown> {
     let mut sets = Vec::with_capacity(writes.len());
-    let mut binds = Vec::with_capacity(writes.len() + 1);
+    let mut binds = Vec::with_capacity(writes.len() + 3);
     for (column, value) in writes {
         if value.is_null() {
             sets.push(format!("\"{column}\" = NULL"));
@@ -325,40 +354,49 @@ async fn save(state: &AppState, settings_id: i64, writes: &[(&str, Value)]) -> R
             sets.push(format!("\"{column}\" = ?{n}"));
         }
     }
-    binds.push(Bind::Int(settings_id));
+    let n = binds.len();
     let sql = format!(
-        "UPDATE \"user_settings\" SET {} WHERE \"id\" = ?{}",
+        r#"UPDATE "user_settings" SET {}
+           WHERE "id" = ?{} AND "traktAccessToken" = ?{} AND "traktRefreshToken" = ?{}"#,
         sets.join(", "),
-        binds.len()
+        n + 1,
+        n + 2,
+        n + 3
     );
+    binds.extend([
+        Bind::Int(read.settings_id),
+        Bind::Text(read.access.clone()),
+        Bind::Text(read.refresh.clone()),
+    ]);
     state
         .db
         .execute(&sql, &binds)
         .await
-        .map(|_| ())
+        .map(|changed| changed > 0)
         .map_err(|e| thrown("DatabaseError", &crate::db::failure_message(&e)))
 }
 
-/// `clearUserTraktCredentials(settingsId, userId)`.
-async fn clear_credentials(
-    state: &AppState,
-    settings_id: i64,
-    user_id: Option<i64>,
-) -> Result<(), Thrown> {
-    state
+/// `clearUserTraktCredentials(settingsId, userId)`, while the row still
+/// holds the rejected pair. Whether it did.
+async fn clear_credentials(state: &AppState, read: &Latest, user_id: i64) -> Result<bool, Thrown> {
+    let changed = state
         .db
         .execute(
             r#"UPDATE "user_settings" SET "traktAccessToken" = NULL, "traktRefreshToken" = NULL,
                "traktTokenExpiresAt" = NULL, "traktUsername" = NULL, "traktUserId" = NULL
-               WHERE "id" = ?1"#,
-            &[Bind::Int(settings_id)],
+               WHERE "id" = ?1 AND "traktAccessToken" = ?2 AND "traktRefreshToken" = ?3"#,
+            &[
+                Bind::Int(read.settings_id),
+                Bind::Text(read.access.clone()),
+                Bind::Text(read.refresh.clone()),
+            ],
         )
         .await
         .map_err(|e| thrown("DatabaseError", &crate::db::failure_message(&e)))?;
-    if let Some(user_id) = user_id {
+    if changed > 0 {
         synccache::invalidate_user(user_id, Provider::Trakt);
     }
-    Ok(())
+    Ok(changed > 0)
 }
 
 #[cfg(test)]
@@ -372,7 +410,7 @@ mod tests {
             access: String::from("old-a"),
             refresh: String::from("old-r"),
             expires_at: 100.0,
-            has_user_id: true,
+            account: Some(String::from("me")),
         }
     }
 
@@ -408,6 +446,129 @@ mod tests {
             Value::Object(token_state(Some(json!("a")), None, 12.0)),
             json!({"accessToken": "a", "expiresAt": 12}),
             "undefined keys dropped"
+        );
+    }
+
+    use crate::dbtx::scratch;
+    use crate::routes::testkit::Kit;
+    use crate::simklapi::stub::Stub;
+
+    /// User 7 linked to the account `me`, and what a refresh gives when
+    /// Trakt answers `answer` after `meanwhile` ran on the database.
+    async fn refresh_while(
+        tag: &str,
+        meanwhile: &'static str,
+        answer: (u16, Value),
+    ) -> anyhow::Result<(Result<Value, Thrown>, Value)> {
+        let scratch = scratch::sqlite(tag).await?;
+        let db = scratch.db.clone();
+        scratch::run(
+            &db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar") VALUES (7, 'trakt@example.test', '')"#,
+                r#"INSERT INTO "user_settings" ("userId", "traktAccessToken", "traktRefreshToken", "traktTokenExpiresAt", "traktUserId")
+                   VALUES (7, 'old-a', 'old-r', 100, 'me')"#,
+            ],
+        )
+        .await?;
+        let kit = Kit::new(tag, db.clone(), json!({}))?;
+        std::fs::write(
+            kit.state.env.config_dir.join("settings.json"),
+            json!({"trakt": {"clientId": "app", "clientSecret": "secret"}}).to_string(),
+        )?;
+        let stub = {
+            let db = db.clone();
+            Stub::start(std::sync::Arc::new(move |_| {
+                let db = db.clone();
+                let answer = answer.clone();
+                Box::pin(async move {
+                    if !meanwhile.is_empty() {
+                        db.execute(meanwhile, &[]).await.ok();
+                    }
+                    answer
+                })
+            }))
+            .await?
+        };
+        let caller = json!({"accessToken": "old-a", "refreshToken": "old-r"});
+        let refreshed = refresh(&kit.state, stub.base(), 7.0, Some(&caller), Some("me")).await;
+        assert_eq!(stub.requests().len(), 1, "asked once");
+        let rows = db
+            .rows(
+                r#"SELECT "traktAccessToken" AS "access", "traktUserId" AS "account" FROM "user_settings""#,
+                &[],
+            )
+            .await?;
+        let row = rows.into_iter().next().unwrap_or_default();
+        Ok((
+            refreshed.map(|tokens| tokens.get("accessToken").cloned().unwrap_or(Value::Null)),
+            Value::Object(row),
+        ))
+    }
+
+    fn renewed() -> (u16, Value) {
+        (
+            200,
+            json!({"access_token": "new-a", "refresh_token": "new-r", "expires_in": 60}),
+        )
+    }
+
+    const UNLINK: &str = r#"UPDATE "user_settings" SET "traktAccessToken" = NULL, "traktRefreshToken" = NULL,
+        "traktTokenExpiresAt" = NULL, "traktUserId" = NULL"#;
+    const RELINK_OTHER: &str = r#"UPDATE "user_settings" SET "traktAccessToken" = 'other-a',
+        "traktRefreshToken" = 'other-r', "traktUserId" = 'other'"#;
+    const RELINK_SAME: &str = r#"UPDATE "user_settings" SET "traktAccessToken" = 'again-a', "traktRefreshToken" = 'again-r'"#;
+
+    #[tokio::test]
+    async fn stores_a_refreshed_pair() -> anyhow::Result<()> {
+        let (tokens, row) = refresh_while("trakt-plain", "", renewed()).await?;
+        assert_eq!(tokens, Ok(json!("new-a")));
+        assert_eq!(row, json!({"access": "new-a", "account": "me"}));
+        let (tokens, row) = refresh_while("trakt-rejected", "", (401, json!({}))).await?;
+        assert_eq!(
+            tokens,
+            Err(thrown("TraktReconnectRequiredError", RECONNECT))
+        );
+        assert_eq!(row, json!({"access": null, "account": null}), "cleared");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unlink_during_the_refresh_stays() -> anyhow::Result<()> {
+        let (tokens, row) = refresh_while("trakt-unlink", UNLINK, renewed()).await?;
+        assert_eq!(
+            tokens,
+            Err(thrown("TraktReconnectRequiredError", RECONNECT))
+        );
+        assert_eq!(row, json!({"access": null, "account": null}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_link_made_during_the_refresh_is_kept() -> anyhow::Result<()> {
+        for (n, answer) in [renewed(), (400, json!({}))].into_iter().enumerate() {
+            let (tokens, row) =
+                refresh_while(&format!("trakt-other-{n}"), RELINK_OTHER, answer.clone()).await?;
+            assert_eq!(
+                tokens,
+                Err(thrown("TraktAccountChangedError", ACCOUNT_CHANGED)),
+                "the caller stops"
+            );
+            assert_eq!(row, json!({"access": "other-a", "account": "other"}));
+            let (tokens, row) =
+                refresh_while(&format!("trakt-same-{n}"), RELINK_SAME, answer).await?;
+            assert_eq!(tokens, Ok(json!("again-a")), "the same account goes on");
+            assert_eq!(row, json!({"access": "again-a", "account": "me"}));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pair_of_another_account_is_not_handed_out() {
+        assert!(replaced(Some(latest()), Some("me")).is_ok(), "same account");
+        assert_eq!(
+            replaced(Some(latest()), Some("other")),
+            Err(thrown("TraktAccountChangedError", ACCOUNT_CHANGED))
         );
     }
 }

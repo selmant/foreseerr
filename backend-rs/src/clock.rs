@@ -229,6 +229,34 @@ pub fn parse_date_millis(text: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86_400_000 + millis)
 }
 
+/// The calendar day of a date typed loosely, as `YYYY-MM-DD`: `2026-1-1`,
+/// `2026/01/01` or `2026-01`, with or without a time after it.
+///
+/// Date pickers and older saved filters write these; `new Date()` took
+/// them. `None` for anything else.
+#[must_use]
+pub fn loose_day(text: &str) -> Option<String> {
+    let day = text.trim().split(['T', ' ']).next()?;
+    let mut parts = day.split(['-', '/']);
+    let number = |part: &str, len: std::ops::RangeInclusive<usize>| {
+        (len.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<i64>().ok())
+            .flatten()
+    };
+    let year = number(parts.next()?, 4..=4)?;
+    let month = number(parts.next()?, 1..=2).filter(|m| (1..=12).contains(m))?;
+    let date = match parts.next() {
+        Some(part) => number(part, 1..=2).filter(|d| (1..=31).contains(d))?,
+        None => 1,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    // The 31st of a shorter month runs into the next one, as in JavaScript.
+    let at = Utc::from_unix_millis(days_from_civil(year, month, date) * 86_400_000);
+    Some(format!("{:04}-{:02}-{:02}", at.year, at.month, at.day))
+}
+
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 #[must_use]
 pub const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -244,6 +272,32 @@ pub const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod date_tests {
     use super::*;
+
+    #[test]
+    fn loose_days() {
+        for (text, day) in [
+            ("2026-1-1", "2026-01-01"),
+            ("2026-1-05", "2026-01-05"),
+            ("2026/01/01", "2026-01-01"),
+            ("2026-01", "2026-01-01"),
+            ("2026-1-1T00:00", "2026-01-01"),
+            ("2026-2-30", "2026-03-02"),
+            ("2026-01-01", "2026-01-01"),
+        ] {
+            assert_eq!(loose_day(text).as_deref(), Some(day), "{text}");
+        }
+        for text in [
+            "",
+            "2026",
+            "26-1-1",
+            "2026-13-1",
+            "2026-1-0",
+            "2026-1-1-1",
+            "Jan 1 2026",
+        ] {
+            assert_eq!(loose_day(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn parses_dates() {

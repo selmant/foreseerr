@@ -253,8 +253,9 @@ pub fn missing(ids: &[i64], episodes: &[Value]) -> Vec<i64> {
 ///
 /// An aired season holds the episodes of Sonarr's order that the aired
 /// catalog places in it: `totalEpisodeCount` counts them (as Sonarr counts
-/// the episodes it knows), `episodeFileCount` those with a file, and the
-/// season is `monitored` when one of them is. Aired episodes the order
+/// the episodes it knows), `episodeFileCount` those with a file,
+/// `monitoredEpisodeCount` the monitored ones, and the season is
+/// `monitored` when one of them is. Aired episodes the order
 /// leaves out can't be downloaded, so they aren't counted.
 #[must_use]
 pub fn aired_seasons(catalog: &[CatalogEpisode], episodes: &[Value]) -> Vec<Value> {
@@ -274,12 +275,17 @@ pub fn aired_seasons(catalog: &[CatalogEpisode], episodes: &[Value]) -> Vec<Valu
                 .filter_map(|e| sonarr.get(&e.tvdb_id).copied())
                 .collect();
             let files = matched.iter().filter(|e| truthy(e.get("hasFile"))).count();
+            let monitored = matched
+                .iter()
+                .filter(|e| truthy(e.get("monitored")))
+                .count();
             json!({
                 "seasonNumber": number,
-                "monitored": matched.iter().any(|e| truthy(e.get("monitored"))),
+                "monitored": monitored > 0,
                 "statistics": {
                     "episodeFileCount": files,
                     "totalEpisodeCount": matched.len(),
+                    "monitoredEpisodeCount": monitored,
                 },
             })
         })
@@ -501,8 +507,8 @@ mod tests {
         assert_eq!(
             aired_seasons(&catalog, &absolute),
             vec![
-                json!({"seasonNumber": 1, "monitored": false, "statistics": {"episodeFileCount": 3, "totalEpisodeCount": 3}}),
-                json!({"seasonNumber": 2, "monitored": true, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 3}}),
+                json!({"seasonNumber": 1, "monitored": false, "statistics": {"episodeFileCount": 3, "totalEpisodeCount": 3, "monitoredEpisodeCount": 0}}),
+                json!({"seasonNumber": 2, "monitored": true, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 3, "monitoredEpisodeCount": 3}}),
             ],
             "counted per aired season, not as Sonarr's one season"
         );
@@ -571,7 +577,7 @@ mod tests {
         assert_eq!(
             aired_seasons(&catalog, &story),
             vec![
-                json!({"seasonNumber": 1, "monitored": true, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 1}})
+                json!({"seasonNumber": 1, "monitored": true, "statistics": {"episodeFileCount": 1, "totalEpisodeCount": 1, "monitoredEpisodeCount": 1}})
             ],
             "only what the order holds counts"
         );

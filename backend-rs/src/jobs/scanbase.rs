@@ -32,6 +32,8 @@ pub const PROCESSING: i64 = 3;
 pub const PARTIAL: i64 = 4;
 /// `MediaStatus.AVAILABLE`.
 pub const AVAILABLE: i64 = 5;
+/// `MediaStatus.BLOCKLISTED`.
+pub const BLOCKLISTED: i64 = 6;
 /// `MediaStatus.DELETED`.
 pub const DELETED: i64 = 7;
 
@@ -39,6 +41,9 @@ pub const DELETED: i64 = 7;
 const UPDATE_RATE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 4000 });
 /// `BUNDLE_SIZE`, the default bundle.
 pub const BUNDLE_SIZE: usize = 20;
+/// How long a media server may take to answer a scan's call. Generous, as a
+/// busy server can be slow; it is there for one that never answers.
+pub const SERVER_TIMEOUT: Duration = Duration::from_mins(2);
 /// `SCAN_ITEM_CONCURRENCY`.
 const SCAN_ITEM_CONCURRENCY: usize = 2;
 
@@ -390,6 +395,30 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// The JSON a media server answers, within `timeout` and given up when the
+/// run is cancelled.
+///
+/// # Errors
+///
+/// A failed call, an error status, an answer that isn't JSON, or a cancel.
+pub async fn server_json(
+    job: &JobCtx,
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<Value> {
+    let call = async {
+        crate::outbound::send(request.timeout(timeout))
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    };
+    match job.unless_cancelled(call).await {
+        Some(answer) => Ok(answer?),
+        None => Err(anyhow!("Sync was aborted.")),
+    }
+}
+
 /// `mapWithConcurrency(items, SCAN_ITEM_CONCURRENCY, fn)`: in order, two at
 /// a time.
 pub async fn concurrently<T, F, Fut>(items: &[T], process: &F)
@@ -622,6 +651,41 @@ mod tests {
         let id = uuid();
         assert_eq!(id.len(), 36, "uuid length");
         assert_eq!(id.get(14..15), Some("4"), "version 4");
+    }
+
+    /// A media server that accepts a call and never answers it.
+    #[tokio::test]
+    async fn a_silent_server_does_not_keep_a_run() -> Result<()> {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", silent.local_addr()?);
+        let h = crate::jobs::availability_sync::tests::harness(
+            "silent-server",
+            Value::Object(Map::new()),
+            &[],
+        )
+        .await?;
+        let get = |timeout| server_json(&h.job, h.job.state.outbound.get(&url), timeout);
+        let limit = Duration::from_secs(20);
+
+        let late = tokio::time::timeout(limit, get(Duration::from_millis(50))).await?;
+        assert!(
+            late.is_err_and(|e| e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)),
+            "given up after the timeout"
+        );
+
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            h.job.cancel();
+        };
+        let both = async { tokio::join!(get(SERVER_TIMEOUT), cancel) };
+        let (cancelled, ()) = tokio::time::timeout(limit, both).await?;
+        assert!(
+            cancelled.is_err_and(|e| e.to_string() == "Sync was aborted."),
+            "given up on a cancel"
+        );
+        Ok(())
     }
 
     #[test]

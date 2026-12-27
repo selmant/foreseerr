@@ -211,6 +211,15 @@ async fn save_user(
 // Plex
 // ---------------------------------------------------------------------------
 
+/// The `email` of a user row or a plex.tv account. Foreseerr stores it in
+/// lower case, plex.tv as the user typed it.
+fn email_of(account: &Map<String, Value>) -> Option<String> {
+    account
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+}
+
 fn plex_link<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         let (viewer, _) = try_outcome!(guard(ctx, Guard::Own));
@@ -291,8 +300,7 @@ fn plex_link<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Err(e) => return ctx.error(500, &format!("{e:#}")),
         }
         let row = try_outcome!(user_row(ctx, viewer.id).await);
-        if row.get("email").and_then(Value::as_str) != account.get("email").and_then(Value::as_str)
-        {
+        if email_of(&row) != email_of(account) {
             return ctx.error(
                 422,
                 "This Plex account is registered under a different email address.",
@@ -636,6 +644,26 @@ fn simkl_sync<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plex_emails_match_in_any_case() {
+        let email = |v: Value| {
+            let account: Map<String, Value> =
+                serde_json::from_value(json!({ "email": v })).unwrap_or_default();
+            email_of(&account)
+        };
+        assert_eq!(
+            email(json!("foo@example.com")),
+            email(json!("Foo@Example.com")),
+            "the same address"
+        );
+        assert_ne!(
+            email(json!("foo@example.com")),
+            email(json!("bar@example.com")),
+            "another address"
+        );
+        assert_eq!(email(Value::Null), None, "none");
+    }
 
     #[test]
     fn link_answers_read_like_node() {

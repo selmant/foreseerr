@@ -265,8 +265,7 @@ pub fn normalize_radarr_movie(movie: &Value, server: &Value) -> Vec<Normalized> 
         ("physical", "physicalRelease"),
         ("theatrical", "inCinemas"),
     ] {
-        let Some((starts_at, all_day)) =
-            parse_provider_date(movie.get(key).and_then(Value::as_str))
+        let Some((starts_at, _)) = parse_provider_date(movie.get(key).and_then(Value::as_str))
         else {
             continue;
         };
@@ -284,8 +283,10 @@ pub fn normalize_radarr_movie(movie: &Value, server: &Value) -> Vec<Normalized> 
             season: None,
             episode: None,
             date_type,
-            starts_at,
-            all_day,
+            // Radarr writes a release day as that day's midnight in UTC: the
+            // time means nothing, and in most zones not even the day is right.
+            starts_at: starts_at - starts_at.rem_euclid(DAY_MS),
+            all_day: true,
             flags: Flags {
                 monitored: truthy(movie.get("monitored")),
                 has_file: truthy(movie.get("hasFile")) || truthy(movie.get("isAvailable")),
@@ -624,6 +625,13 @@ async fn run_servers(job: &JobCtx) -> Result<()> {
         }
         sync_server(job, source, server, &mut result).await?;
     }
+    if let Err(e) = forget_removed_servers(job).await {
+        tracing::warn!(
+            label = "Release Calendar Sync",
+            error_message = %format!("{e:#}"),
+            "Failed to drop the releases of removed servers"
+        );
+    }
     tracing::info!(
         label = "Release Calendar Sync",
         fetched = result.fetched,
@@ -638,6 +646,73 @@ async fn run_servers(job: &JobCtx) -> Result<()> {
     Ok(())
 }
 
+/// Drop what is stored about a server's calendar: its releases with their
+/// date changes, and when it was last synced, so that another server given
+/// the same id starts with a silent first sync.
+///
+/// # Errors
+///
+/// Fails on database errors.
+pub(crate) async fn forget_server(db: &Db, source: &str, server_id: i64) -> Result<()> {
+    // The sync state goes first: a sync still running for the server then
+    // finds its lease gone and stores nothing more.
+    for table in ["release_sync_state", "release_occurrence"] {
+        db.execute(
+            &format!(r#"DELETE FROM "{table}" WHERE "source" = ?1 AND "sourceServerId" = ?2"#),
+            &[Bind::Text(source.to_owned()), Bind::Int(server_id)],
+        )
+        .await?;
+    }
+    let key = format!("{source}:{server_id}");
+    crate::sync::lock(&SOURCE_STATUSES).retain(|(k, _)| *k != key);
+    Ok(())
+}
+
+/// [`forget_server`] for each server that is no longer in the settings.
+async fn forget_removed_servers(job: &JobCtx) -> Result<()> {
+    let settings = job.current_settings().await?;
+    let db = &job.state.db;
+    let rows = db
+        .rows(
+            r#"SELECT "source", CAST("sourceServerId" AS BIGINT) AS "serverId" FROM "release_sync_state" UNION SELECT "source", CAST("sourceServerId" AS BIGINT) AS "serverId" FROM "release_occurrence""#,
+            &[],
+        )
+        .await?;
+    let statuses = source_statuses();
+    let known: HashSet<(String, i64)> = rows
+        .iter()
+        .chain(statuses.iter().filter_map(Value::as_object))
+        .filter_map(|row| Some((text(row, "source")?, int(row, "serverId")?)))
+        .collect();
+    for (source, server_id) in known {
+        // Settings without the list don't say that the server is gone.
+        let Some(Value::Array(servers)) = settings.get(&format!("/{source}")) else {
+            continue;
+        };
+        if !servers
+            .iter()
+            .any(|s| s.get("id").and_then(Value::as_i64).unwrap_or(0) == server_id)
+        {
+            forget_server(db, &source, server_id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The server's entry in the settings as they are now; `None` when it was
+/// removed.
+async fn current_server(job: &JobCtx, source: &str, server_id: i64) -> Result<Option<Value>> {
+    let settings = job.current_settings().await?;
+    let servers = settings
+        .get(&format!("/{source}"))
+        .and_then(Value::as_array);
+    Ok(servers
+        .into_iter()
+        .flatten()
+        .find(|s| s.get("id").and_then(Value::as_i64).unwrap_or(0) == server_id)
+        .cloned())
+}
+
 async fn sync_server(
     job: &JobCtx,
     source: &'static str,
@@ -648,6 +723,7 @@ async fn sync_server(
     let server_id = server.get("id").and_then(Value::as_i64).unwrap_or(0);
     let owner = format!("{}:{}", std::process::id(), random_uuid());
     let mut lease: Option<Lease> = None;
+    let mut server = server.clone();
     let outcome = async {
         let Some(held) = acquire(db, source, server_id, owner).await? else {
             tracing::debug!(
@@ -659,7 +735,14 @@ async fn sync_server(
             return Ok(None);
         };
         lease = Some(held.clone());
-        sync_held(job, source, server, &held, result)
+        // The server may have been removed or replaced since the run
+        // started. Looked up under the lease, because a later change drops
+        // the lease (`forget_server`).
+        let Some(current) = current_server(job, source, server_id).await? else {
+            return Ok(None);
+        };
+        server = current;
+        sync_held(job, source, &server, &held, result)
             .await
             .map(Some)
     }
@@ -813,11 +896,12 @@ async fn fetch_occurrences(
                 axios_message(&e)
             )
         })?;
-    let items = match items {
-        Value::Array(items) => items,
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_) => {
-            Vec::new()
-        }
+    // A login page or another service's answer isn't an empty calendar: that
+    // would mark every stored release as gone.
+    let Value::Array(items) = items else {
+        return Err(anyhow!(
+            "[{label}] Failed to retrieve calendar: the server didn't answer with a list"
+        ));
     };
     if source == "radarr" {
         return Ok(items
@@ -965,14 +1049,19 @@ mod tests {
         let movie = json!({
             "id": 3, "tmdbId": 4, "title": "Example Movie", "titleSlug": "example-movie",
             "monitored": true, "hasFile": false, "isAvailable": false,
-            "digitalRelease": "2026-09-01", "inCinemas": "2026-08-01"
+            "digitalRelease": "2026-09-01T00:00:00Z", "inCinemas": "2026-08-01"
         });
         let occ = normalize_radarr_movie(&movie, &server());
         let kinds: Vec<(&str, bool)> = occ.iter().map(|o| (o.date_type, o.all_day)).collect();
         assert_eq!(
             kinds,
             vec![("digital", true), ("theatrical", true)],
-            "populated dates"
+            "populated dates, a day each"
+        );
+        assert_eq!(
+            occ.first().map(|o| iso(o.starts_at)),
+            Some(String::from("2026-09-01T00:00:00.000Z")),
+            "the day Radarr names"
         );
         assert_eq!(
             occ.first().and_then(|o| o.source_url.clone()),
@@ -984,7 +1073,7 @@ mod tests {
         assert_eq!(
             occ.first().map(|o| o.raw_dates.clone()),
             Some(String::from(
-                r#"{"inCinemas":"2026-08-01","digitalRelease":"2026-09-01"}"#
+                r#"{"inCinemas":"2026-08-01","digitalRelease":"2026-09-01T00:00:00Z"}"#
             )),
             "raw dates keep present keys"
         );
@@ -1050,6 +1139,148 @@ mod tests {
             (now - 7 * DAY_MS, now + 45 * DAY_MS),
             "incremental window"
         );
+    }
+
+    /// A Radarr that answers every request with `body`; its port.
+    async fn radarr(body: impl Into<String>) -> Result<u16> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = body.into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(buf.get(..n).unwrap_or(&[])),
+                        _ => break,
+                    }
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.ok();
+            }
+        });
+        Ok(port)
+    }
+
+    /// Sync `settings` over a database with one movie, tomorrow on Radarr
+    /// `server_id`, stored by an earlier backfill.
+    async fn synced(
+        tag: &str,
+        server_id: i64,
+        settings: Value,
+    ) -> Result<crate::dbtx::scratch::Scratch> {
+        synced_after_edit(tag, server_id, settings.clone(), &settings).await
+    }
+
+    /// [`synced`] by a run that started with `settings`, which have become
+    /// `edited` by the time it gets to the server.
+    async fn synced_after_edit(
+        tag: &str,
+        server_id: i64,
+        settings: Value,
+        edited: &Value,
+    ) -> Result<crate::dbtx::scratch::Scratch> {
+        let scratch = crate::dbtx::scratch::sqlite(tag).await?;
+        let state = format!(
+            r#"INSERT INTO "release_sync_state" ("source", "sourceServerId", "lastSuccessfulBackfillAt") VALUES ('radarr', {server_id}, CURRENT_TIMESTAMP)"#
+        );
+        let movie = format!(
+            r#"INSERT INTO "release_occurrence" ("id", "source", "sourceServerId", "sourceItemId", "mediaType", "title", "dateType", "startsAt", "firstSeenAt", "lastSeenAt") VALUES (1, 'radarr', {server_id}, 7, 'movie', 'Movie', 'digital', strftime('%Y-%m-%d 00:00:00.000', 'now', '+1 day'), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"#
+        );
+        let change = r#"INSERT INTO "release_date_change" ("occurrenceId", "changeKind", "detectedAt") VALUES (1, 'announced', CURRENT_TIMESTAMP)"#;
+        crate::dbtx::scratch::run(&scratch.db, &[&state, &movie, change]).await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), edited.to_string())?;
+        let state = crate::state::AppState::for_tests(scratch.db.clone(), &dir)?;
+        let settings = crate::settings::Settings::from_file_value(settings, None)?;
+        let job = JobCtx::new(std::sync::Arc::new(state), std::sync::Arc::new(settings));
+        let ran = run_servers(&job).await;
+        std::fs::remove_dir_all(&dir)?;
+        ran?;
+        Ok(scratch)
+    }
+
+    async fn count(db: &Db, sql: &str) -> Result<i64> {
+        db.scalar(sql, &[]).await
+    }
+
+    const LISTED: &str =
+        r#"SELECT COUNT(*) FROM "release_occurrence" WHERE "missingSince" IS NULL"#;
+    const FAILED: &str =
+        r#"SELECT COUNT(*) FROM "release_sync_state" WHERE "lastError" IS NOT NULL"#;
+
+    #[tokio::test]
+    async fn only_a_list_empties_the_calendar() -> Result<()> {
+        for (n, (body, listed, failed)) in [
+            ("<html>Sign in</html>", 1, 1),
+            (r#"{"message": "Unauthorized"}"#, 1, 1),
+            ("", 1, 1),
+            ("[]", 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let port = radarr(body).await?;
+            let scratch = synced(
+                &format!("release-body-{n}"),
+                31,
+                json!({"radarr": [{"id": 31, "hostname": "127.0.0.1", "port": port, "apiKey": "k", "useSsl": false, "baseUrl": ""}]}),
+            )
+            .await?;
+            let db = &scratch.db;
+            assert_eq!(
+                (count(db, LISTED).await?, count(db, FAILED).await?),
+                (listed, failed),
+                "{body:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removed_servers_leave_the_calendar() -> Result<()> {
+        let everything = r#"SELECT (SELECT COUNT(*) FROM "release_occurrence") + (SELECT COUNT(*) FROM "release_date_change") + (SELECT COUNT(*) FROM "release_sync_state")"#;
+        let gone = synced("release-gone", 32, json!({"radarr": []})).await?;
+        assert_eq!(count(&gone.db, everything).await?, 0, "removed");
+        // Port 9 refuses: the server is down, not removed.
+        let down = synced(
+            "release-down",
+            33,
+            json!({"radarr": [{"id": 33, "hostname": "127.0.0.1", "port": 9, "apiKey": "k", "useSsl": false, "baseUrl": ""}]}),
+        )
+        .await?;
+        assert_eq!(count(&down.db, everything).await?, 3, "still configured");
+        assert_eq!(count(&down.db, LISTED).await?, 1, "and listed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replaced_servers_are_not_asked() -> Result<()> {
+        let list = |port: u16| json!({"radarr": [{"id": 34, "hostname": "127.0.0.1", "port": port, "apiKey": "k", "useSsl": false, "baseUrl": ""}]});
+        let movie = |id: i64, title: &str| {
+            json!([{"id": id, "title": title, "tmdbId": id, "digitalRelease": iso(now_ms() + DAY_MS)}])
+                .to_string()
+        };
+        let old = radarr(movie(8, "Old")).await?;
+        let new = radarr(movie(9, "New")).await?;
+        let scratch = synced_after_edit("release-replaced", 34, list(old), &list(new)).await?;
+        let titled = |title: &str| {
+            format!(r#"SELECT COUNT(*) FROM "release_occurrence" WHERE "title" = '{title}'"#)
+        };
+        assert_eq!(count(&scratch.db, &titled("Old")).await?, 0, "old server");
+        assert_eq!(count(&scratch.db, &titled("New")).await?, 1, "new server");
+        Ok(())
     }
 
     #[test]

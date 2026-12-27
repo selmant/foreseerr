@@ -935,6 +935,79 @@ async fn neither_server_waits_for_the_other() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_silent_server_is_not_asked_about_every_title() -> Result<()> {
+    let mut kit = Kit::new("labelled-silent").await?;
+    for (id, media) in [(1, 1), (2, 2)] {
+        kit.request(id, media, true, APPROVED, &[]).await?;
+        kit.row(media, 3, None).await?;
+    }
+    // Neither film is in the list. The server never answers about the first
+    // one, and would say that it doesn't have the second.
+    let port = crate::jobs::availability_sync::tests::serve(vec![
+        ("tmdbId=9920001", 0, ""),
+        ("tmdbId=9920002", 200, "[]"),
+        (
+            "/api/v3/movie",
+            200,
+            r#"[{"id":23,"tmdbId":9920003,"title":"Film","titleSlug":"film","hasFile":true,"monitored":true}]"#,
+        ),
+    ])
+    .await?;
+    crate::settings::merge(
+        &mut kit.settings,
+        json!({"network": {"apiRequestTimeout": 1000}}),
+    );
+    if let Some(entry) = kit.settings.pointer_mut("/radarr/1/port") {
+        *entry = json!(port);
+    }
+    kit.save_settings()?;
+    kit.original.set_titles(vec![movie(11, FILM, true, true)]);
+    kit.scan_movies().await?;
+    assert_eq!(
+        kit.state().await?,
+        (
+            vec![APPROVED, APPROVED],
+            vec![
+                String::from("1:1=3"),
+                String::from("2:1=3"),
+                String::from("4:1=5")
+            ]
+        ),
+        "both wait for the next scan"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn episodes_asked_of_the_default_server_keep_no_dub_waiting() -> Result<()> {
+    // Sonarr 4 doesn't say which episodes it looks for, so there a season
+    // with episode requests counts as wanted: of the copy they are for.
+    let kit = Kit::new("labelled-episodes").await?;
+    let db = &kit.scratch.db;
+    kit.request(1, 3, true, APPROVED, &[3]).await?;
+    kit.row(3, 3, Some(r#"{"1":5,"2":5,"3":3}"#)).await?;
+    kit.request(2, 3, false, APPROVED, &[]).await?;
+    scratch::run(
+        db,
+        &[
+            r#"UPDATE "media_request" SET "episodeSelectionType" = 'watchAhead' WHERE "id" = 2"#,
+            r#"INSERT INTO "episode_request" ("tvdbId", "seasonNumber", "episodeNumber", "status", "requestId") VALUES (1, 3, 1, 2, 2)"#,
+        ],
+    )
+    .await?;
+    let unwanted = [(10, true), (10, true), (0, false)];
+    kit.original.set_titles(vec![series(13, TVDB, &unwanted)]);
+    kit.dub.set_titles(vec![series(31, TVDB, &unwanted)]);
+    kit.scan_series().await?;
+    assert_eq!(
+        ints(db, REQUESTS).await?,
+        [DECLINED, APPROVED],
+        "the dub of season 3 is given up, the episodes aren't"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_server_deleted_during_its_scan_leaves_no_rows() -> Result<()> {
     let kit = Kit::new("labelled-retired").await?;
     let db = &kit.scratch.db;

@@ -517,6 +517,7 @@ impl TmdbClient {
         let value: Value = self
             .client
             .get(&url)
+            .timeout(crate::outbound::METADATA_TIMEOUT)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .send()

@@ -330,17 +330,16 @@ async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> Result<bool, Fail> {
         return Ok(anime);
     }
     let kind = if media_type == "movie" { "movie" } else { "tv" };
-    let data = run
+    let answer = run
         .ctx
         .state
         .tmdb
         .raw(&format!("/{kind}/{id}/keywords"), &[], KEYWORDS_TTL_SECS)
-        .await
-        .map_err(|e| {
-            Fail::Error(format!(
-                "[TMDB] Failed to fetch keywords for {media_type}/{id}: {e:#}"
-            ))
-        })?;
+        .await;
+    let data = match answer {
+        Ok(data) => data,
+        Err(e) => return keywords_failed(key, &e),
+    };
     let list = match &*data {
         Value::Array(list) => Some(list),
         Value::Object(_) => data
@@ -355,6 +354,26 @@ async fn has_anime_keyword(run: &Run<'_>, item: &Value) -> Result<bool, Fail> {
     });
     remember_anime(key, is_anime);
     Ok(is_anime)
+}
+
+/// A failed keyword lookup. A title TMDB doesn't have is not anime: one
+/// deleted entry on a list must not fail the whole page. Anything else says
+/// nothing about the title and would meet the next ones too, so it ends the
+/// request.
+fn keywords_failed(key: String, error: &anyhow::Error) -> Result<bool, Fail> {
+    let gone = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<reqwest::Error>())
+        .and_then(reqwest::Error::status)
+        == Some(reqwest::StatusCode::NOT_FOUND);
+    if gone {
+        remember_anime(key, false);
+        Ok(false)
+    } else {
+        Err(Fail::Error(format!(
+            "[TMDB] Failed to fetch keywords ({key}): {error:#}"
+        )))
+    }
 }
 
 /// Store a verdict for a week.
@@ -627,9 +646,101 @@ async fn keeps_item(run: &Run<'_>, f: &BrowseFilters, by_key: &RatingsByKey, ite
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::dbtx::scratch;
+    use crate::routes::testkit::Kit;
+    use crate::routes::Ready;
+    use crate::trakt::TraktClient;
     use serde_json::json;
+
+    /// A server whose TMDB hangs up on every request.
+    pub(in crate::routes) struct Outage {
+        kit: Kit,
+        req: axum::http::request::Parts,
+        /// How often TMDB was asked.
+        pub(in crate::routes) asked: Arc<AtomicUsize>,
+        _scratch: scratch::Scratch,
+    }
+
+    impl Outage {
+        pub(in crate::routes) async fn start(tag: &str) -> anyhow::Result<Self> {
+            let scratch = scratch::sqlite(tag).await?;
+            let mut kit = Kit::new(tag, scratch.db.clone(), json!({}))?;
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!(
+                    "http://{}",
+                    proxy.local_addr()?
+                ))?)
+                .build()?;
+            Arc::get_mut(&mut kit.state)
+                .ok_or_else(|| anyhow::anyhow!("the only handle"))?
+                .tmdb = crate::tmdb::TmdbClient::new(client);
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&asked);
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = proxy.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    drop(socket);
+                }
+            });
+            let (req, ()) = axum::http::Request::builder().body(())?.into_parts();
+            Ok(Self {
+                kit,
+                req,
+                asked,
+                _scratch: scratch,
+            })
+        }
+
+        pub(in crate::routes) fn ready(&self) -> Ready<'_> {
+            Ready {
+                state: &self.kit.state,
+                shared: Arc::clone(&self.kit.state),
+                settings: Arc::clone(&self.kit.settings),
+                user: None,
+                req: &self.req,
+                body: None,
+            }
+        }
+    }
+
+    /// A request for titles of the type `media`.
+    pub(in crate::routes) fn run_for<'a>(ctx: &'a Ready<'a>, media: Browse) -> Run<'a> {
+        Run {
+            ctx,
+            client: TraktClient::app(reqwest::Client::new(), String::from("app")),
+            query: super::super::discoverkit::Query::default(),
+            user_id: 1,
+            media,
+            extended: "min",
+            locale: String::from("en"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tmdb_outage_ends_the_page_at_the_first_titles() -> anyhow::Result<()> {
+        let outage = Outage::start("trakt-page-outage").await?;
+        let ctx = outage.ready();
+        let run = run_for(&ctx, Browse::Tv);
+        let items = (990_001..990_021)
+            .map(|id| json!({"mediaType": "tv", "tmdbId": id}))
+            .collect();
+        assert!(
+            anime_filter(&run, items, false).await.is_err(),
+            "no verdict"
+        );
+        assert_eq!(
+            outage.asked.load(Ordering::SeqCst),
+            2,
+            "the other titles are not asked for"
+        );
+        Ok(())
+    }
 
     #[test]
     fn filters_watched_titles() {
@@ -644,6 +755,30 @@ mod tests {
             2,
             "the watched movie goes, the show and unmapped stay"
         );
+    }
+
+    #[test]
+    fn only_a_deleted_title_gets_a_verdict_from_a_failed_lookup() -> anyhow::Result<()> {
+        let failure = |status: u16| {
+            let response = axum::http::Response::builder().status(status).body("")?;
+            let error = reqwest::Response::from(response).error_for_status().err();
+            anyhow::Ok(
+                anyhow::Error::from(
+                    error.ok_or_else(|| anyhow::anyhow!("{status} is no failure"))?,
+                )
+                .context("GET /tv/1/keywords"),
+            )
+        };
+        let verdict = |key: &str| {
+            crate::memcache::get(crate::memcache::CacheId::Tmdb, key).and_then(|v| v.as_bool())
+        };
+        let gone = keywords_failed(String::from("anime-keyword:tv:gone"), &failure(404)?);
+        assert!(matches!(gone, Ok(false)), "not anime, the page goes on");
+        assert_eq!(verdict("anime-keyword:tv:gone"), Some(false), "deleted");
+        let busy = keywords_failed(String::from("anime-keyword:tv:busy"), &failure(503)?);
+        assert!(busy.is_err(), "the page ends");
+        assert_eq!(verdict("anime-keyword:tv:busy"), None, "asked again");
+        Ok(())
     }
 
     /// `fill_pages` over raw pages of `20` items each, `has_more` on all but

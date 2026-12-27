@@ -2630,6 +2630,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Episode'
+        episodeRequestsEnabled:
+          type: boolean
+          description: False when the episode ids are TMDB's, so single episodes can't be requested by them.
     TvDetails:
       type: object
       properties:
@@ -2877,6 +2880,10 @@ components:
         episodeEndTvdbId:
           type: number
           nullable: true
+          description: >-
+            The last episode of a range. For watchAhead, the same as
+            episodeStartTvdbId once the requester has watched that episode
+            and no later one exists yet.
         watchAheadCount:
           type: integer
           nullable: true
@@ -4547,7 +4554,7 @@ paths:
         - in: query
           name: start
           required: true
-          description: Inclusive range start. YYYY-MM-DD keys are UTC midnight.
+          description: Inclusive range start. YYYY-MM-DD keys are UTC midnight. All-day entries are matched by the day written here, whatever the UTC offset.
           schema:
             anyOf:
               - { type: string, format: date }
@@ -4556,7 +4563,7 @@ paths:
         - in: query
           name: end
           required: true
-          description: Exclusive range end. YYYY-MM-DD keys are UTC midnight.
+          description: Exclusive range end. YYYY-MM-DD keys are UTC midnight. All-day entries are matched by the day written here, whatever the UTC offset.
           schema:
             anyOf:
               - { type: string, format: date }
@@ -4606,7 +4613,11 @@ paths:
                         source: { type: string, enum: [sonarr, radarr] }
                         title: { type: string }
                         subtitle: { type: string, nullable: true }
-                        startsAt: { type: string, format: date-time }
+                        startsAt:
+                          description: A date alone (YYYY-MM-DD) for all-day entries, which every Radarr release is.
+                          anyOf:
+                            - { type: string, format: date-time }
+                            - { type: string, format: date }
                         allDay: { type: boolean }
                         dateType:
                           {

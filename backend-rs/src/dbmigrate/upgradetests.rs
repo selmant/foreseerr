@@ -26,7 +26,7 @@ use crate::dbtx::Exec;
 use crate::serviceslot::{self, ServiceStatusRow, Slot};
 
 /// Where an upgrade starts: the last migration timestamp the source shipped.
-const SOURCES: [(&str, i64); 5] = [
+const SOURCES: [(&str, i64); 6] = [
     // Upstream Seerr at bd491c7e7ecf7d249da532f8fe9b82456ed6e42e, the
     // merge-base this fork's migration history continues from.
     ("seerr-baseline", 1_781_732_098_511),
@@ -34,16 +34,26 @@ const SOURCES: [(&str, i64); 5] = [
     ("foreseerr-v0.5.0", 1_785_910_000_000),
     ("foreseerr-v0.7.0", 1_787_440_000_000),
     ("foreseerr-v0.18.2", 1_794_666_034_616),
+    (NAMED_SERVERS_FIRST, 1_794_666_034_616),
+];
+
+/// A preview of the servers with a version name on top of v0.18.2, which
+/// lacked a migration that comes before its own.
+const NAMED_SERVERS_FIRST: &str = "named-servers-preview";
+const NAMED_SERVERS: [&str; 2] = [
+    "AddPerServiceRequests1798300000000",
+    "AddRequestTargets1798400000000",
 ];
 
 /// The rows every source is seeded with, using only columns the baseline
 /// tables already have: two Plex users, an available movie with an
-/// approved request, the second user's settings and a built-in slider.
+/// approved request, the second user's settings and a built-in slider. The
+/// users name their ids, as the setup names the first administrator's.
 const SEED: [&str; 6] = [
-    r#"INSERT INTO "user" ("email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
-       VALUES ('legacy-admin@seerr.dev', 'legacy-admin', 1, 'legacy-token', 'legacy-admin', 1, 2, '/avatarproxy/legacy')"#,
-    r#"INSERT INTO "user" ("email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
-       VALUES ('legacy-friend@seerr.dev', 'legacy-friend', 2, 'legacy-friend-token', 'legacy-friend', 1, 32, '/avatarproxy/legacy-friend')"#,
+    r#"INSERT INTO "user" ("id", "email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
+       VALUES (1, 'legacy-admin@seerr.dev', 'legacy-admin', 1, 'legacy-token', 'legacy-admin', 1, 2, '/avatarproxy/legacy')"#,
+    r#"INSERT INTO "user" ("id", "email", "username", "plexId", "plexToken", "plexUsername", "userType", "permissions", "avatar")
+       VALUES (2, 'legacy-friend@seerr.dev', 'legacy-friend', 2, 'legacy-friend-token', 'legacy-friend', 1, 32, '/avatarproxy/legacy-friend')"#,
     r#"INSERT INTO "media" ("mediaType", "tmdbId", "imdbId", "status", "status4k", "serviceId", "externalServiceId")
        VALUES ('movie', 603, 'tt0133093', 5, 1, 1, 42)"#,
     r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "modifiedById", "is4k", "serverId", "profileId", "rootFolder", "languageProfileId", "tags", "isAutoRequest")
@@ -107,12 +117,17 @@ async fn upgrade(db: &Db, source: &str, cutoff: i64) -> Result<()> {
             .with_context(|| format!("seeding the {source} schema"))?;
     }
 
+    let mut left = all.len() - shipped.len();
+    if source == NAMED_SERVERS_FIRST {
+        let early: Vec<&'static Migration> = all
+            .iter()
+            .copied()
+            .filter(|m| m.timestamp <= cutoff || NAMED_SERVERS.contains(&m.name))
+            .collect();
+        left -= run(db, &early).await.context("the preview")?.len();
+    }
     let ran = run(db, &all).await.context("upgrading")?;
-    assert_eq!(
-        ran.len(),
-        all.len() - shipped.len(),
-        "{source}: every later migration ran"
-    );
+    assert_eq!(ran.len(), left, "{source}: every later migration ran");
     assert_supported_schema(db, &all).await?;
     assert_intact(db, source).await
 }
@@ -262,6 +277,15 @@ async fn assert_intact(db: &Db, source: &str) -> Result<()> {
     check_service_status(db, source, movie.id).await?;
     assert!(db.user(1).await?.is_some(), "{source}");
     assert_eq!(db.discover_sliders().await?.len(), 1, "{source}");
+
+    let added = db
+        .scalar(
+            r#"INSERT INTO "user" ("email", "avatar") VALUES ('new@seerr.dev', '') RETURNING CAST("id" AS BIGINT)"#,
+            &[],
+        )
+        .await
+        .context("adding a user after the upgrade")?;
+    assert_eq!(added, 3, "{source}: the next free user id");
     Ok(())
 }
 

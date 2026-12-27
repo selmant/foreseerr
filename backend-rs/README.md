@@ -468,6 +468,7 @@ server gone they are maintained here:
 | `src/servarr.rs`   | Radarr and Sonarr calls: `buildUrl`, `apikey`, the rolling response cache |
 | `src/ratings.rs`   | `fetchCombinedRatings`: MDBList, or Rotten Tomatoes (with its Jaro title scoring) and the IMDb proxy |
 | `src/outbound.rs`  | Outgoing HTTP client: proxy settings, CA file, user agent             |
+| `src/tls.rs`       | Extra trusted certificates, servers' own self-signed ones included    |
 | `src/github.rs`    | The GitHub update check with its response cache                       |
 | `src/tmdb.rs`      | The TMDB client: regions, languages, watch providers                  |
 | `src/openapi/`     | The `OpenAPI` validator and its gate in front of the routes           |

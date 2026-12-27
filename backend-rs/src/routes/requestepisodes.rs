@@ -2,8 +2,6 @@
 //! selection is resolved against the TVDB catalog again and replaces the
 //! request's episodes (`server/routes/request.ts`).
 
-use std::collections::HashSet;
-
 use serde_json::{Map, Value};
 
 use super::draft::{fail_on_err, forward_on_err};
@@ -11,6 +9,7 @@ use super::episodeselect::{self, Refused, Resolved, Selection};
 use super::requestedit::{changed_columns, loaded_json, Body};
 use super::{Outcome, Ready};
 use crate::db::{Bind, RequestRow};
+use crate::jobs::episode_request_sync::{recorded_start, Progress};
 use crate::jobs::syncutil::Tx;
 use crate::lifecycle::{Entity, UserRel, PENDING};
 use crate::settings::public::truthy;
@@ -35,7 +34,7 @@ async fn resolve(
     let catalog = episodeselect::catalog(ctx, tmdb_id)
         .await
         .map_err(|r| refused(ctx, r))?;
-    let played = if let Selection::WatchAhead(_) = selection {
+    let progress = if let Selection::WatchAhead(_) = selection {
         let series = e.media.as_ref().and_then(|m| {
             if e.row.is4k {
                 m.jellyfin_media_id4k.as_deref()
@@ -43,16 +42,18 @@ async fn resolve(
                 m.jellyfin_media_id.as_deref()
             }
         });
-        episodeselect::played(ctx, request_user, series, &catalog).await
+        let start = recorded_start(&e.row, request_user, &catalog);
+        episodeselect::played(ctx, request_user, series, &catalog, start).await?
     } else {
-        HashSet::new()
+        Progress::default()
     };
     let specials = truthy(ctx.settings.get("/main/enableSpecialEpisodes"));
-    episodeselect::resolve(selection, &catalog, specials, &played).map_err(|r| refused(ctx, r))
+    episodeselect::resolve(selection, &catalog, specials, &progress).map_err(|r| refused(ctx, r))
 }
 
 /// The columns of the episode assignments a save writes: defined values
-/// that differ from the row (`undefined` leaves a column as it is).
+/// that differ from the row (`undefined` leaves a column as it is). An
+/// earlier selection's end is cleared: a watch-ahead reads its own there.
 pub(super) fn episode_columns(
     row: &RequestRow,
     r: &Resolved,
@@ -65,8 +66,8 @@ pub(super) fn episode_columns(
     if row.episode_start_tvdb_id != Some(r.start) {
         sets.push(("episodeStartTvdbId", Bind::Int(r.start)));
     }
-    if let Some(end) = r.end.filter(|end| row.episode_end_tvdb_id != Some(*end)) {
-        sets.push(("episodeEndTvdbId", Bind::Int(end)));
+    if row.episode_end_tvdb_id != r.end {
+        sets.push(("episodeEndTvdbId", Bind::OptInt(r.end)));
     }
     if let Some(count) = r
         .watch_ahead
@@ -181,30 +182,40 @@ async fn preconditions(ctx: &Ready<'_>, e: &Entity, body: &Body) -> Result<Selec
         .as_ref()
         .filter(|s| !s.is_null() && body.seasons.is_none())
     else {
-        return Err(ctx.error(
-            400,
-            "Episode requests require an episode selection and cannot include seasons.",
-        ));
+        return Err(selection_needed(ctx));
     };
     episodeselect::parse(raw).map_err(|r| refused(ctx, r))
 }
 
-/// `PUT /request/{id}`'s episode branch, once the request, its requester
-/// and the caller's rights are settled.
+/// The answer to an edit of an episode request without a selection.
+pub(super) fn selection_needed(ctx: &Ready<'_>) -> Outcome {
+    ctx.error(
+        400,
+        "Episode requests require an episode selection and cannot include seasons.",
+    )
+}
+
+/// What the edit's selection stands for, asked of TMDB, TVDB and Jellyfin
+/// before the request lock is taken.
+pub(super) async fn resolved(
+    ctx: &Ready<'_>,
+    e: &Entity,
+    body: &Body,
+    request_user: &UserRel,
+) -> Result<Resolved, Outcome> {
+    let selection = preconditions(ctx, e, body).await?;
+    resolve(ctx, e, selection, request_user.0.id).await
+}
+
+/// `PUT /request/{id}`'s episode branch, once the request, its requester,
+/// the caller's rights and the selection are settled.
 pub(super) async fn edit(
     ctx: &Ready<'_>,
     e: &Entity,
     body: &Body,
     request_user: &UserRel,
+    resolved: Resolved,
 ) -> Outcome {
-    let selection = match preconditions(ctx, e, body).await {
-        Ok(selection) => selection,
-        Err(answer) => return answer,
-    };
-    let resolved = match resolve(ctx, e, selection, request_user.0.id).await {
-        Ok(resolved) => resolved,
-        Err(answer) => return answer,
-    };
     let units = episodeselect::quota_units(&resolved.episodes);
     let (_, tv_quota) = forward_on_err!(super::requestcreate::quotas(ctx, request_user).await);
     let held = tv_quota.held_units(

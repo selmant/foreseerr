@@ -57,6 +57,10 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             state: std::sync::Arc::clone(&ctx.shared),
             settings: std::sync::Arc::clone(&ctx.settings),
         };
+        // A replacement of the request must not come between reading and
+        // saving it: the status would go to a selection nobody judged, and
+        // the send would be taken for an outdated one.
+        let guard = super::requestcreate::REQUEST_LOCK.lock().await;
         let entity = match lc.load(id).await {
             Ok(Some(entity)) => entity,
             Ok(None) => return ctx.error(404, "Request not found."),
@@ -106,15 +110,21 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             entity.row.modified_by_id = Some(viewer);
             entity.modified_by = Some(viewer_record.clone());
         }
-        if let Err(e) = lc.save_all(&mut decided).await {
-            tracing::error!("Error processing request update: {e:#}");
-            if crate::db::is_unique_violation(&e) {
-                return ctx.error(
-                    409,
-                    "An ongoing episode request already exists for this series.",
-                );
+        let changed = lc.write_all(&mut decided).await;
+        // The hooks ask other servers: nobody else may wait for those.
+        drop(guard);
+        match changed {
+            Ok(changed) => lc.after_updates(&mut decided, &changed).await,
+            Err(e) => {
+                tracing::error!("Error processing request update: {e:#}");
+                if crate::db::is_unique_violation(&e) {
+                    return ctx.error(
+                        409,
+                        "An ongoing episode request already exists for this series.",
+                    );
+                }
+                return ctx.error(404, "Request not found.");
             }
-            return ctx.error(404, "Request not found.");
         }
         let Some(entity) = decided.iter().chain(&unchanged).find(|e| e.row.id == id) else {
             return ctx.error(404, "Request not found.");
@@ -348,6 +358,99 @@ mod tests {
         assert_eq!(group.act(1, "approve").await?.0, 404, "as a failed save");
         assert_eq!(ints(db, STATUSES).await?, [PENDING; 3], "none of them");
         assert!(group.original.calls().is_empty(), "nothing was sent");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_group_is_judged_as_it_is_after_a_change() -> anyhow::Result<()> {
+        let group = Group::new("requestwrite-group-lock").await?;
+        let db = &group.scratch.db;
+        let held = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+        let change = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            // As when the dub's server is deleted.
+            crate::serviceslot::retire(db, "movie", 1).await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let (answer, changed) = tokio::join!(group.act(1, "approve"), change);
+        changed?;
+        assert_eq!(answer?.0, 200, "the original still waited");
+        assert_eq!(
+            ints(db, STATUSES).await?,
+            [APPROVED, DECLINED, DECLINED],
+            "the dub's stays declined"
+        );
+        assert_eq!(
+            group.events(1).await?,
+            ["Movie Request Approved"],
+            "and only the original is told"
+        );
+        assert!(group.dub.calls().is_empty(), "nothing is sent for it");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hanging_server_holds_up_no_other_decision() -> anyhow::Result<()> {
+        let group = Group::new("requestwrite-group-hanging").await?;
+        let db = &group.scratch.db;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut dub = group.dub.entry(1, Some("Dub"));
+        crate::settings::merge(
+            &mut dub,
+            json!({"port": listener.local_addr()?.port(), "tagRequests": true}),
+        );
+        let kit = Kit::new(
+            "requestwrite-group-hanging-now",
+            db.clone(),
+            json!({"radarr": [group.original.entry(0, None), dub]}),
+        )?;
+        let act = |uri: &'static str| kit.call(status, (Method::POST, uri), Some((1, 2)), None);
+        let slow = act("/api/v1/request/1/approve");
+        tokio::pin!(slow);
+        let _connection = tokio::select! {
+            answer = &mut slow => anyhow::bail!("answered without the dub's server: {answer:?}"),
+            connection = listener.accept() => connection?,
+        };
+        let quick = act("/api/v1/request/3/decline");
+        let wait = std::time::Duration::from_secs(20);
+        assert_eq!(tokio::time::timeout(wait, quick).await??.0, 200, "declined");
+        assert_eq!(
+            ints(db, STATUSES).await?,
+            [APPROVED, APPROVED, DECLINED],
+            "both of the slow press were written"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_is_judged_as_it_is_after_a_change() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestwrite-lock").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        let kit = Kit::new("requestwrite-lock", db.clone(), json!({}))?;
+        let held = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+        let change = async {
+            // Time to read the request, were it not to wait.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            scratch::run(db, &[r#"UPDATE "media_request" SET "status" = 3"#]).await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let approve = kit.call(
+            status,
+            (Method::POST, "/api/v1/request/1/approve"),
+            Some((1, 2)),
+            None,
+        );
+        let (answer, changed) = tokio::join!(approve, change);
+        changed?;
+        assert_eq!(answer?.0, 409, "no longer pending");
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request""#).await?,
+            [DECLINED],
+            "left as it is"
+        );
         Ok(())
     }
 }

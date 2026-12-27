@@ -278,9 +278,10 @@ impl Db {
     }
 
     /// `getQuota`'s tv sum: `tvQuotaUnits` over non-declined tv requests by
-    /// the user that count towards the quota. The window start is compared
-    /// as the ISO text `Date.toJSON` writes, which on `SQLite` sorts after
-    /// a row from the same day (the `T` beats the space); Node does the same.
+    /// the user that count towards the quota. On `SQLite` the window start is
+    /// compared in the shape the column holds: Node compared ISO text, whose
+    /// `T` sorts after the column's space, and so missed the requests of the
+    /// window's first day.
     ///
     /// Requests made together, one per copy of the series, count each season
     /// once.
@@ -307,7 +308,10 @@ impl Db {
                 WHERE {counted} AND r."requestGroup" IS NOT NULL GROUP BY r."requestGroup"
             ) u"#
         );
-        let start = window.map(|w| w.start.iso_string());
+        let start = window.map(|w| match self {
+            Self::Sqlite(_) => w.start.typeorm_string(),
+            Self::Postgres(_) => w.start.iso_string(),
+        });
         Ok(match self {
             Self::Sqlite(p) => {
                 let mut q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql)).bind(user_id);
@@ -528,29 +532,18 @@ impl Db {
     ///
     /// Fails on database errors.
     pub async fn blocklist(&self, query: &BlocklistQuery) -> Result<(Vec<BlocklistRow>, i64)> {
-        let mut filter = String::from(" WHERE 1 = 1");
-        match query.tagged {
-            Some(true) => filter.push_str(r#" AND b."blocklistedTags" IS NOT NULL"#),
-            Some(false) => filter.push_str(r#" AND b."blocklistedTags" IS NULL"#),
-            None => {}
-        }
+        let filter = blocklist_where(query, self.is_postgres());
         let pattern = query.search.as_ref().map(|s| format!("%{s}%"));
-        let (ph_search, ph_take, ph_skip) = match self {
+        let (ph_take, ph_skip) = match self {
             Self::Sqlite(_) => (
-                "?1",
                 if pattern.is_some() { "?2" } else { "?1" },
                 if pattern.is_some() { "?3" } else { "?2" },
             ),
             Self::Postgres(_) => (
-                "$1",
                 if pattern.is_some() { "$2" } else { "$1" },
                 if pattern.is_some() { "$3" } else { "$2" },
             ),
         };
-        if pattern.is_some() {
-            filter.push_str(r#" AND b."title" like "#);
-            filter.push_str(ph_search);
-        }
         let (columns, dates) = match self {
             Self::Sqlite(_) => (
                 format!(
@@ -2224,13 +2217,11 @@ where
     })
 }
 
-/// A date column as ISO 8601 UTC text.
+/// A date column as ISO 8601 UTC text ([`stored_date`] on `SQLite`).
 ///
 /// # Errors
 ///
-/// Fails on database errors, or when a `SQLite` value isn't in the shape
-/// `TypeORM` writes: Node would then parse it in the server's local
-/// timezone, which this port doesn't reproduce.
+/// Fails on database errors.
 fn date_column<R: Row>(r: &R, name: &str, sqlite_dates: bool) -> Result<Option<String>>
 where
     for<'a> &'a str: sqlx::ColumnIndex<R>,
@@ -2240,11 +2231,26 @@ where
     if !sqlite_dates {
         return Ok(text);
     }
-    text.map(|t| {
-        sqlite_datetime_to_iso(&t)
-            .with_context(|| format!("{name}={t:?} is not a datetime TypeORM wrote"))
-    })
-    .transpose()
+    Ok(text.and_then(|t| stored_date(name, &t)))
+}
+
+/// A `SQLite` date as ISO 8601 UTC, whichever version wrote it: the usual
+/// `YYYY-MM-DD HH:MM:SS`, a bare `YYYY-MM-DD` (columns that were once
+/// `date`, such as `recoveryLinkExpirationDate`) or an ISO text.
+///
+/// Anything else, such as the `0NaN-aN-aN aN:aN:aN.NaN` `TypeORM` stored
+/// for an invalid `Date`, reads as no date. One such value must not make
+/// every query that returns its row fail.
+#[must_use]
+pub fn stored_date(name: &str, text: &str) -> Option<String> {
+    let date = sqlite_datetime_to_iso(text).or_else(|| {
+        crate::clock::parse_date_millis(text)
+            .map(|ms| crate::clock::Utc::from_unix_millis(ms).iso_string())
+    });
+    if date.is_none() {
+        tracing::debug!("{name}={text:?} is not a date; reading it as none");
+    }
+    date
 }
 
 /// `TypeORM`'s `SQLite` hydration, as ISO 8601 with milliseconds.
@@ -2461,8 +2467,15 @@ fn env_or_file(name: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// The options no setting changes. `PgBouncer` refuses a connection that
+/// sets `extra_float_digits`, which `SQLx` does for a text format of floats
+/// that isn't used here.
+fn postgres_defaults() -> PgConnectOptions {
+    PgConnectOptions::new().extra_float_digits(None)
+}
+
 fn postgres_options() -> Result<PgConnectOptions> {
-    let mut o = PgConnectOptions::new()
+    let mut o = postgres_defaults()
         .database(&std::env::var("DB_NAME").unwrap_or_else(|_| String::from("seerr")));
     if let Ok(user) = std::env::var("DB_USER") {
         o = o.username(&user);
@@ -2490,13 +2503,22 @@ fn postgres_options() -> Result<PgConnectOptions> {
         std::env::var("DB_SSL_REJECT_UNAUTHORIZED").ok().as_deref(),
     ));
     if use_ssl {
-        if let Some(ca) = env_or_file("DB_SSL_CA")? {
+        // Without a CA of its own the connection trusts the extra ones, as
+        // every other outgoing connection does.
+        let ca = env_or_file("DB_SSL_CA")?.or_else(|| {
+            crate::env::extra_ca_file()
+                .and_then(|path| crate::tls::ExtraCa::load(&path))
+                .map(|extra| extra.pem)
+        });
+        let cert = env_or_file("DB_SSL_CERT")?;
+        let key = env_or_file("DB_SSL_KEY")?;
+        if let Some(ca) = ca {
             o = o.ssl_root_cert_from_pem(ca);
         }
-        if let Some(cert) = env_or_file("DB_SSL_CERT")? {
+        if let Some(cert) = cert {
             o = o.ssl_client_cert_from_pem(cert);
         }
-        if let Some(key) = env_or_file("DB_SSL_KEY")? {
+        if let Some(key) = key {
             o = o.ssl_client_key_from_pem(key);
         }
     }
@@ -2709,6 +2731,25 @@ const fn user_sort_key(sort: UserSort) -> &'static str {
             r#"CASE WHEN u."id" = 1 THEN 0 WHEN (u."permissions" & 2) != 0 THEN 1 ELSE 2 END"#
         }
     }
+}
+
+/// `WHERE` for `GET /blocklist`, with the title search as parameter 1.
+fn blocklist_where(query: &BlocklistQuery, postgres: bool) -> String {
+    let mut filter = String::from(" WHERE 1 = 1");
+    match query.tagged {
+        Some(true) => filter.push_str(r#" AND b."blocklistedTags" IS NOT NULL"#),
+        Some(false) => filter.push_str(r#" AND b."blocklistedTags" IS NULL"#),
+        None => {}
+    }
+    if query.search.is_some() {
+        // Only SQLite's LIKE ignores case.
+        filter.push_str(if postgres {
+            r#" AND b."title" ILIKE $1"#
+        } else {
+            r#" AND b."title" LIKE ?1"#
+        });
+    }
+    filter
 }
 
 /// `WHERE` for `GET /user`, with the search as parameter 1 and the ids
@@ -4183,6 +4224,40 @@ pub(crate) fn pg_json_row(
 mod failure_tests {
     use super::*;
 
+    /// `SQLite`'s LIKE ignores case by itself; Postgres needs ILIKE.
+    #[tokio::test]
+    async fn blocklist_search_ignores_case() -> Result<()> {
+        let query = BlocklistQuery {
+            take: 10,
+            skip: 0,
+            tagged: None,
+            search: Some(String::from("matrix")),
+        };
+        assert_eq!(
+            blocklist_where(&query, true),
+            r#" WHERE 1 = 1 AND b."title" ILIKE $1"#,
+            "Postgres"
+        );
+        let scratch = crate::dbtx::scratch::sqlite("blocklist-search").await?;
+        crate::dbtx::scratch::run(
+            &scratch.db,
+            &[r#"INSERT INTO "blocklist" ("mediaType", "title", "tmdbId") VALUES ('movie', 'The Matrix', 603), ('movie', 'Alien', 348)"#],
+        )
+        .await?;
+        let (rows, total) = scratch.db.blocklist(&query).await?;
+        assert_eq!((rows.len(), total), (1, 1), "SQLite");
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_connections_suit_pgbouncer() {
+        let options = format!("{:?}", postgres_defaults());
+        assert!(
+            options.contains("extra_float_digits: None"),
+            "no startup parameter PgBouncer refuses: {options}"
+        );
+    }
+
     #[test]
     fn postgres_tls_only_runs_when_enabled() {
         assert!(
@@ -4242,6 +4317,93 @@ mod failure_tests {
             "plain",
             "other errors keep their text"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stored_date_tests {
+    use super::*;
+    use crate::clock::Utc;
+    use crate::dbtx::scratch;
+
+    #[test]
+    fn dates_of_every_version_are_read() {
+        for (text, date) in [
+            ("2025-05-02", Some("2025-05-02T00:00:00.000Z")),
+            ("2025-05-02 10:00:00", Some("2025-05-02T10:00:00.000Z")),
+            ("2025-05-02T10:00:00.5Z", Some("2025-05-02T10:00:00.500Z")),
+            ("0NaN-aN-aN aN:aN:aN.NaN", None),
+            ("", None),
+        ] {
+            assert_eq!(stored_date("d", text).as_deref(), date, "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_odd_date_does_not_fail_the_whole_list() -> Result<()> {
+        let scratch = scratch::sqlite("db-odd-dates").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions", "recoveryLinkExpirationDate") VALUES (1, 'a@example.test', '', 2, NULL), (2, 'b@example.test', '', 32, '2025-05-02')"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "mediaAddedAt") VALUES (1, 'movie', 13, 5, '0NaN-aN-aN aN:aN:aN.NaN'), (2, 'movie', 680, 5, '2026-01-02 03:04:05')"#,
+            ],
+        )
+        .await?;
+        let users = db.all_users_with_settings().await?;
+        let dates: Vec<_> = users
+            .iter()
+            .map(|(u, _)| u.recovery_link_expiration_date.as_deref())
+            .collect();
+        assert_eq!(dates, [None, Some("2025-05-02T00:00:00.000Z")], "users");
+        let media = db.media_by_ids(&[1, 2], false).await?;
+        let mut dates: Vec<_> = media.iter().map(|m| m.media_added_at.as_deref()).collect();
+        dates.sort_unstable();
+        assert_eq!(dates, [None, Some("2026-01-02T03:04:05.000Z")], "media");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_quotas_count_the_first_day_of_the_window() -> Result<()> {
+        let scratch = scratch::sqlite("db-tv-quota").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "createdAt" = '2026-12-20 23:00:00'"#],
+        )
+        .await?;
+        let from = |text: &str| {
+            crate::clock::parse_date_millis(text).map(|ms| QuotaWindow {
+                start: Utc::from_unix_millis(ms),
+            })
+        };
+        assert_eq!(
+            db.tv_quota_used(1, from("2026-12-20T10:00:00Z")).await?,
+            1,
+            "later the same day"
+        );
+        assert_eq!(
+            db.tv_quota_used(1, from("2026-12-20T23:30:00Z")).await?,
+            0,
+            "before the window"
+        );
+        // The dub of season 1, asked for by the same press.
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[r#"UPDATE "media_request" SET "requestGroup" = 'a', "tvQuotaUnits" = 1, "createdAt" = '2026-12-20 23:00:00'"#],
+        )
+        .await?;
+        for (start, used) in [("2026-12-20T10:00:00Z", 1), ("2026-12-20T23:30:00Z", 0)] {
+            assert_eq!(
+                db.tv_quota_used(1, from(start)).await?,
+                used,
+                "a press for two copies since {start}"
+            );
+        }
         Ok(())
     }
 }

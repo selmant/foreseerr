@@ -307,8 +307,7 @@ async fn a_dub_that_cant_be_added_keeps_the_title() -> Result<()> {
     kit.request(2, 3, false, &[1]).await?;
     kit.request(3, 1, true, &[]).await?;
     let before = default_copies(db).await?;
-    // Neither TMDB nor Sonarr knows a TVDB id: for the default copy the
-    // title would be deleted.
+    // Neither TMDB nor Sonarr knows a TVDB id.
     kit.decide(1, APPROVED).await?;
     assert_eq!(
         ints(db, REQUESTS).await?,
@@ -316,6 +315,15 @@ async fn a_dub_that_cant_be_added_keeps_the_title() -> Result<()> {
         "only its own request"
     );
     kit.event("Series Request Failed (Dub)").await?;
+
+    // Nor does a lookup that fails say that there is none.
+    kit.dub.fail("/series/lookup");
+    kit.decide(1, APPROVED).await?;
+    assert_eq!(
+        ints(db, REQUESTS).await?,
+        [FAILED, PENDING, PENDING],
+        "it can be retried"
+    );
 
     kit.dub.fail("/movie");
     kit.decide(3, APPROVED).await?;
@@ -385,17 +393,17 @@ async fn an_original_that_cant_be_added_keeps_the_dub_requests() -> Result<()> {
         );
     }
 
-    // With nothing of a dub to lose it goes, as ever.
+    // Nor is it deleted with nothing of a dub to lose.
     let kit = Kit::new("lifecycle-original-lost-alone").await?;
     let db = &kit.scratch.db;
     scratch::run(db, &[r#"UPDATE "media" SET "status" = 2 WHERE "id" = 3"#]).await?;
     kit.request(1, 3, false, &[1]).await?;
     kit.decide(1, APPROVED).await?;
-    assert!(ints(db, REQUESTS).await?.is_empty(), "the request is gone");
+    assert_eq!(ints(db, REQUESTS).await?, [FAILED], "to be retried");
     assert_eq!(
         ints(db, r#"SELECT "id" FROM "media" ORDER BY "id""#).await?,
-        [1, 2],
-        "with its title"
+        [1, 2, 3],
+        "beside its title"
     );
     Ok(())
 }

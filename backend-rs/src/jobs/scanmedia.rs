@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::scanbase::{Scan, AVAILABLE, DELETED, PARTIAL, PROCESSING, UNKNOWN};
+use super::scanbase::{Scan, AVAILABLE, BLOCKLISTED, DELETED, PARTIAL, PROCESSING, UNKNOWN};
 use crate::clock::Utc;
 use crate::db::{Bind, Db, MediaRow, RequestRow, SeasonRow};
 use crate::lifecycle::{Lc, APPROVED, COMPLETED, DECLINED};
@@ -69,6 +69,27 @@ pub fn plan_season_resets(
         }
     }
     plan
+}
+
+/// The approved requests of one quality to decline once Sonarr pursues
+/// nothing of the title.
+///
+/// Ongoing (`after`) and Watch Ahead requests stay: between two episodes
+/// there is nothing to monitor, and `episode-request-sync` goes on with
+/// them. So do requests still waiting for a special, as specials may be
+/// left out of the scan.
+fn resettable(requests: &[RequestRow], four_k: bool) -> impl Iterator<Item = &RequestRow> {
+    requests.iter().filter(move |r| {
+        let waits = match r.episode_selection_type.as_deref() {
+            Some("after" | "watchAhead") => true,
+            Some(_) => r
+                .episodes
+                .iter()
+                .any(|e| e.season_number == 0 && e.status == APPROVED),
+            None => false,
+        };
+        r.slot() == Slot::quality(four_k) && r.status == APPROVED && !waits
+    })
 }
 
 /// `recordStatusReset` and `recordSeasonReset` for a scanned show.
@@ -180,6 +201,10 @@ pub fn rollup_show_status(
             .any(|s| matches!(season_status(s, four_k), PARTIAL | AVAILABLE))
     {
         return PARTIAL;
+    }
+    // Only files lift a blocklist: they complete the show's requests.
+    if previous == Some(BLOCKLISTED) {
+        return BLOCKLISTED;
     }
     if (scanned.is_empty() && previous != Some(DELETED))
         || seasons
@@ -305,8 +330,9 @@ pub fn apply_movie(existing: &MediaRow, o: &MovieOpts, defer: bool) -> (MediaRow
         } else if !o.processing && !o.has_file && previous == PROCESSING {
             UNKNOWN
         } else if o.processing {
-            if previous == DELETED {
-                DELETED
+            // Only a file lifts a blocklist: it completes the movie's requests.
+            if matches!(previous, DELETED | BLOCKLISTED) {
+                previous
             } else {
                 PROCESSING
             }
@@ -971,6 +997,12 @@ impl Scan<'_> {
             .collect())
     }
 
+    /// [`Self::approved_requests`] without those [`resettable`] keeps.
+    async fn approved_title_requests(&self, media_id: i64, four_k: bool) -> Result<Vec<i64>> {
+        let requests = self.job.state.db.requests_of_media(media_id).await?;
+        Ok(resettable(&requests, four_k).map(|r| r.id).collect())
+    }
+
     /// `declineOrphanedRequests(media, is4k)` for the requests
     /// [`Self::approved_requests`] found.
     ///
@@ -1047,7 +1079,7 @@ impl Scan<'_> {
                 // Finished or deleted mid-run: no longer this scan's to reset.
                 continue;
             };
-            let requests = self.approved_requests(found.id, four_k).await?;
+            let requests = self.approved_title_requests(found.id, four_k).await?;
             self.decline_requests(
                 &found,
                 &requests,
@@ -1107,12 +1139,8 @@ impl Scan<'_> {
             *status_mut(&mut after, four_k) = rolled;
         }
         let title_unknown = (if four_k { after.status4k } else { after.status }) == UNKNOWN;
-        let requests: Vec<RequestRow> = db
-            .requests_of_media(media_id)
-            .await?
-            .into_iter()
-            .filter(|r| r.slot() == Slot::quality(four_k) && r.status == APPROVED)
-            .collect();
+        let requests = db.requests_of_media(media_id).await?;
+        let requests: Vec<RequestRow> = resettable(&requests, four_k).cloned().collect();
         let plan = plan_season_resets(&requests, &gone, title_unknown);
         self.trim_requests(media.tmdb_id, &plan).await?;
         if reset {
@@ -1169,6 +1197,41 @@ impl Scan<'_> {
 mod tests {
     use super::*;
     use crate::dbtx::scratch;
+
+    #[test]
+    fn resets_leave_open_ended_requests_alone() {
+        let request = |id: i64, is4k: bool, selection: Option<&str>, season: i64| RequestRow {
+            id,
+            status: APPROVED,
+            is4k,
+            episode_selection_type: selection.map(str::to_owned),
+            episodes: vec![crate::db::EpisodeRequestRow {
+                season_number: season,
+                status: APPROVED,
+                ..crate::db::EpisodeRequestRow::default()
+            }],
+            ..RequestRow::default()
+        };
+        let requests = [
+            request(1, false, None, 1),
+            request(2, false, Some("watchAhead"), 1),
+            request(3, false, Some("after"), 1),
+            request(4, false, Some("range"), 1),
+            request(5, false, Some("single"), 0),
+            request(6, true, None, 1),
+            RequestRow {
+                status: COMPLETED,
+                ..request(7, false, None, 1)
+            },
+        ];
+        let ids = |four_k| -> Vec<i64> { resettable(&requests, four_k).map(|r| r.id).collect() };
+        assert_eq!(
+            ids(false),
+            [1, 4],
+            "a season and a range Sonarr dropped, not what still waits"
+        );
+        assert_eq!(ids(true), [6], "of the same quality");
+    }
 
     #[tokio::test]
     async fn a_new_row_leaves_out_a_taken_tvdb_id() -> Result<()> {
@@ -1438,6 +1501,51 @@ mod tests {
             Some((PROCESSING, Some(0), Some(5))),
             "created processing"
         );
+    }
+
+    #[test]
+    fn only_files_lift_a_blocklist() {
+        let blocked = movie(BLOCKLISTED);
+        let (m, changed) = apply_movie(&blocked, &radarr(true, false), true);
+        assert_eq!(m.status, BLOCKLISTED, "a wanted movie");
+        assert!(changed, "its ids are still saved");
+        assert_eq!((m.service_id, m.external_service_id), (Some(0), Some(5)));
+        let (m, _) = apply_movie(&blocked, &radarr(false, false), true);
+        assert_eq!(m.status, BLOCKLISTED, "an unmonitored movie");
+        let (m, _) = apply_movie(&blocked, &radarr(false, true), true);
+        assert_eq!(m.status, AVAILABLE, "a downloaded movie");
+
+        let blocked = MediaRow {
+            status4k: BLOCKLISTED,
+            ..show(vec![season(1, UNKNOWN, UNKNOWN)], BLOCKLISTED)
+        };
+        let o = ShowOpts {
+            service_id: Some(3),
+            rating_key: Some(String::from("rk")),
+            ..ShowOpts::default()
+        };
+        let statuses = |m: &MediaRow| (m.status, m.status4k);
+        let wanted = ProcessableSeason {
+            processing: true,
+            ..scanned(1, 10, 0)
+        };
+        let after = apply_show(&blocked, &[wanted], &o, false, 0, true).after;
+        assert_eq!(statuses(&after), (BLOCKLISTED, BLOCKLISTED), "wanted");
+        assert_eq!(
+            after.seasons.first().map(|s| s.status),
+            Some(PROCESSING),
+            "the season is still recorded"
+        );
+        assert_eq!(after.service_id, Some(3), "and the server");
+        assert_eq!(after.plex_rating_keys(), ["rk"], "and the rating key");
+        for idle in [vec![], vec![scanned(1, 10, 0)]] {
+            let after = apply_show(&blocked, &idle, &o, false, 0, false).after;
+            assert_eq!(statuses(&after), (BLOCKLISTED, BLOCKLISTED), "no files");
+        }
+        let after = apply_show(&blocked, &[scanned(1, 10, 4)], &o, false, 0, false).after;
+        assert_eq!(statuses(&after), (PARTIAL, BLOCKLISTED), "some files");
+        let after = apply_show(&blocked, &[scanned(1, 10, 10)], &o, false, 0, false).after;
+        assert_eq!(statuses(&after), (AVAILABLE, BLOCKLISTED), "all files");
     }
 
     // radarr.test.ts / sonarr.test.ts: resets settled at the end of a run.

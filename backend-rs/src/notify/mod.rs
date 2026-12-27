@@ -317,6 +317,12 @@ pub struct Payload {
 }
 
 impl Payload {
+    /// The message, unless it is empty, as for a title without an overview.
+    #[must_use]
+    pub fn filled_message(&self) -> Option<&str> {
+        self.message.as_deref().filter(|m| !m.is_empty())
+    }
+
     /// `shouldSendAdminNotification`.
     #[must_use]
     pub fn admin_should_get(&self, kind: Kind, user: &Person) -> bool {

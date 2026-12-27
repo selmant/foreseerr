@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use super::browsefilter::{filter_discover_results, to_tmdb_discover_genres};
 use super::calendarquery::JsDate;
 use super::discoverkit::{
-    region_language, watched_sets, BrowseFilters, Kind, Param, Query, RegionLanguage, FLAG_PARAMS,
-    RATING_PARAMS,
+    region_language, watched_sets, BrowseFilters, Kind, Param, Query, RegionLanguage,
+    EXTERNAL_FILTER_KEYS, FLAG_PARAMS, RATING_PARAMS,
 };
 use super::metadata::http_status;
 use super::movie::{languages, map_movie_result, picked, RelatedTitles};
@@ -140,6 +140,8 @@ const TV_SORTS: [&str; 4] = [
 enum Fail {
     Forward(String),
     Error(String),
+    /// A date filter that isn't a date: the client's mistake, a 400.
+    BadDate,
 }
 
 impl From<String> for Fail {
@@ -153,6 +155,9 @@ impl From<String> for Fail {
 struct Prelude {
     user_id: i64,
     query: Query,
+    /// `language` as the client sent it. In `query` it may be the user's
+    /// saved original-language filter instead.
+    asked_language: Option<String>,
     /// `settings.main.locale || 'en'`, the TMDB client's default language.
     main_locale: String,
     /// `req.locale`: the user's locale, else `settings.main.locale` as it
@@ -164,25 +169,17 @@ struct Prelude {
 }
 
 impl Prelude {
-    /// `(req.query.language as string) ?? req.locale`, the client's
-    /// default when both are missing.
+    /// The language to show titles in: the one the client asked for, else
+    /// the user's.
     fn language(&self) -> String {
-        self.query.get("language").map_or_else(
-            || {
-                self.req_locale
-                    .clone()
-                    .unwrap_or_else(|| self.main_locale.clone())
-            },
-            |v| crate::media::js_string(Some(v)).into_owned(),
-        )
+        self.asked_language.clone().unwrap_or_else(|| self.locale())
     }
 
-    /// `req.locale ?? query.language`, the client's default when both are
-    /// missing.
-    fn locale_first(&self) -> String {
+    /// The language to show titles in where `language` filters by original
+    /// language.
+    fn locale(&self) -> String {
         self.req_locale
             .clone()
-            .or_else(|| coerced(&self.query, "language"))
             .unwrap_or_else(|| self.main_locale.clone())
     }
 
@@ -207,8 +204,14 @@ async fn prelude(
         .map_err(|e| format!("database: {e:#}"))?
         .ok_or_else(|| String::from("the user is gone"))?;
     let settings = profile.settings.as_ref();
-    let query =
+    let asked_language = coerced(&query, "language");
+    let mut query =
         query.with_filter_defaults(settings.and_then(|s| s.discover_filter_defaults.as_deref()));
+    // These lists have external ratings from MDBList only. Without its key
+    // no title has one, so a saved filter could only empty them.
+    if ctx.settings.str("/mdblist/apiKey").trim().is_empty() {
+        query = query.without(&EXTERNAL_FILTER_KEYS);
+    }
     let region = region_language(
         ctx,
         settings.and_then(|s| s.streaming_region.as_deref()),
@@ -224,6 +227,7 @@ async fn prelude(
     Ok(Prelude {
         user_id: user.id,
         query,
+        asked_language,
         main_locale,
         req_locale,
         region,
@@ -231,19 +235,17 @@ async fn prelude(
     })
 }
 
-/// The validator's defaults: `page` is 1 everywhere; the routes with the
-/// rating parameters also get `includeNoRating=true`.
-fn defaults(rating: bool) -> Vec<(&'static str, Value)> {
-    let mut out = vec![("page", Value::from(1))];
-    if rating {
-        out.push(("includeNoRating", Value::Bool(true)));
-    }
-    out
+/// The validator's default: `page` is 1 everywhere.
+fn defaults() -> [(&'static str, Value); 1] {
+    [("page", Value::from(1))]
 }
 
 /// The options of `getDiscoverMovies` / `getDiscoverTv` the routes use.
 #[derive(Default)]
 struct DiscoverOptions {
+    /// The query's genre, date, vote and language filters are among these
+    /// options, so TMDB applies them.
+    browse_filters: bool,
     /// TMDB's `include_adult`: the user's `showAdultContent`.
     include_adult: bool,
     sort_by: Option<String>,
@@ -389,6 +391,18 @@ impl Source {
         }
     }
 
+    /// Whether TMDB applies every `needs_tmdb` filter of `f` upstream. It
+    /// can't when none of the picked genres is in its catalog: the genre
+    /// filter is left out of the request then.
+    const fn applies(&self, f: &BrowseFilters) -> bool {
+        match self {
+            Self::Discover { options, .. } => {
+                options.browse_filters && (f.genre_ids.is_empty() || options.genre.is_some())
+            }
+            Self::Trending { .. } | Self::Keyword { .. } => false,
+        }
+    }
+
     fn request(&self, page: i64) -> (String, Vec<(&'static str, String)>) {
         match self {
             Self::Discover { tv, options } => (
@@ -501,9 +515,14 @@ async fn fetch_mapped_page(
     })
 }
 
-/// `needsDiscoverPostFilters`.
-fn needs_post_filters(pre: &Prelude) -> bool {
-    BrowseFilters::parse_tmdb_discover(&pre.query).any() || pre.query.truthy("ignoreWatched")
+/// Whether results must be filtered here. That reads upstream from page 1
+/// for every requested page, and so stops at [`MAX_UPSTREAM_PAGES`]; what
+/// TMDB filters itself is paged directly, to its end.
+fn needs_post_filters(pre: &Prelude, source: &Source) -> bool {
+    let f = BrowseFilters::parse_tmdb_discover(&pre.query);
+    (f.needs_tmdb() && !source.applies(&f))
+        || f.needs_mdblist()
+        || pre.query.truthy("ignoreWatched")
 }
 
 /// `filterDiscoverPageResults`: ratings when needed, the browse filters,
@@ -544,7 +563,7 @@ async fn paginate(
     let requested = pre.page();
     let mut out = Map::new();
     out.insert(String::from("page"), Value::from(requested));
-    if !needs_post_filters(pre) {
+    if !needs_post_filters(pre, source) {
         let upstream = fetch_mapped_page(ctx, pre, source, requested).await?;
         if let Some(v) = upstream.total_pages {
             out.insert(String::from("totalPages"), v);
@@ -600,6 +619,7 @@ fn finish(ctx: &Ready<'_>, result: Result<Value, Fail>, message: &str) -> Outcom
     match result {
         Ok(body) => ctx.json(&body),
         Err(Fail::Forward(why)) => Outcome::forward(why),
+        Err(Fail::BadDate) => ctx.error(400, "A date filter must be a date such as 2026-01-31."),
         Err(Fail::Error(e)) => {
             tracing::debug!("{message} {e}");
             ctx.error(500, message)
@@ -625,7 +645,9 @@ fn iso_date(value: Option<String>) -> Result<Option<String>, Fail> {
             }
         }
         JsDate::Invalid => Err(Fail::Error(String::from("Invalid Date"))),
-        JsDate::Unknown => Err(Fail::Forward(String::from("an unsupported date"))),
+        JsDate::Unknown => crate::clock::loose_day(&value)
+            .map(Some)
+            .ok_or(Fail::BadDate),
     }
 }
 
@@ -672,13 +694,7 @@ fn popular<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
             "Unable to retrieve popular movies."
         };
         let params: &[Param] = if tv { &TV_PARAMS } else { &MOVIE_PARAMS };
-        let pre = match prelude(
-            ctx,
-            &[params, &FLAG_PARAMS, &RATING_PARAMS],
-            &defaults(true),
-        )
-        .await
-        {
+        let pre = match prelude(ctx, &[params, &FLAG_PARAMS, &RATING_PARAMS], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -711,9 +727,10 @@ async fn popular_body(ctx: &Ready<'_>, pre: &Prelude, tv: bool) -> Result<Value,
         None => Vec::new(),
     };
     let options = DiscoverOptions {
+        browse_filters: true,
         include_adult: pre.show_adult,
         sort_by,
-        language: pre.locale_first(),
+        language: pre.locale(),
         region: pre.region.region.clone(),
         client_original_language: pre.region.original_language.clone(),
         original_language: coerced(q, "language"),
@@ -783,7 +800,7 @@ fn upcoming<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
         } else {
             "Unable to retrieve upcoming movies."
         };
-        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults(false)).await {
+        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -825,7 +842,7 @@ fn by_language<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
         } else {
             "Unable to retrieve movies by language."
         };
-        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults(false)).await {
+        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -873,7 +890,7 @@ fn by_genre<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
         } else {
             ("movie", "Unable to retrieve movies by genre.")
         };
-        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults(false)).await {
+        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -930,7 +947,7 @@ fn by_company<'a>(ctx: &'a Ready<'a>, tv: bool) -> Native<'a> {
         } else {
             ("company", "Unable to retrieve movies by studio.", "studio")
         };
-        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults(false)).await {
+        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -990,7 +1007,6 @@ pub(super) fn trending<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             ("page", Value::from(1)),
             ("mediaType", Value::from("all")),
             ("timeWindow", Value::from("day")),
-            ("includeNoRating", Value::Bool(true)),
         ];
         let pre = match prelude(
             ctx,
@@ -1016,7 +1032,7 @@ pub(super) fn trending<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let source = Source::Trending {
             kind,
             window,
-            language: pre.language(),
+            language: pre.locale(),
             region: pre.region.region.clone(),
         };
         let result = paginate(ctx, &pre, &source).await.map(Value::Object);
@@ -1027,7 +1043,7 @@ pub(super) fn trending<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 /// `GET /discover/keyword/{id}/movies`.
 pub(super) fn keyword_movies<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
-        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults(false)).await {
+        let pre = match prelude(ctx, &[&PAGE_LANGUAGE], &defaults()).await {
             Ok(pre) => pre,
             Err(why) => return Outcome::forward(why),
         };
@@ -1129,6 +1145,10 @@ pub(super) fn genre_slider_tv<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::Method;
+    use serde_json::json;
+
+    use crate::routes::testkit::Kit;
 
     #[test]
     fn movie_params_in_axios_order() {
@@ -1193,6 +1213,148 @@ mod tests {
         );
     }
 
+    /// A kit for user 1 with these saved Discover filters, in which only
+    /// remembered TMDB answers exist.
+    async fn kit(tag: &str, saved: &Value) -> anyhow::Result<(crate::dbtx::scratch::Scratch, Kit)> {
+        let scratch = crate::dbtx::scratch::sqlite(tag).await?;
+        scratch
+            .db
+            .execute(
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                &[],
+            )
+            .await?;
+        scratch
+            .db
+            .execute(
+                r#"INSERT INTO "user_settings" ("id", "locale", "userId", "discoverFilterDefaults") VALUES (1, '', 1, ?1)"#,
+                &[crate::db::Bind::Text(saved.to_string())],
+            )
+            .await?;
+        let settings = json!({"main": {"locale": "en"}});
+        let kit = Kit::new(tag, scratch.db.clone(), settings)?.offline()?;
+        Ok((scratch, kit))
+    }
+
+    fn remember(source: &Source, page: i64, total_pages: i64, results: &Value) {
+        let (path, params) = source.request(page);
+        let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        crate::tmdb::remember_for_tests(
+            &path,
+            &params,
+            json!({"page": page, "total_pages": total_pages, "total_results": total_pages * 20, "results": results}),
+        );
+    }
+
+    /// The status, the ids and the whole answer of a list.
+    async fn list(
+        kit: &Kit,
+        native: super::super::Native,
+        uri: &str,
+    ) -> anyhow::Result<(u16, Vec<i64>, Value)> {
+        let (status, json) = kit
+            .call(native, (Method::GET, uri), Some((1, 2)), None)
+            .await?;
+        let ids = json
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(Value::as_i64))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok((status, ids, json))
+    }
+
+    #[tokio::test]
+    async fn filters_tmdb_applies_page_to_the_end() -> anyhow::Result<()> {
+        // The rating filter can't be checked without an MDBList key.
+        let saved = json!({"voteCountGte": "50", "imdbRatingGte": "7", "includeNoRating": false});
+        let (_scratch, kit) = kit("discover-deep-page", &saved).await?;
+        let source = Source::Discover {
+            tv: false,
+            options: Box::new(DiscoverOptions {
+                language: String::from("en"),
+                original_language: Some(String::from("en|ko")),
+                genre: Some(String::from("18")),
+                vote_count_gte: Some(String::from("50")),
+                ..DiscoverOptions::default()
+            }),
+        };
+        // Only this page is there to be read.
+        remember(
+            &source,
+            40,
+            300,
+            &json!([{"id": 9_310_001, "title": "Deep", "genre_ids": [18], "original_language": "ko", "vote_count": 60}]),
+        );
+        let uri = "/api/v1/discover/movies?page=40&genre=18&language=en%7Cko";
+        let (status, ids, json) = list(&kit, movies, uri).await?;
+        assert_eq!((status, ids), (200, vec![9_310_001]), "TMDB's page 40");
+        assert_eq!(json.get("totalPages"), Some(&json!(300)), "and more follow");
+        assert_eq!(json.get("hasMore"), None, "no local paging");
+        Ok(())
+    }
+
+    #[test]
+    fn a_genre_tmdb_was_not_asked_for_is_filtered_here() {
+        // News is a series genre with no movie equivalent.
+        let f = BrowseFilters {
+            genre_ids: vec![10_763.0],
+            ..BrowseFilters::default()
+        };
+        let source = |genre: Option<&str>| Source::Discover {
+            tv: false,
+            options: Box::new(DiscoverOptions {
+                browse_filters: true,
+                genre: genre.map(str::to_owned),
+                ..DiscoverOptions::default()
+            }),
+        };
+        assert!(!source(None).applies(&f), "left out of the request");
+        assert!(source(Some("18")).applies(&f), "in the request");
+    }
+
+    #[tokio::test]
+    async fn the_original_language_filter_is_not_the_display_language() -> anyhow::Result<()> {
+        let (_scratch, kit) = kit("discover-language", &json!({"language": "ja"})).await?;
+        let results = json!([
+            {"id": 9_310_011, "title": "Ours", "original_language": "en"},
+            {"id": 9_310_012, "title": "Theirs", "original_language": "ja"},
+        ]);
+        let trending_in = |language: &str| Source::Trending {
+            kind: "movie",
+            window: "week",
+            language: language.to_owned(),
+            region: String::new(),
+        };
+        remember(&trending_in("en"), 1, 1, &results);
+        let uri = "/api/v1/discover/trending?mediaType=movie&timeWindow=week";
+        for uri in [String::from(uri), format!("{uri}&language=ja")] {
+            let (status, ids, _) = list(&kit, trending, &uri).await?;
+            assert_eq!((status, ids), (200, vec![9_310_012]), "{uri} in English");
+        }
+        let keyword_in = |language: &str| Source::Keyword {
+            id: 9_310_013,
+            language: language.to_owned(),
+            include_adult: false,
+        };
+        remember(&keyword_in("en"), 1, 1, &results);
+        let uri = "/api/v1/discover/keyword/9310013/movies";
+        let (status, ids, _) = list(&kit, keyword_movies, uri).await?;
+        assert_eq!(
+            (status, ids),
+            (200, vec![9_310_012]),
+            "the saved filter leaves the display language alone"
+        );
+        remember(&keyword_in("ja"), 1, 1, &results);
+        let (status, _, _) = list(&kit, keyword_movies, &format!("{uri}?language=ja")).await?;
+        assert_eq!(status, 200, "a client can still ask for another language");
+        Ok(())
+    }
+
     #[test]
     fn past_date_fills_in() {
         let options = DiscoverOptions {
@@ -1227,11 +1389,18 @@ mod tests {
             matches!(iso_date(Some(String::from("abc"))), Err(Fail::Error(_))),
             "an invalid date throws"
         );
-        for unknown in ["2024-1-01", "Jan 1 2024"] {
+        for (loose, day) in [("2026-1-1", "2026-01-01"), ("2026/12/9", "2026-12-09")] {
             assert!(
-                matches!(iso_date(Some(String::from(unknown))), Err(Fail::Forward(_))),
-                "{unknown} is not supported"
+                matches!(iso_date(Some(String::from(loose))), Ok(Some(d)) if d == day),
+                "{loose} was saved by older date pickers"
             );
         }
+        assert!(
+            matches!(
+                iso_date(Some(String::from("Jan 1 2024"))),
+                Err(Fail::BadDate)
+            ),
+            "not a date filter"
+        );
     }
 }

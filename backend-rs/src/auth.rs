@@ -5,7 +5,7 @@
 //! looked up in the `session` table Node writes.
 
 use anyhow::Result;
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue};
 use base64::prelude::*;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
@@ -191,22 +191,20 @@ pub fn session_id(headers: &HeaderMap, secret: &str) -> Option<String> {
 
 /// The first cookie named `name`, decoded as the `cookie` package does.
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|h| h.split(';'))
-        .find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key.trim() == name).then(|| {
-                let value = value.trim();
-                let value = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .unwrap_or(value);
-                percent_decode(value)
-            })
+    // Another app on this host may have set a cookie that isn't ASCII, and
+    // browsers send all of them in one header.
+    let cookies = crate::openapi::request::node_header(headers, "cookie")?;
+    cookies.split(';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key.trim() == name).then(|| {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
+            percent_decode(value)
         })
+    })
 }
 
 /// `decodeURIComponent`, keeping the raw text when it isn't valid.
@@ -254,6 +252,8 @@ fn unsign(signed: &str, secret: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::header;
+
     use super::*;
 
     #[test]
@@ -307,6 +307,19 @@ mod tests {
             "first cookie wins"
         );
         assert_eq!(session_id(&headers, "nope"), None, "bad secret");
+
+        let mut foreign = HeaderMap::new();
+        if let Ok(cookies) = HeaderValue::from_bytes(
+            "name=Jos\u{e9}; connect.sid=s%3AWq8vJ3kZ2m1n.f76fYsHfYmRIPkMsnsE2A1M8EsklhBvNPeoNrmcmCak"
+                .as_bytes(),
+        ) {
+            foreign.append(header::COOKIE, cookies);
+        }
+        assert_eq!(
+            session_id(&foreign, "s3cr3t").as_deref(),
+            Some("Wq8vJ3kZ2m1n"),
+            "next to another app's cookie that isn't ASCII"
+        );
 
         let mut unsigned = HeaderMap::new();
         unsigned.append(

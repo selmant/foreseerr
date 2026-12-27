@@ -10,9 +10,9 @@ use serde_json::{Map, Value};
 use super::authcommon::{
     assign, authorization, avatar_check, avatar_url, base64, client_ip, client_version,
     current_type, default_permissions, error_body, finish, hidden_columns, hostname_of, js_int,
-    js_length, media_server_type, prop, settings_hostname, signed_in, start_jobs, update_user,
-    user_count, CallError, Entity, Jellyfin, Native, NewUser, Step, EMBY, JELLYFIN, NOT_CONFIGURED,
-    USER_EMBY, USER_JELLYFIN,
+    js_length, log_refused_sign_in, media_server_type, prop, settings_hostname, signed_in,
+    start_jobs, update_user, user_count, CallError, Entity, Jellyfin, Native, NewUser, Step, EMBY,
+    JELLYFIN, NOT_CONFIGURED, USER_EMBY, USER_JELLYFIN,
 };
 use super::{Outcome, Ready, Table, ADMIN};
 use crate::db::Bind;
@@ -64,7 +64,20 @@ fn caught(ctx: &Ready<'_>, error: Option<ApiError>, why: &str) -> Outcome {
                 INVALID_URL | CONNECTION_ERROR | INVALID_CREDENTIALS | NOT_ADMIN | NO_ADMIN_USER
             ) =>
         {
-            tracing::warn!("Jellyfin sign-in failed: {} ({why})", e.code);
+            let how = match e.code {
+                INVALID_CREDENTIALS => Some("from user with incorrect Jellyfin credentials"),
+                NOT_ADMIN => Some("from user without admin permissions"),
+                NO_ADMIN_USER => {
+                    Some("from user without admin permissions and no admin user exists")
+                }
+                _ => None,
+            };
+            if let Some(how) = how {
+                let username = ctx.body.as_ref().and_then(|b| b.get("username"));
+                log_refused_sign_in(ctx, how, username.and_then(Value::as_str).unwrap_or(""));
+            } else {
+                tracing::warn!("Jellyfin sign-in failed: {} ({why})", e.code);
+            }
             ctx.error(e.status, e.code)
         }
         Some(_) | None => {
@@ -384,8 +397,10 @@ impl Flow<'_, '_> {
         } else if let Some((id, entity)) = user {
             self.refresh(id, entity).await?
         } else if !truthy(ctx.settings.get("/main/newPlexLogin")) {
-            tracing::warn!(
-                "Failed sign-in attempt by unimported Jellyfin user with access to the media server"
+            log_refused_sign_in(
+                ctx,
+                "by unimported Jellyfin user with access to the media server",
+                &self.account.name,
             );
             Err(ctx.error(403, "Access denied."))
         } else {
@@ -986,7 +1001,11 @@ async fn quick_user(
         return Ok(Ok(entity));
     }
     if !truthy(ctx.settings.get("/main/newPlexLogin")) {
-        tracing::warn!("Failed Quick Connect sign-in attempt by unimported Jellyfin user");
+        log_refused_sign_in(
+            ctx,
+            "through Quick Connect by unimported Jellyfin user",
+            name.as_deref().unwrap_or(""),
+        );
         return Ok(Err(ctx.error(403, "Access denied.")));
     }
     tracing::info!("Quick Connect sign-in from new Jellyfin user; creating new Foreseerr user");
@@ -1012,18 +1031,18 @@ async fn quick_user(
 }
 
 /// The Jellyfin half of `POST /auth/logout` (outside plugin mode): the
-/// user's device is deleted with the server's API key. Failures are only
-/// logged, as in Node.
+/// user's device is deleted with the server's API key, and with it the token
+/// that Jellyfin just revoked. Failures are only logged, as in Node.
 ///
 /// # Errors
 ///
-/// Fails when the user can't be read.
+/// Fails when the user can't be read or written.
 pub(super) async fn forget_device(ctx: &Ready<'_>, user_id: i64) -> Result<(), String> {
     let rows = ctx
         .state
         .db
         .rows(
-            r#"SELECT "jellyfinUserId", "jellyfinDeviceId" FROM "user" WHERE "id" = ?1"#,
+            r#"SELECT "jellyfinUserId", "jellyfinDeviceId", "jellyfinAuthToken" FROM "user" WHERE "id" = ?1"#,
             &[Bind::Int(user_id)],
         )
         .await
@@ -1039,23 +1058,35 @@ pub(super) async fn forget_device(ctx: &Ready<'_>, user_id: i64) -> Result<(), S
     };
     let api_key = ctx.settings.get("/jellyfin/apiKey").and_then(Value::as_str);
     let url = devices_url(&settings_hostname(ctx), device);
-    let sent = ctx
-        .state
-        .outbound
-        .delete(url)
-        .header("Accept", "application/json, text/plain, */*")
-        .header(
-            "Authorization",
-            authorization(
-                api_key,
-                Some("foreseerr"),
-                &client_version(ctx, current_type(ctx)),
+    let sent = crate::outbound::send(
+        ctx.state
+            .outbound
+            .delete(url)
+            .header("Accept", "application/json, text/plain, */*")
+            .header(
+                "Authorization",
+                authorization(
+                    api_key,
+                    Some("foreseerr"),
+                    &client_version(ctx, current_type(ctx)),
+                ),
             ),
-        )
-        .send()
-        .await;
+    )
+    .await;
     match sent {
-        Ok(res) if res.status().is_success() => {}
+        Ok(res) if res.status().is_success() => {
+            // Unless the user signed in again meanwhile.
+            if let Some(token) = text("jellyfinAuthToken") {
+                ctx.state
+                    .db
+                    .execute(
+                        r#"UPDATE "user" SET "jellyfinAuthToken" = NULL WHERE "id" = ?1 AND "jellyfinAuthToken" = ?2"#,
+                        &[Bind::Int(user_id), Bind::Text(token.to_owned())],
+                    )
+                    .await
+                    .map_err(|e| format!("database: {e:#}"))?;
+            }
+        }
         Ok(res) => tracing::error!("Failed to delete Jellyfin device: {}", res.status()),
         Err(e) => tracing::error!("Failed to delete Jellyfin device: {e:#}"),
     }
@@ -1137,5 +1168,54 @@ mod tests {
             "axios keeps some characters"
         );
         assert_eq!(base64("BOT_seerr_ann"), "Qk9UX3NlZXJyX2Fubg==", "device id");
+    }
+
+    fn wrong_password<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+        let error = ApiError {
+            status: 401,
+            code: INVALID_CREDENTIALS,
+        };
+        Box::pin(async move { caught(ctx, Some(error), "refused") })
+    }
+
+    fn unreachable_server<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+        let error = ApiError {
+            status: 502,
+            code: CONNECTION_ERROR,
+        };
+        Box::pin(async move { caught(ctx, Some(error), "refused") })
+    }
+
+    #[tokio::test]
+    async fn only_refused_passwords_count_for_fail2ban() -> anyhow::Result<()> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let scratch = crate::dbtx::scratch::sqlite("jellyfin-refused").await?;
+        let settings = serde_json::json!({});
+        let kit = crate::routes::testkit::Kit::new("jf-refused", scratch.db.clone(), settings)?;
+        let (layer, written) = crate::logfile::capture();
+        let _capturing =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let cases: [(crate::routes::Native, bool); 2] =
+            [(wrong_password, true), (unreachable_server, false)];
+        for (native, refused) in cases {
+            let body = serde_json::json!({"username": "eve", "password": "x"});
+            kit.call(
+                native,
+                (Method::POST, "/api/v1/auth/jellyfin"),
+                None,
+                Some(body),
+            )
+            .await?;
+            let lines: Vec<String> = written.try_iter().map(|(_, line, _)| line).collect();
+            assert_eq!(
+                lines.iter().any(|line| {
+                    line.contains("[warn][Auth]: Failed sign-in attempt")
+                        && line.contains(r#""ip":"192.0.2.7""#)
+                }),
+                refused,
+                "{lines:?}"
+            );
+        }
+        Ok(())
     }
 }

@@ -103,6 +103,12 @@ unmonitors the episode in Sonarr if the cleanup app left it monitored, so
 Sonarr doesn't download it again. To get an episode back, monitor it in
 Sonarr; Foreseerr leaves it alone after that.
 
+Foreseerr remembers how far you got, so the buffer stays where it was when the
+episodes you watched are deleted. To move it back, mark the episodes you
+watched last as unwatched in Jellyfin while it still has them; playing one
+again doesn't move it. To watch a show again whose files are gone, delete the
+Watch Ahead request and make a new one.
+
 In **Episodes**, choose a season and search by episode name or number. Select
 the first episode, then **Add More Episodes** to choose the end of a range, or
 **Include Future Episodes** to keep requesting new episodes from that point.

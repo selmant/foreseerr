@@ -540,6 +540,9 @@ async fn probe(
     }
 }
 
+/// What a connection that can't be tested says in place of an error.
+const NO_URL: &str = "Invalid URL";
+
 /// The owned servers as JSON objects and the connection tests to run.
 type Expanded = (Vec<Map<String, Value>>, Vec<Probe>);
 
@@ -550,9 +553,28 @@ struct Probe {
     url: String,
 }
 
+/// Note on a connection how its test went.
+fn set_result(connection: &mut Value, message: String) {
+    if let Some(conn) = connection.as_object_mut() {
+        let status = if message == "OK" { 200 } else { 500 };
+        conn.insert(String::from("status"), Value::from(status));
+        conn.insert(String::from("message"), Value::from(message));
+    }
+}
+
+/// An address as URLs and the saved hostname need it: IPv6 in brackets.
+fn url_host(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_owned()
+    }
+}
+
 /// The owned servers with their connections expanded as the route does
 /// (a `plex.direct` URI adds a copy aimed at its host; the original is
-/// tried over HTTP), and the tests to run.
+/// tried over HTTP), and the tests to run. A connection without a usable
+/// address is listed as failed: it must not hide the others.
 fn expand_servers(root: &Element, plex: &Value) -> Result<Expanded, String> {
     let mut devices = Vec::new();
     for device in root.children_named("Device") {
@@ -573,9 +595,14 @@ fn expand_servers(root: &Element, plex: &Value) -> Result<Expanded, String> {
         };
         let mut direct = Vec::new();
         for conn in connections.iter_mut() {
+            let bracketed = conn.get("address").and_then(Value::as_str).map(url_host);
+            if let (Some(address), Some(map)) = (bracketed, conn.as_object_mut()) {
+                map.insert(String::from("address"), Value::from(address));
+            }
             let uri = conn.get("uri").and_then(Value::as_str).unwrap_or("");
-            let url = reqwest::Url::parse(uri)
-                .map_err(|_| String::from("a connection URI new URL() may reject"))?;
+            let Ok(url) = reqwest::Url::parse(uri) else {
+                continue;
+            };
             let host = url.host_str().unwrap_or("").to_owned();
             if conn.get("address").and_then(Value::as_str) != Some(host.as_str()) {
                 let mut copy = conn.clone();
@@ -589,18 +616,16 @@ fn expand_servers(root: &Element, plex: &Value) -> Result<Expanded, String> {
             }
         }
         connections.extend(direct);
-        for (ci, conn) in connections.iter().enumerate() {
+        for (ci, conn) in connections.iter_mut().enumerate() {
             let address = conn
                 .get("address")
                 .and_then(Value::as_str)
-                .ok_or_else(|| String::from("a connection without an address"))?;
-            let port = conn
-                .get("port")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| String::from("a connection without a port"))?;
-            if address.contains(':') || address.is_empty() {
-                return Err(String::from("an address the URL can't hold as is"));
-            }
+                .filter(|a| !a.is_empty());
+            let port = conn.get("port").and_then(Value::as_i64);
+            let (Some(address), Some(port)) = (address, port) else {
+                set_result(conn, String::from(NO_URL));
+                continue;
+            };
             let mut settings = plex.clone();
             if let Some(map) = settings.as_object_mut() {
                 map.insert(String::from("ip"), Value::from(address));
@@ -674,12 +699,9 @@ fn plex_servers<'a>(ctx: &'a Ready<'a>) -> NativeFut<'a> {
                 .get_mut(p.device)
                 .and_then(|d| d.get_mut("connection"))
                 .and_then(Value::as_array_mut)
-                .and_then(|c| c.get_mut(p.connection))
-                .and_then(Value::as_object_mut);
+                .and_then(|c| c.get_mut(p.connection));
             if let Some(conn) = conn {
-                let status = if message == "OK" { 200 } else { 500 };
-                conn.insert(String::from("status"), Value::from(status));
-                conn.insert(String::from("message"), Value::from(message));
+                set_result(conn, message);
             }
         }
         let body: Vec<Value> = servers.into_iter().map(Value::Object).collect();
@@ -949,6 +971,57 @@ mod tests {
                 "https://10-0-0-2.abc.plex.direct:32400/"
             ],
             "original over http, plex.direct copy over https"
+        );
+    }
+
+    #[test]
+    fn one_unusable_connection_does_not_hide_the_servers() {
+        let xml = r#"<MediaContainer><Device name="S" provides="server" owned="1" createdAt="1">
+            <Connection protocol="http" address="2001:db8::10" port="32400" uri="http://[2001:db8::10]:32400" local="0"/>
+            <Connection protocol="http" address="" port="32400" uri="" local="0"/>
+            <Connection protocol="http" address="10.0.0.3" uri="http://10.0.0.3" local="1"/>
+            <Connection protocol="http" address="10.0.0.2" port="32400" uri="http://10.0.0.2:32400" local="1"/>
+        </Device></MediaContainer>"#;
+        let root = plexxml::parse(xml);
+        let expanded = root
+            .as_ref()
+            .map(|r| expand_servers(r, &json!({"ip": "x", "port": 1})));
+        let (servers, probes) = match expanded {
+            Some(Ok(expanded)) => expanded,
+            _ => (Vec::new(), Vec::new()),
+        };
+        let urls: Vec<&str> = probes.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec!["http://[2001:db8::10]:32400/", "http://10.0.0.2:32400/"],
+            "what can be tested is"
+        );
+        let connections = servers
+            .first()
+            .and_then(|s| s.get("connection"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let of = |key: &str| -> Vec<Value> {
+            connections
+                .iter()
+                .map(|c| c.get(key).cloned().unwrap_or(Value::Null))
+                .collect()
+        };
+        assert_eq!(
+            of("address"),
+            vec![
+                json!("[2001:db8::10]"),
+                json!(""),
+                json!("10.0.0.3"),
+                json!("10.0.0.2")
+            ],
+            "an address to save as it is"
+        );
+        assert_eq!(
+            of("status"),
+            vec![Value::Null, json!(500), json!(500), Value::Null],
+            "the others are marked as failed"
         );
     }
 }

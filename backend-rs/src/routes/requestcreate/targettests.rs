@@ -386,6 +386,114 @@ async fn a_deleted_server_is_no_target_any_more() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The answer to a request while server 1 is deleted before it gets the lock.
+async fn post_while_deleted(
+    (scratch, kit): &(scratch::Scratch, Kit),
+    user: (i64, i64),
+    body: Value,
+) -> anyhow::Result<(u16, Value)> {
+    let held = REQUEST_LOCK.lock().await;
+    let delete = async {
+        // Time to look the title up and wait for the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let left = json!([{"id": 0, "isDefault": true, "is4k": false}]);
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(doc) = doc.as_object_mut() {
+                    doc.insert(String::from("radarr"), left);
+                }
+            })
+            .await?;
+        serviceslot::retire(&scratch.db, "movie", 1).await?;
+        drop(held);
+        anyhow::Ok(())
+    };
+    let (answer, deleted) = tokio::join!(post(kit, user, body), delete);
+    deleted?;
+    answer
+}
+
+#[tokio::test]
+async fn a_server_deleted_before_the_lock_gets_no_request() -> anyhow::Result<()> {
+    let install = routed("targets-lock").await?;
+    let named = json!({"mediaType": "movie", "mediaId": NEW_MOVIE, "isServiceRequest": true, "serverId": 1});
+    let (status, answer) = post_while_deleted(&install, ADVANCED, named).await?;
+    assert_eq!(status, 400, "asked for by name: {answer}");
+    assert!(made(&install.0.db).await?.is_empty(), "nothing is left");
+
+    let install = routed("targets-lock-routed").await?;
+    let (status, answer) = post_while_deleted(&install, BOTH, movie(NEW_MOVIE)).await?;
+    assert_eq!(status, 201, "{answer}");
+    let left = made(&install.0.db).await?;
+    assert_eq!(left, ["1 standard"], "the target that is left");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hanging_server_holds_up_only_its_own_press() -> anyhow::Result<()> {
+    let (scratch, _) = routed("targets-hanging").await?;
+    let db = &scratch.db;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mut servers = servers();
+    for at in ["/radarr/0", "/radarr/1"] {
+        if let Some(server) = servers.pointer_mut(at) {
+            let own =
+                json!({"hostname": "127.0.0.1", "port": port, "apiKey": "k", "tagRequests": true});
+            crate::settings::merge(server, own);
+        }
+    }
+    let kit = Kit::new("targets-hanging-now", db.clone(), servers.clone())?;
+    kit.state
+        .settings
+        .update(|doc| crate::settings::merge(doc, servers))
+        .await?;
+    // Approved at once, so both copies are sent.
+    scratch::run(
+        db,
+        &[r#"UPDATE "user" SET "permissions" = 160 WHERE "id" = 5"#],
+    )
+    .await?;
+    let slow = post(&kit, (5, REQUEST | AUTO_APPROVE), movie(NEW_MOVIE));
+    tokio::pin!(slow);
+    let _connection = tokio::select! {
+        answer = &mut slow => anyhow::bail!("answered without its servers: {answer:?}"),
+        connection = listener.accept() => connection?,
+    };
+    let quick = post(&kit, DUB, movie(MOVIE));
+    let wait = std::time::Duration::from_secs(20);
+    let (status, answer) = tokio::time::timeout(wait, quick).await??;
+    assert_eq!(status, 201, "another dub is asked for meanwhile: {answer}");
+    assert_eq!(
+        made(db).await?,
+        ["1 standard+", "2 server 1+", "3 server 1"],
+        "the slow press is saved whole"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_series_picked_for_a_dub_is_kept() -> anyhow::Result<()> {
+    let (scratch, kit) = routed("targets-tvdb").await?;
+    let db = &scratch.db;
+    let before = default_rows(db).await?;
+    let body = json!({"mediaType": "tv", "mediaId": SHOW, "tvdbId": 9_200_103, "seasons": [3]});
+    let (status, answer) = post(&kit, DUB, body).await?;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(made(db).await?, ["1 server 1 [3]"], "the dub alone");
+    // Sonarr is sent the request by it, whichever copy it is for.
+    let kept = r#"SELECT COALESCE("tvdbId", 0) FROM "media" WHERE "tmdbId" = 9200003"#;
+    assert_eq!(ints(db, kept).await?, [9_200_103], "on the title");
+    scratch::run(
+        db,
+        &[r#"UPDATE "media" SET "tvdbId" = NULL, "updatedAt" = '2020-01-01 00:00:00' WHERE "tmdbId" = 9200003"#],
+    )
+    .await?;
+    assert_eq!(default_rows(db).await?, before, "and nothing else");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_watchlist_follows_the_same_rule_once() -> anyhow::Result<()> {
     let (scratch, kit) = routed("targets-auto").await?;

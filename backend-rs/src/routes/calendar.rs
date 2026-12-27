@@ -2,10 +2,8 @@
 //! `server/lib/releases/relevance.ts`): release occurrences in a range,
 //! with request relevance, watch links and TMDB posters.
 //!
-//! The `OpenAPI` validator coerces `serverId`, `is4k`, `includeEpisodes`
-//! and `includeUnmonitored` to numbers and booleans before the route reads
-//! them, and the route only reads strings, so those filters never apply
-//! (and the administrator-only 403 never fires); this port does the same.
+//! Node never applied `serverId`, `is4k`, `includeEpisodes` and
+//! `includeUnmonitored` (see [`super::calendarquery`]); they work here.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,9 +14,10 @@ use anyhow::{Context, Result};
 use axum::http::Method;
 use serde_json::{Map, Value};
 
+use super::calendarquery::{wall_clock, Narrow, ADMIN_ONLY};
 use super::{Outcome, Ready, Table, ADMIN};
 use crate::clock::{days_from_civil, Utc};
-use crate::db::{sqlite_datetime_to_iso, Bind, Db, MediaRow};
+use crate::db::{stored_date, Bind, Db, MediaRow};
 use crate::settings::public::truthy;
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -39,6 +38,9 @@ const POSTER_CONCURRENCY: usize = 8;
 struct Filters {
     start: i64,
     end: i64,
+    /// The range for all-day entries (see [`wall_clock`]).
+    days: (i64, i64),
+    narrow: Narrow,
     all: bool,
     media_type: Option<String>,
     source: Option<String>,
@@ -66,6 +68,8 @@ fn parse_query_with(raw: &str, ctx_validated: bool) -> Result<Parsed, String> {
     let mut filters = Filters {
         start: 0,
         end: 0,
+        days: (0, 0),
+        narrow: Narrow::default(),
         all: false,
         media_type: None,
         source: None,
@@ -87,21 +91,31 @@ fn parse_query_with(raw: &str, ctx_validated: bool) -> Result<Parsed, String> {
             }
         };
         match key {
-            "start" => start = Some(parse_instant(&value).ok_or("an unported start")?),
-            "end" => end = Some(parse_instant(&value).ok_or("an unported end")?),
+            "start" => {
+                start = Some(parse_instant(&value).ok_or("an unported start")?);
+                filters.days.0 = wall_clock(&value).ok_or("an unported start")?;
+            }
+            "end" => {
+                end = Some(parse_instant(&value).ok_or("an unported end")?);
+                filters.days.1 = wall_clock(&value).ok_or("an unported end")?;
+            }
             "scope" => filters.all = one_of(&["mine", "all"])? == "all",
             "mediaType" => filters.media_type = Some(one_of(&["movie", "tv"])?),
             "source" => filters.source = Some(one_of(&["sonarr", "radarr"])?),
-            // The validator holds it as a number (`Infinity` included), which
-            // `readSingle` ignores; a value it rejects never gets here.
-            "serverId" if ctx_validated => {}
+            // The validator holds it as a number (`Infinity` included), and a
+            // value it rejects never gets here. No server has the id -1.
             "serverId" => {
-                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                if !ctx_validated && !value.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(String::from("serverId isn't a plain integer"));
                 }
+                filters.narrow.server_id = Some(value.parse().unwrap_or(-1));
             }
-            "is4k" | "includeEpisodes" | "includeUnmonitored" => {
-                one_of(&["true", "false"])?;
+            "is4k" => filters.narrow.is4k = Some(one_of(&["true", "false"])? == "true"),
+            "includeEpisodes" => {
+                filters.narrow.premieres_only = one_of(&["true", "false"])? == "false";
+            }
+            "includeUnmonitored" => {
+                filters.narrow.unmonitored = one_of(&["true", "false"])? == "true";
             }
             _ => return Err(format!("{key} is unknown to the validator")),
         }
@@ -263,16 +277,12 @@ fn flag(v: Option<&Value>) -> bool {
 }
 
 /// A date column as `toISOString` prints the hydrated `Date`.
-fn date_iso(db: &Db, v: Option<&Value>) -> Result<Option<String>> {
-    let Some(text) = v.and_then(Value::as_str) else {
-        return Ok(None);
-    };
+fn date_iso(db: &Db, v: Option<&Value>) -> Option<String> {
+    let text = v.and_then(Value::as_str)?;
     if db.is_postgres() {
-        return Ok(Some(text.to_owned()));
+        return Some(text.to_owned());
     }
-    sqlite_datetime_to_iso(text)
-        .map(Some)
-        .with_context(|| format!("{text:?} is not a datetime TypeORM wrote"))
+    stored_date("a calendar date", text)
 }
 
 /// A date column in the select list: ISO already on Postgres, as stored
@@ -288,6 +298,8 @@ fn date_select(db: &Db, alias: &str, column: &str) -> String {
 
 /// `findCalendarOccurrences` with the filters that apply.
 async fn occurrences(db: &Db, filters: &Filters) -> Result<Vec<Occurrence>> {
+    use crate::jobs::syncutil::{date_bind, date_ph};
+
     let columns = [
         "id",
         "source",
@@ -316,35 +328,39 @@ async fn occurrences(db: &Db, filters: &Filters) -> Result<Vec<Occurrence>> {
     ])
     .collect::<Vec<_>>()
     .join(", ");
-    let (bound, binds_range) = if db.is_postgres() {
-        (
-            ("CAST(?1 AS timestamptz)", "CAST(?2 AS timestamptz)"),
-            [
-                Utc::from_unix_millis(filters.start).iso_string(),
-                Utc::from_unix_millis(filters.end).iso_string(),
-            ],
-        )
-    } else {
-        (
-            ("?1", "?2"),
-            [
-                Utc::from_unix_millis(filters.start).typeorm_string(),
-                Utc::from_unix_millis(filters.end).typeorm_string(),
-            ],
-        )
-    };
-    let [start, end] = binds_range;
-    let mut binds = vec![Bind::Text(start), Bind::Text(end), Bind::Bool(true)];
+    let pg = db.is_postgres();
+    let mut binds = vec![
+        date_bind(pg, filters.start),
+        date_bind(pg, filters.end),
+        Bind::Bool(true),
+        date_bind(pg, filters.days.0),
+        date_bind(pg, filters.days.1),
+    ];
+    // Radarr entries are all-day, also those stored before the sync said so.
+    let all_day = r#"("occurrence"."allDay" = ?3 OR "occurrence"."source" = 'radarr')"#;
     let mut sql = format!(
-        r#"SELECT {columns} FROM "release_occurrence" "occurrence" WHERE ("occurrence"."startsAt" >= {} AND "occurrence"."startsAt" < {}) AND ("occurrence"."missingSince" IS NULL) AND ("occurrence"."monitored" = ?3)"#,
-        bound.0, bound.1
+        r#"SELECT {columns} FROM "release_occurrence" "occurrence" WHERE ((NOT {all_day} AND "occurrence"."startsAt" >= {} AND "occurrence"."startsAt" < {}) OR ({all_day} AND "occurrence"."startsAt" >= {} AND "occurrence"."startsAt" < {})) AND ("occurrence"."missingSince" IS NULL)"#,
+        date_ph(pg, 1),
+        date_ph(pg, 2),
+        date_ph(pg, 4),
+        date_ph(pg, 5)
     );
+    if !filters.narrow.unmonitored {
+        sql.push_str(r#" AND ("occurrence"."monitored" = ?3)"#);
+    }
+    if filters.narrow.premieres_only {
+        sql.push_str(
+            r#" AND ("occurrence"."mediaType" = 'movie' OR "occurrence"."episodeNumber" = 1)"#,
+        );
+    }
     for (column, value) in [
-        ("mediaType", &filters.media_type),
-        ("source", &filters.source),
+        ("mediaType", filters.media_type.clone().map(Bind::Text)),
+        ("source", filters.source.clone().map(Bind::Text)),
+        ("sourceServerId", filters.narrow.server_id.map(Bind::Int)),
+        ("is4k", filters.narrow.is4k.map(Bind::Bool)),
     ] {
         if let Some(value) = value {
-            binds.push(Bind::Text(value.clone()));
+            binds.push(value);
             sql.push_str(r#" AND ("occurrence".""#);
             sql.push_str(column);
             sql.push_str(r#"" = ?"#);
@@ -365,8 +381,8 @@ fn occurrence(db: &Db, row: &Map<String, Value>) -> Result<Occurrence> {
             .map(str::to_owned)
             .with_context(|| format!("release_occurrence.{k} is not text"))
     };
-    let starts_at = date_iso(db, row.get("startsAt"))?.context("no startsAt")?;
-    let first_seen = date_iso(db, row.get("firstSeenAt"))?.context("no firstSeenAt")?;
+    let starts_at = date_iso(db, row.get("startsAt")).context("no startsAt")?;
+    let first_seen = date_iso(db, row.get("firstSeenAt")).context("no firstSeenAt")?;
     Ok(Occurrence {
         id: int("id").context("no id")?,
         source: text("source")?,
@@ -384,7 +400,8 @@ fn occurrence(db: &Db, row: &Map<String, Value>) -> Result<Occurrence> {
         first_seen_ms: crate::clock::parse_date_millis(&first_seen)
             .context("an unreadable firstSeenAt")?,
         starts_at,
-        all_day: flag(row.get("allDay")),
+        all_day: flag(row.get("allDay"))
+            || row.get("source").and_then(Value::as_str) == Some("radarr"),
         monitored: Value::Bool(flag(row.get("monitored"))),
         has_file: Value::Bool(flag(row.get("hasFile"))),
         is4k: flag(row.get("is4k")),
@@ -469,7 +486,7 @@ async fn latest_changes(db: &Db, ids: &[i64]) -> Result<HashMap<i64, Change>> {
         out.insert(
             id,
             Change {
-                old_starts_at: date_iso(db, row.get("oldStartsAt"))?,
+                old_starts_at: date_iso(db, row.get("oldStartsAt")),
                 kind: row.get("changeKind").cloned().unwrap_or(Value::Null),
             },
         );
@@ -733,6 +750,8 @@ fn calendar<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 super::calendarquery::Parsed::Query(q) => Filters {
                     start: q.start,
                     end: q.end,
+                    days: q.days,
+                    narrow: q.narrow,
                     all: q.all,
                     media_type: q.media_type,
                     source: q.source,
@@ -746,6 +765,9 @@ fn calendar<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             }
         } else {
             match parse_query_with(ctx.req.uri.query().unwrap_or(""), ctx.judged().is_some()) {
+                Ok(Parsed::Filters(filters)) if !admin && filters.narrow.admin_only() => {
+                    return ctx.error(403, ADMIN_ONLY)
+                }
                 Ok(Parsed::Filters(filters)) => filters,
                 Ok(Parsed::Reject(message)) => return ctx.error(400, message),
                 Err(why) => return Outcome::forward(why),
@@ -983,11 +1005,20 @@ mod tests {
             Ok(Parsed::Filters(Filters {
                 start: parse_instant("2026-08-01").unwrap_or(0),
                 end: parse_instant("2026-09-01").unwrap_or(0),
+                days: (
+                    parse_instant("2026-08-01").unwrap_or(0),
+                    parse_instant("2026-09-01").unwrap_or(0),
+                ),
+                narrow: Narrow {
+                    server_id: Some(3),
+                    is4k: Some(true),
+                    ..Narrow::default()
+                },
                 all: true,
                 media_type: Some(String::from("tv")),
                 source: None,
             })),
-            "coerced filters are ignored"
+            "every filter"
         );
         assert_eq!(
             parse_query("start=2026-09-01&end=2026-09-01"),
@@ -1014,6 +1045,165 @@ mod tests {
             parse_query("start=2026-08-01T00%3A00%3A00Z&end=2026-09-01").is_ok(),
             "encoded colon"
         );
+    }
+
+    /// The titles and start of each entry, as `user` gets them.
+    async fn listed(
+        kit: &crate::routes::testkit::Kit,
+        query: &str,
+        user: (i64, i64),
+    ) -> Result<(u16, Vec<(String, String, bool)>)> {
+        let uri = format!("/api/v1/calendar?scope=all&{query}");
+        let (status, body) = kit
+            .call(calendar, (Method::GET, &uri), Some(user), None)
+            .await?;
+        let entries = body
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let text = |key: &str| {
+                    let value = item.get(key).and_then(Value::as_str);
+                    value.unwrap_or_default().to_owned()
+                };
+                let all_day = item.get("allDay") == Some(&Value::Bool(true));
+                (text("title"), text("startsAt"), all_day)
+            })
+            .collect();
+        Ok((status, entries))
+    }
+
+    /// `(source, server, title, episode, startsAt, monitored, is4k)` rows.
+    async fn stored(
+        tag: &str,
+        rows: &[(&str, i64, &str, i64, &str, i64, i64)],
+    ) -> Result<(crate::dbtx::scratch::Scratch, crate::routes::testkit::Kit)> {
+        let scratch = crate::dbtx::scratch::sqlite(tag).await?;
+        for (item, (source, server, title, episode, at, monitored, is4k)) in rows.iter().enumerate()
+        {
+            let (media_type, date_type) = if *source == "radarr" {
+                ("movie", "digital")
+            } else {
+                ("tv", "air")
+            };
+            let sql = format!(
+                r#"INSERT INTO "release_occurrence" ("source", "sourceServerId", "sourceItemId", "mediaType", "title", "seasonNumber", "episodeNumber", "dateType", "startsAt", "allDay", "monitored", "is4k", "firstSeenAt", "lastSeenAt") VALUES ('{source}', {server}, {item}, '{media_type}', '{title}', 1, {episode}, '{date_type}', '{at}', 0, {monitored}, {is4k}, '2026-01-01 00:00:00.000', '2026-01-01 00:00:00.000')"#
+            );
+            crate::dbtx::scratch::run(&scratch.db, &[&sql]).await?;
+        }
+        let kit = crate::routes::testkit::Kit::new(tag, scratch.db.clone(), serde_json::json!({}))?;
+        Ok((scratch, kit))
+    }
+
+    #[tokio::test]
+    async fn filters_narrow_the_list() -> Result<()> {
+        let midnight = "2026-08-02 00:00:00.000";
+        let (_scratch, kit) = stored(
+            "calendar-filters",
+            &[
+                ("radarr", 0, "HD movie", 0, midnight, 1, 0),
+                ("radarr", 1, "4K movie", 0, midnight, 1, 1),
+                ("sonarr", 0, "Premiere", 1, midnight, 1, 0),
+                ("sonarr", 0, "Episode", 2, midnight, 1, 0),
+                ("sonarr", 0, "Unmonitored", 1, midnight, 0, 0),
+            ],
+        )
+        .await?;
+        let range = "start=2026-08-01&end=2026-08-05";
+        for (filter, wanted) in [
+            ("", vec!["HD movie", "4K movie", "Premiere", "Episode"]),
+            ("&is4k=true", vec!["4K movie"]),
+            ("&is4k=false", vec!["HD movie", "Premiere", "Episode"]),
+            ("&serverId=0", vec!["HD movie", "Premiere", "Episode"]),
+            ("&serverId=1", vec!["4K movie"]),
+            (
+                "&includeEpisodes=false",
+                vec!["HD movie", "4K movie", "Premiere"],
+            ),
+            (
+                "&includeUnmonitored=true&source=sonarr",
+                vec!["Premiere", "Episode", "Unmonitored"],
+            ),
+        ] {
+            let (status, entries) = listed(&kit, &format!("{range}{filter}"), (1, ADMIN)).await?;
+            let titles: Vec<&str> = entries.iter().map(|(title, _, _)| title.as_str()).collect();
+            assert_eq!((status, titles), (200, wanted), "{filter:?}");
+        }
+        for filter in ["&serverId=0", "&includeUnmonitored=true"] {
+            let (status, _) = listed(&kit, &format!("{range}{filter}"), (2, 0)).await?;
+            assert_eq!(status, 403, "{filter} is for administrators");
+        }
+        Ok(())
+    }
+
+    /// Movies stored as timed instants, as every version so far did, are
+    /// listed on their day in every time zone, and episodes by the moment.
+    #[tokio::test]
+    async fn local_days_hold_movies_and_the_first_hours() -> Result<()> {
+        let (_scratch, kit) = stored(
+            "calendar-days",
+            &[
+                (
+                    "radarr",
+                    0,
+                    "Day before",
+                    0,
+                    "2026-07-31 00:00:00.000",
+                    1,
+                    0,
+                ),
+                (
+                    "sonarr",
+                    0,
+                    "Early in Tokyo",
+                    2,
+                    "2026-07-31 15:30:00.000",
+                    1,
+                    0,
+                ),
+                ("radarr", 0, "Movie", 0, "2026-08-01 00:00:00.000", 1, 0),
+                (
+                    "sonarr",
+                    0,
+                    "Late in New York",
+                    2,
+                    "2026-08-02 03:30:00.000",
+                    1,
+                    0,
+                ),
+                ("radarr", 0, "Day after", 0, "2026-08-02 00:00:00.000", 1, 0),
+            ],
+        )
+        .await?;
+        let movie = (String::from("Movie"), String::from("2026-08-01"), true);
+        let episode = |title: &str, at: &str| (title.to_owned(), at.to_owned(), false);
+        for (zone, wanted) in [
+            (
+                "%2B09:00",
+                vec![
+                    episode("Early in Tokyo", "2026-07-31T15:30:00.000Z"),
+                    movie.clone(),
+                ],
+            ),
+            (
+                "-04:00",
+                vec![
+                    movie.clone(),
+                    episode("Late in New York", "2026-08-02T03:30:00.000Z"),
+                ],
+            ),
+            ("Z", vec![movie]),
+        ] {
+            let query = format!("start=2026-08-01T00:00:00{zone}&end=2026-08-02T00:00:00{zone}")
+                .replace(':', "%3A");
+            assert_eq!(
+                listed(&kit, &query, (1, ADMIN)).await?,
+                (200, wanted),
+                "{zone}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

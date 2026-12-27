@@ -42,12 +42,18 @@ interface DiscoverResult<T, S> {
 }
 
 const extraEncodes: [RegExp, string][] = [
+  [/'/g, '%27'],
   [/\(/g, '%28'],
   [/\)/g, '%29'],
   [/!/g, '%21'],
   [/\*/g, '%2A'],
 ];
 
+/**
+ * Encode text for a query value. The API refuses a value with any reserved
+ * character in it, including those `encodeURIComponent` keeps and the `+`,
+ * `:`, `,` and `$` axios `params` writes, so typed text goes through here.
+ */
 export const encodeURIExtraParams = (string: string): string => {
   let finalString = encodeURIComponent(string);
 

@@ -9,9 +9,10 @@
 //! one object: a nested save (marking a request `FAILED` or `COMPLETED`)
 //! changes what the outer steps and the route's answer see.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -24,6 +25,7 @@ use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
 use crate::media::js_string;
 use crate::notify::{self, Kind, Payload, Person, RequestInfo};
+use crate::routes::requestcreate::REQUEST_LOCK;
 use crate::serviceslot::{self, ServiceStatusRow, Slot};
 use crate::settings::public::truthy;
 use crate::settings::Settings;
@@ -46,6 +48,7 @@ const M_PENDING: i64 = 2;
 const M_PROCESSING: i64 = 3;
 const M_PARTIAL: i64 = 4;
 const M_AVAILABLE: i64 = 5;
+const M_BLOCKLISTED: i64 = 6;
 const M_DELETED: i64 = 7;
 
 type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -57,6 +60,46 @@ pub struct Lc {
     pub state: Arc<AppState>,
     /// settings.json.
     pub settings: Arc<Settings>,
+}
+
+/// Which selection of an ongoing request counts while Sonarr is slow: it
+/// can be replaced, under the same id, before the earlier one is sent.
+#[derive(Debug, Default)]
+pub struct Sends(Mutex<HashMap<i64, Sending>>);
+
+#[derive(Debug, Default)]
+struct Sending {
+    /// How often the request was replaced since the start.
+    replaced: u64,
+    /// Held during an add, so that the newest selection is sent last.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Sends {
+    fn replaced(&self, request_id: i64) -> u64 {
+        crate::sync::lock(&self.0)
+            .get(&request_id)
+            .map_or(0, |s| s.replaced)
+    }
+
+    fn turn(&self, request_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            &crate::sync::lock(&self.0)
+                .entry(request_id)
+                .or_default()
+                .turn,
+        )
+    }
+
+    /// The request was replaced and the new selection is about to be sent:
+    /// copies loaded before no longer speak for it. Called under
+    /// [`REQUEST_LOCK`], once the replacement is committed.
+    pub fn supersede(&self, request_id: i64) {
+        crate::sync::lock(&self.0)
+            .entry(request_id)
+            .or_default()
+            .replaced += 1;
+    }
 }
 
 /// A user relation as loaded.
@@ -73,6 +116,8 @@ pub struct Entity {
     pub requested_by: Option<UserRel>,
     /// `modifiedBy`.
     pub modified_by: Option<UserRel>,
+    /// How often the request had been replaced when this was loaded.
+    pub replaced: u64,
 }
 
 impl Entity {
@@ -130,6 +175,7 @@ impl Lc {
     /// Fails on database errors.
     pub async fn load(&self, id: i64) -> Result<Option<Entity>> {
         let db = &self.state.db;
+        let replaced = self.state.sends.replaced(id);
         let Some(row) = db.request_by_id(id).await? else {
             return Ok(None);
         };
@@ -150,7 +196,14 @@ impl Lc {
             media,
             requested_by,
             modified_by,
+            replaced,
         }))
+    }
+
+    /// Whether a newer selection took over the request since `e` was
+    /// loaded.
+    fn superseded(&self, e: &Entity) -> bool {
+        self.state.sends.replaced(e.row.id) != e.replaced
     }
 
     fn main_locale(&self) -> String {
@@ -173,22 +226,53 @@ impl Lc {
     /// written or none, and one notification tells about them.
     pub fn save_all<'a>(&'a self, group: &'a mut [Entity]) -> Boxed<'a, Result<()>> {
         Box::pin(async move {
-            let changed = write_requests(&self.state.db, group, true).await?;
-            let mut updated: Vec<&mut Entity> = group
-                .iter_mut()
-                .zip(changed)
-                .filter_map(|(e, changed)| changed.then_some(e))
-                .collect();
-            self.notify_approved_or_declined(&as_shared(&updated), false);
-            for e in &mut updated {
-                self.carry_out(e).await;
-            }
+            let changed = self.write_all(group).await?;
+            self.after_updates(group, &changed).await;
             Ok(())
         })
     }
 
+    /// The writes of [`Self::save_all`]; which of the request rows changed,
+    /// for [`Self::after_updates`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on database errors, with nothing written.
+    pub async fn write_all(&self, group: &mut [Entity]) -> Result<Vec<bool>> {
+        write_requests(&self.state.db, group, true).await
+    }
+
+    /// The hooks of [`Self::save_all`], for the requests that `changed`.
+    pub async fn after_updates(&self, group: &mut [Entity], changed: &[bool]) {
+        let mut updated: Vec<&mut Entity> = group
+            .iter_mut()
+            .zip(changed)
+            .filter_map(|(e, changed)| changed.then_some(e))
+            .collect();
+        self.notify_approved_or_declined(&as_shared(&updated), false);
+        for e in &mut updated {
+            self.carry_out(e).await;
+        }
+    }
+
+    /// [`Self::save`] unless the request was replaced meanwhile; whether it
+    /// still was this one.
+    async fn save_unless_superseded(&self, e: &mut Entity) -> Result<bool> {
+        // A replacement holds the lock from reading the request to its commit.
+        let guard = REQUEST_LOCK.lock().await;
+        if self.superseded(e) {
+            return Ok(false);
+        }
+        let changed = self.write(e, true).await?;
+        drop(guard);
+        if changed {
+            self.after_update(e).await;
+        }
+        Ok(true)
+    }
+
     /// The writes of a save ([`write_requests`]); whether the request row
-    /// changed.
+    /// changed, for [`Self::after_update`].
     async fn write(&self, e: &mut Entity, with_row: bool) -> Result<bool> {
         let changed = write_requests(&self.state.db, std::slice::from_mut(e), with_row).await?;
         Ok(changed.contains(&true))
@@ -587,43 +671,27 @@ impl Lc {
     }
 
     /// The TVDB id of a show TMDB has none for, from the request's Sonarr:
-    /// its `tmdb:` lookup, trusting only a series with the same TMDB id.
-    async fn tvdb_from_sonarr(&self, e: &Entity, tmdb_id: i64) -> Option<i64> {
-        let (server, _) = self.pick_server("/sonarr", e)?;
+    /// its `tmdb:` lookup, trusting only a series with the same TMDB id. A
+    /// failed lookup is an error, not a show without an id.
+    async fn tvdb_from_sonarr(&self, e: &Entity, tmdb_id: i64) -> Result<Option<i64>> {
+        let Some((server, _)) = self.pick_server("/sonarr", e) else {
+            return Ok(None);
+        };
         let arr = Arr {
             client: &self.state.servarr,
             server: &server,
             timeout: crate::servarr::api_timeout(&self.settings),
         };
-        match crate::sonarrmeta::series_by_tmdb(&arr, tmdb_id).await {
-            Ok(found) => {
-                let found = crate::sonarrmeta::first_tvdb_id(&found);
-                if let Some(id) = found {
-                    tracing::info!(
-                        "TMDB has no TVDB ID for TMDB {tmdb_id}; Sonarr's lookup found TVDB {id}"
-                    );
-                }
-                found
-            }
-            Err(err) => {
-                tracing::warn!("Sonarr's tmdb:{tmdb_id} lookup failed: {err:#}");
-                None
-            }
+        let found = crate::sonarrmeta::series_by_tmdb(&arr, tmdb_id)
+            .await
+            .with_context(|| format!("Sonarr's tmdb:{tmdb_id} lookup failed"))?;
+        let found = crate::sonarrmeta::first_tvdb_id(&found);
+        if let Some(id) = found {
+            tracing::info!(
+                "TMDB has no TVDB ID for TMDB {tmdb_id}; Sonarr's lookup found TVDB {id}"
+            );
         }
-    }
-
-    /// Whether deleting the media row for the sake of `request` could take
-    /// something of a labelled server with it: its copy or its requests.
-    async fn beside_labelled(&self, request: &RequestRow, media: &MediaRow) -> Result<bool> {
-        if matches!(request.slot(), Slot::Service(_)) {
-            return Ok(true);
-        }
-        let servers = serviceslot::servers_in(self.settings.data(), "/sonarr");
-        if !servers.iter().any(serviceslot::opted_in) {
-            return Ok(false);
-        }
-        let requests = self.state.db.requests_of_media(media.id).await?;
-        Ok(!media.services.is_empty() || requests.iter().any(|r| r.is_service_request))
+        Ok(found)
     }
 
     /// Keeps a TVDB id Sonarr's lookup found on the media row, as the Sonarr
@@ -747,8 +815,9 @@ impl Lc {
         );
         if e.row.status != FAILED {
             e.row.status = FAILED;
-            self.save(e).await?;
-            self.send_request_notification(e, media, Kind::MediaFailed);
+            if self.save_unless_superseded(e).await? {
+                self.send_request_notification(e, media, Kind::MediaFailed);
+            }
         }
         Ok(false)
     }
@@ -938,30 +1007,42 @@ impl Lc {
                 Ok(completed) => return Ok(completed),
                 Err(err) => err,
             };
+            if self.superseded(e) {
+                log_superseded(e, Some(&err));
+                return Ok(false);
+            }
             tracing::warn!("Failed to send series request to Sonarr due to connection or configuration error, marking status as FAILED: {err:#}");
             let media = match e.row.media_id {
                 Some(id) => self.state.db.media_by_ids(&[id], true).await?.pop(),
                 None => None,
             };
             if let Some(media) = media {
-                e.row.status = FAILED;
-                self.mark_failed_quietly(e.row.id).await?;
-                self.send_request_notification(e, media, Kind::MediaFailed);
+                if self.mark_failed_quietly(e).await? {
+                    self.send_request_notification(e, media, Kind::MediaFailed);
+                }
             }
             Ok(false)
         })
     }
 
-    /// `requestRepository.update(id, { status: FAILED })`: no hooks.
-    async fn mark_failed_quietly(&self, id: i64) -> Result<()> {
+    /// `requestRepository.update(id, { status: FAILED })`: no hooks. Not
+    /// when the request was replaced meanwhile: the failure isn't the new
+    /// selection's. Whether it was marked.
+    async fn mark_failed_quietly(&self, e: &mut Entity) -> Result<bool> {
+        // A replacement holds the lock from reading the request to its commit.
+        let _guard = REQUEST_LOCK.lock().await;
+        if self.superseded(e) {
+            return Ok(false);
+        }
+        e.row.status = FAILED;
         self.state
             .db
             .execute(
                 r#"UPDATE "media_request" SET "status" = ?1, "updatedAt" = CURRENT_TIMESTAMP WHERE "id" = ?2"#,
-                &[Bind::Int(FAILED), Bind::Int(id)],
+                &[Bind::Int(FAILED), Bind::Int(e.row.id)],
             )
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn send_to_sonarr_inner(&self, e: &mut Entity) -> Result<bool> {
@@ -1015,36 +1096,17 @@ impl Lc {
         let tvdb_id = if tvdb_id.is_some() {
             tvdb_id
         } else {
-            let found = self.tvdb_from_sonarr(e, media.tmdb_id).await;
             // For a service request too: it names the title, whichever copy
             // was asked for, and the scans find the series by it.
+            let found = self.tvdb_from_sonarr(e, media.tmdb_id).await?;
             if let Some(id) = found {
                 self.remember_tvdb_id(media_id, id).await;
             }
             found
         };
-        let Some(tvdb_id) = tvdb_id else {
-            // The media row carries every copy's status and everyone's
-            // requests: where a labelled server is involved, only the
-            // request that can't be sent fails.
-            if self.beside_labelled(&e.row, &media).await? {
-                anyhow::bail!("TVDB ID not found");
-            }
-            // Both removes run in the save's transaction in Node.
-            let mut tx = Tx::begin(db).await?;
-            tx.execute(
-                r#"DELETE FROM "media" WHERE "id" = ?1"#,
-                &[Bind::Int(media_id)],
-            )
-            .await?;
-            tx.execute(
-                r#"DELETE FROM "media_request" WHERE "id" = ?1"#,
-                &[Bind::Int(e.row.id)],
-            )
-            .await?;
-            tx.commit().await?;
-            anyhow::bail!("TVDB ID not found");
-        };
+        // The caller marks the request failed. The title stays, with everyone
+        // else's requests, issues and watchlist entries for it.
+        let tvdb_id = tvdb_id.context("TVDB ID not found")?;
         let anime = crate::routes::tv::is_anime(&series);
         let Some((server, overrides)) = self.pick_server("/sonarr", e) else {
             return self.unresolved_server(e, "Sonarr").await;
@@ -1165,6 +1227,14 @@ impl Lc {
                 server: &server,
                 timeout,
             };
+            // One add at a time for a request, or the parts of an older and
+            // a newer one mix in Sonarr.
+            let turn = lc.state.sends.turn(snapshot.row.id);
+            let _turn = turn.lock().await;
+            if lc.superseded(&snapshot) {
+                log_superseded(&snapshot, None);
+                return;
+            }
             let tmdb_id = media.tmdb_id;
             let result = async {
                 let aired = crate::episodeorder::Tvdb(&lc.state.outbound);
@@ -1215,20 +1285,23 @@ impl Lc {
                     if may_complete && episodes_done(&entity.row.episodes) == EpisodesDone::Complete
                     {
                         entity.row.status = COMPLETED;
-                        lc.save(&mut entity).await?;
+                        lc.save_unless_superseded(&mut entity).await?;
                     }
                 }
                 anyhow::Ok(())
             }
             .await;
             if let Err(err) = result {
+                if lc.superseded(&snapshot) {
+                    log_superseded(&snapshot, Some(&err));
+                    return;
+                }
                 tracing::warn!("Something went wrong sending series request to Sonarr, marking status as FAILED: {err:#}");
                 let mut failed = snapshot;
-                if failed.row.status != FAILED {
-                    failed.row.status = FAILED;
-                    if let Err(err) = lc.mark_failed_quietly(failed.row.id).await {
-                        tracing::error!("Failed to mark request as FAILED: {err:#}");
-                    }
+                match lc.mark_failed_quietly(&mut failed).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(err) => tracing::error!("Failed to mark request as FAILED: {err:#}"),
                 }
                 lc.send_request_notification(&failed, media, Kind::MediaFailed);
             }
@@ -1326,6 +1399,17 @@ async fn mark_awaited(
     }
     let seasons: Vec<i64> = row.seasons.iter().map(|s| s.season_number).collect();
     serviceslot::mark_processing(exec, media_id, server_id, &seasons, external).await
+}
+
+/// An older selection's send ended, or was left out, after the request was
+/// replaced.
+fn log_superseded(e: &Entity, err: Option<&anyhow::Error>) {
+    let id = e.row.id;
+    if let Some(err) = err {
+        tracing::warn!("Sending an earlier selection of request {id} to Sonarr failed; the request was replaced since and keeps its status: {err:#}");
+    } else {
+        tracing::info!("Request {id} was replaced; its earlier selection isn't sent to Sonarr");
+    }
 }
 
 /// Mark `FAILED` the season rows `ids` that are still `APPROVED`, in one
@@ -1504,18 +1588,34 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
     } else {
         None
     };
+    if !shared && e.row.status == APPROVED && stored.as_ref().is_some_and(|s| s.status == DECLINED)
+    {
+        // Its server was deleted before it was sent there, and this request
+        // closed with it.
+        return Ok(());
+    }
     let mut tx = Tx::begin(db).await?;
     let exec = &mut Exec::Tx(&mut tx);
     if let (Slot::Service(id), APPROVED) = (slot, e.row.status) {
         mark_awaited(exec, &e.row, media_id, id, None).await?;
     }
+    // A blocklisted title stays blocklisted whatever becomes of its old
+    // requests. Removing the blocklist entry lifts it, or a scan that finds
+    // files.
     if shared
         && e.row.status == APPROVED
-        && !matches!(current, M_AVAILABLE | M_PARTIAL | M_PROCESSING)
+        && !matches!(
+            current,
+            M_AVAILABLE | M_PARTIAL | M_PROCESSING | M_BLOCKLISTED
+        )
     {
         set_media_status(exec, media_id, four, M_PROCESSING).await?;
     }
-    if shared && media.media_type == "movie" && e.row.status == DECLINED && current != M_DELETED {
+    if shared
+        && media.media_type == "movie"
+        && e.row.status == DECLINED
+        && !matches!(current, M_DELETED | M_BLOCKLISTED)
+    {
         set_media_status(exec, media_id, four, M_UNKNOWN).await?;
     }
     if media.media_type == "tv" && e.row.status == DECLINED {
@@ -1586,10 +1686,11 @@ async fn update_parent_status(db: &Db, e: &mut Entity) -> Result<()> {
 /// request that was just deleted.
 ///
 /// The media's status in that quality falls back when no active request
-/// is left (`DELETED` when one had completed), and seasons only this
-/// request asked for go back to `UNKNOWN`. A service request leaves the
-/// media and its seasons as they are, and doesn't count for the others:
-/// only its server's status row stops waiting for what it asked for.
+/// is left (`DELETED` when one had completed), unless it is available or
+/// blocklisted, and seasons only this request asked for go back to
+/// `UNKNOWN`. A service request leaves the media and its seasons as they
+/// are, and doesn't count for the others: only its server's status row
+/// stops waiting for what it asked for.
 ///
 /// Node runs the hook inside `remove`'s transaction, so this only reads
 /// (before that transaction opens, leaving out the requests the remove
@@ -1635,7 +1736,7 @@ pub async fn after_remove(
     let fallback = |slot: Slot| -> Option<i64> {
         let current = media.status_in(slot);
         let has_active = requests.iter().any(|r| r.slot() == slot && active(r));
-        if has_active || current == M_AVAILABLE || current == M_PARTIAL {
+        if has_active || matches!(current, M_AVAILABLE | M_PARTIAL | M_BLOCKLISTED) {
             return None;
         }
         let had_completed = requests
@@ -1906,9 +2007,9 @@ fn unavailable_extra(row: &RequestRow) -> Option<(String, String)> {
     (!seasons.is_empty()).then(|| (String::from("Unavailable Seasons"), season_ranges(&seasons)))
 }
 
-/// The longest an extra field's list runs before the rest is counted, well
-/// under the 1024 characters of a Discord embed field.
-const EXTRA_MAX: usize = 400;
+/// The longest an extra field's list runs before the rest is counted: with
+/// the count it stays under the 1024 characters of a Discord embed field.
+const EXTRA_MAX: usize = 980;
 
 /// Runs of consecutive numbers, sorted: first and last of each.
 fn runs<K: Ord + Copy>(items: &[(K, i64)]) -> Vec<(K, i64, i64)> {
@@ -1980,17 +2081,26 @@ fn capped(parts: &[(String, i64)], (one, many): (&str, &str)) -> String {
     out
 }
 
-/// `Requested Episodes` or `Requested Seasons` for a TV notification.
+/// `Requested Episodes` or `Requested Seasons` for a TV notification: each
+/// of them, or their ranges when that list is too long for a Discord field.
 fn requested_extra(row: &RequestRow) -> (String, String) {
     let code = |s: i64, e: i64| format!("S{s:02}E{e:02}");
+    let fitting = |list: Vec<String>, ranges: String| {
+        let list = list.join(", ");
+        if list.len() > notify::agents::DISCORD_VALUE_MAX {
+            ranges
+        } else {
+            list
+        }
+    };
     if row.episodes.is_empty() {
+        let seasons: Vec<i64> = row.seasons.iter().map(|s| s.season_number).collect();
         (
             String::from("Requested Seasons"),
-            row.seasons
-                .iter()
-                .map(|s| s.season_number.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
+            fitting(
+                seasons.iter().map(i64::to_string).collect(),
+                season_ranges(&seasons),
+            ),
         )
     } else {
         let value = match row.episode_selection_type.as_deref() {
@@ -2005,12 +2115,17 @@ fn requested_extra(row: &RequestRow) -> (String, String) {
                 )
             }
             Some("watchAhead") => format!("Keep {} ahead", row.watch_ahead_count.unwrap_or(10)),
-            _ => row
-                .episodes
-                .iter()
-                .map(|x| code(x.season_number, x.episode_number))
-                .collect::<Vec<_>>()
-                .join(", "),
+            _ => {
+                let episodes: Vec<(i64, i64)> = row
+                    .episodes
+                    .iter()
+                    .map(|x| (x.season_number, x.episode_number))
+                    .collect();
+                fitting(
+                    episodes.iter().map(|(s, e)| code(*s, *e)).collect(),
+                    episode_ranges(&episodes),
+                )
+            }
         };
         (String::from("Requested Episodes"), value)
     }
@@ -2292,6 +2407,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn requested_lists_fit_a_discord_field() {
+        let request = |last: i64| RequestRow {
+            episode_selection_type: Some(String::from("range")),
+            episodes: (1..=last).map(|n| episode(1, n, PENDING)).collect(),
+            ..RequestRow::default()
+        };
+        assert_eq!(
+            requested_extra(&request(3)).1,
+            "S01E01, S01E02, S01E03",
+            "a short list in full"
+        );
+        assert_eq!(requested_extra(&request(99)).1.len(), 790, "still in full");
+        assert_eq!(
+            requested_extra(&request(400)),
+            (
+                String::from("Requested Episodes"),
+                String::from("S01E01–E400")
+            ),
+            "a long one as ranges"
+        );
+        let seasons = RequestRow {
+            seasons: (1800..2000).map(|n| season(n, PENDING)).collect(),
+            ..RequestRow::default()
+        };
+        assert_eq!(requested_extra(&seasons).1, "1800–1999", "and seasons");
+    }
+
     /// The request hooks over `db`, with these settings; the directory to
     /// remove afterwards.
     fn hooks(db: &Db, tag: &str, settings: Value) -> Result<(Lc, std::path::PathBuf)> {
@@ -2451,6 +2594,7 @@ mod tests {
             media: None,
             requested_by: None,
             modified_by: None,
+            replaced: 0,
         })
     }
 
@@ -2566,6 +2710,7 @@ mod tests {
                         media: None,
                         requested_by: None,
                         modified_by: None,
+                        replaced: 0,
                     };
                     e.row.status = decision;
                     update_parent_status(db, &mut e).await?;
@@ -2587,6 +2732,30 @@ mod tests {
             [PENDING, DECLINED],
             "only the service request's season was saved"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_closed_with_its_server_stays_closed() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-service-retired").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        // Approved and about to be sent when its server is deleted.
+        let mut e = Entity {
+            row: db.request_by_id(2).await?.context("the request")?,
+            media: None,
+            requested_by: None,
+            modified_by: None,
+            replaced: 0,
+        };
+        e.row.status = APPROVED;
+        serviceslot::retire(db, "tv", 1).await?;
+        update_parent_status(db, &mut e).await?;
+        let seasons = r#"SELECT "status" FROM "season_request" ORDER BY "requestId""#;
+        assert_eq!(ints(db, seasons).await?, [PENDING, DECLINED], "as closed");
+        let rows = r#"SELECT COUNT(*) FROM "media_service_status""#;
+        assert_eq!(ints(db, rows).await?, [0], "and nothing waits for it");
         Ok(())
     }
 
@@ -2625,6 +2794,128 @@ mod tests {
             [M_UNKNOWN, M_UNKNOWN],
             "unknown, not deleted"
         );
+        Ok(())
+    }
+
+    /// A Sonarr that answers its `tmdb:` lookup with nothing found, and
+    /// everything with a 503 once told to; its port and that switch.
+    async fn lookup_sonarr() -> Result<(u16, Arc<std::sync::atomic::AtomicBool>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_down = Arc::clone(&down);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => {}
+                    _ => continue,
+                }
+                let status = if is_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                );
+                stream.write_all(reply.as_bytes()).await.ok();
+            }
+        });
+        Ok((port, down))
+    }
+
+    #[tokio::test]
+    async fn a_show_without_a_tvdb_id_fails_and_stays() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-no-tvdb").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"UPDATE "media" SET "tmdbId" = 9200001 WHERE "id" = 1"#,
+                r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "requestedById", "is4k") VALUES (2, 1, 'tv', 1, 1, 1)"#,
+                r#"INSERT INTO "watchlist" ("ratingKey", "mediaType", "title", "tmdbId", "requestedById", "mediaId") VALUES ('', 'tv', 'Show', 9200001, 1, 1)"#,
+            ],
+        )
+        .await?;
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            9_200_001,
+            "en",
+            serde_json::json!({"name": "Show", "external_ids": {"tvdb_id": null}}),
+        );
+        let (port, down) = lookup_sonarr().await?;
+        let (lc, dir) = hooks(
+            db,
+            "no-tvdb",
+            serde_json::json!({"sonarr": [{
+                "id": 0, "name": "Sonarr", "hostname": "127.0.0.1", "port": port,
+                "apiKey": "k", "isDefault": true, "is4k": false,
+            }]}),
+        )?;
+        let request = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+        for (broken, why) in [(true, "the lookup failed"), (false, "it found nothing")] {
+            down.store(broken, std::sync::atomic::Ordering::Relaxed);
+            scratch::run(
+                db,
+                &[r#"UPDATE "media_request" SET "status" = 2 WHERE "id" = 1"#],
+            )
+            .await?;
+            let mut e = lc.load(1).await?.context("request 1")?;
+            lc.after_update(&mut e).await;
+            assert_eq!(
+                ints(db, request).await?,
+                [FAILED, PENDING],
+                "failed, to be retried, beside the other request: {why}"
+            );
+            assert_eq!(
+                ints(db, r#"SELECT "mediaId" FROM "watchlist""#).await?,
+                [1],
+                "the title and its watchlist entry stay: {why}"
+            );
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_old_request_never_lifts_a_blocklist() -> Result<()> {
+        let scratch = scratch::sqlite("lifecycle-blocklist").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        let media = r#"SELECT "status" FROM "media" WHERE "id" = 1"#;
+        for kind in ["movie", "tv"] {
+            scratch::run(
+                db,
+                &[
+                    &format!(
+                        r#"UPDATE "media" SET "mediaType" = '{kind}', "status" = 6, "status4k" = 6"#
+                    ),
+                    &format!(r#"UPDATE "media_request" SET "type" = '{kind}'"#),
+                ],
+            )
+            .await?;
+            for status in [APPROVED, DECLINED] {
+                let mut e = entity(db).await?;
+                e.row.status = status;
+                update_parent_status(db, &mut e).await?;
+                assert_eq!(
+                    ints(db, media).await?,
+                    [M_BLOCKLISTED],
+                    "{kind} request to status {status}"
+                );
+            }
+            let writes = after_remove(db, &entity(db).await?, &[]).await?;
+            assert!(
+                !writes
+                    .iter()
+                    .any(|(sql, _)| sql.contains(r#"UPDATE "media""#)),
+                "{kind} request deleted"
+            );
+        }
         Ok(())
     }
 }

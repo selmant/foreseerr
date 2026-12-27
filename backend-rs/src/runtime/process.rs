@@ -22,7 +22,7 @@
 //!   through its control channel ([`super::control`]).
 
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -166,21 +166,53 @@ pub fn after_startup() -> Result<()> {
 ///
 /// The port is taken or refused.
 pub async fn bind(state: &AppState) -> Result<TcpListener> {
-    let address = if super::active() {
-        SocketAddr::new(
-            Ipv4Addr::LOCALHOST.into(),
-            super::node_port(std::env::var("PORT").ok().as_deref())?,
-        )
-    } else {
-        state.env.listen
-    };
+    if !super::active() {
+        return listen(state.env.host.as_deref(), state.env.port).await;
+    }
+    let address = SocketAddr::new(
+        Ipv4Addr::LOCALHOST.into(),
+        super::node_port(std::env::var("PORT").ok().as_deref())?,
+    );
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("listening on {address}"))?;
-    if super::active() {
-        super::control::serving();
-    }
+    super::control::serving();
     Ok(listener)
+}
+
+/// Listen on `host`, an address or a name, or on every interface.
+async fn listen(host: Option<&str>, port: u16) -> Result<TcpListener> {
+    let Some(host) = host else {
+        return listen_or(
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+        )
+        .await;
+    };
+    TcpListener::bind((host, port))
+        .await
+        .with_context(|| format!("listening on {host} port {port}"))
+}
+
+/// Listen on `address`, or on `fallback` where this machine doesn't have
+/// the former: `[::]` can't be bound when the kernel's IPv6 is off.
+async fn listen_or(address: SocketAddr, fallback: SocketAddr) -> Result<TcpListener> {
+    use std::io::ErrorKind;
+    let refused = match TcpListener::bind(address).await {
+        Ok(listener) => return Ok(listener),
+        Err(e) => e,
+    };
+    // A port that is taken or not allowed stays so on the fallback.
+    if matches!(
+        refused.kind(),
+        ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+    ) {
+        return Err(refused).with_context(|| format!("listening on {address}"));
+    }
+    tracing::info!("{address} is not available ({refused}), using {fallback}");
+    TcpListener::bind(fallback)
+        .await
+        .with_context(|| format!("listening on {fallback}"))
 }
 
 /// Serve until the process should end, with the readiness records of the
@@ -379,6 +411,34 @@ mod tests {
             matches!(ended, Ok(Ok(Ok(())))),
             "stops once asked: {ended:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listens_on_the_fallback_without_the_first_address() -> Result<()> {
+        // 192.0.2.1 is reserved for documentation, so no machine has it.
+        let missing = SocketAddr::from(([192, 0, 2, 1], 0));
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let listener = listen_or(missing, loopback).await?;
+        assert_eq!(
+            listener.local_addr()?.ip(),
+            Ipv4Addr::LOCALHOST,
+            "the fallback"
+        );
+        let taken = listener.local_addr()?;
+        assert!(
+            listen_or(taken, loopback).await.is_err(),
+            "a taken port is reported"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listens_on_a_host_name() -> Result<()> {
+        let listener = listen(Some("localhost"), 0).await?;
+        assert!(listener.local_addr()?.ip().is_loopback(), "resolved");
+        let listener = listen(Some("127.0.0.1"), 0).await?;
+        assert_eq!(listener.local_addr()?.ip(), Ipv4Addr::LOCALHOST, "address");
         Ok(())
     }
 

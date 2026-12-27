@@ -46,12 +46,20 @@ pub fn forwarded_https(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.split(',').next().map(str::trim) == Some("https"))
 }
 
+/// Whether the `X-Forwarded-*` headers are believed: the plugin's requests
+/// come through Jellyfin, other installs say so in the network settings.
+#[must_use]
+pub fn trust_proxy(state: &AppState) -> bool {
+    let active = super::active();
+    (active && super::plugin_mode())
+        || (!(active && super::desktop_runtime()) && state.trust_proxy_at_startup())
+}
+
 /// The session cookie's options for a request.
 #[must_use]
 pub fn options(state: &AppState, headers: &HeaderMap) -> CookieOptions {
     let desktop = super::active() && super::desktop_runtime();
     let plugin = super::active() && super::plugin_mode();
-    let trust_proxy = plugin || (!desktop && state.trust_proxy_at_startup());
     CookieOptions {
         path: if plugin {
             super::cookie_path().to_owned()
@@ -63,7 +71,7 @@ pub fn options(state: &AppState, headers: &HeaderMap) -> CookieOptions {
         } else {
             "lax"
         },
-        secure: !desktop && trust_proxy && forwarded_https(headers),
+        secure: !desktop && trust_proxy(state) && forwarded_https(headers),
     }
 }
 

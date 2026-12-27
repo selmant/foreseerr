@@ -15,6 +15,7 @@
 //! the server for that title once more.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Context, Result};
@@ -44,6 +45,9 @@ struct Pass<'p> {
     /// with their media.
     approved: Vec<(i64, i64)>,
     seen: Mutex<Seen>,
+    /// It stopped answering: waiting for its timeout once per title could
+    /// take hours, so the rest is left to the next scan.
+    silent: AtomicBool,
 }
 
 /// The titles the server listed.
@@ -255,6 +259,7 @@ impl<'p> Pass<'p> {
             open,
             approved,
             seen: Mutex::default(),
+            silent: AtomicBool::new(false),
         };
         scan.info(&format!(
             "Beginning to process {name} server: {}",
@@ -333,6 +338,35 @@ impl<'p> Pass<'p> {
         Ok((open, approved))
     }
 
+    /// The title the server has under this id right now, `None` when it
+    /// can't say: then nothing is reset or closed for it.
+    async fn ask(&self, id: i64) -> Option<Option<Value>> {
+        if self.silent.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (_, _, noun) = self.run.arr.lookup();
+        match self.run.find_in(self.server, id).await {
+            Ok(found) => Some(found),
+            Err(e) => {
+                let (label, arr) = (self.run.scan.kind.label, self.run.arr.name());
+                tracing::warn!(
+                    label,
+                    errorMessage = %format!("{e:#}"),
+                    "Could not confirm {noun} {id} against {arr} server {}. Not resetting it.",
+                    self.name()
+                );
+                // An error status is an answer: the next title may be fine.
+                if crate::outbound::no_answer(&e) && !self.silent.swap(true, Ordering::Relaxed) {
+                    self.run.scan.warn(&format!(
+                        "{arr} server {} stopped answering. Not resetting the titles left to check.",
+                        self.name()
+                    ));
+                }
+                None
+            }
+        }
+    }
+
     /// Whether the server is still a labelled one: deleting it closed its
     /// requests and removed its rows, and nothing may bring them back.
     async fn still_labelled(&self) -> Result<bool> {
@@ -376,7 +410,7 @@ impl<'p> Pass<'p> {
                 let unaired = unaired_seasons(&show, crate::clock::now_millis());
                 let (seasons, of_server) = self
                     .run
-                    .series_seasons(server, item, tvdb, show, false)
+                    .series_seasons(server, item, tvdb, (tmdb_id, show), self.slot())
                     .await?;
                 let (seasons, listed) = self.renumbered(tmdb_id, seasons, &of_server).await?;
                 let opts = ArrRun::show_opts(server, item, false);
@@ -469,7 +503,7 @@ impl<'p> Pass<'p> {
             || (stored.is_some_and(|row| row.status == DELETED) && copy.row.status != UNKNOWN);
         if doubtful {
             let id = copy.tvdb_id.unwrap_or(copy.tmdb_id);
-            let Some(now) = self.run.find_in(self.server, id).await? else {
+            let Some(Some(now)) = self.ask(id).await else {
                 return Ok(());
             };
             copy = self.read_copy(&now).await?;
@@ -554,6 +588,9 @@ impl<'p> Pass<'p> {
             .collect();
         for id in ids {
             self.run.scan.check()?;
+            if self.silent.load(Ordering::Relaxed) {
+                break;
+            }
             let Some(media) = db.media_by_ids(&[id], false).await?.pop() else {
                 continue;
             };
@@ -585,9 +622,7 @@ impl<'p> Pass<'p> {
             return Ok(());
         };
         let _title = self.run.scan.lock_title(media.tmdb_id).await;
-        if self.run.exists_in(std::iter::once(self.server), id).await
-            || !self.still_labelled().await?
-        {
+        if !matches!(self.ask(id).await, Some(None)) || !self.still_labelled().await? {
             return Ok(());
         }
         let approved = self.approved_for(media.id).await?;

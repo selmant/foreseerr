@@ -9,15 +9,19 @@
 //! so a title the model made up never reaches the results.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
 use serde_json::{Map, Value};
+use unicode_normalization::UnicodeNormalization;
 
 use super::prompts::{CandidateLine, Idea, Plan};
 use crate::ai::clip;
 use crate::concurrency::map_with_concurrency;
 use crate::jellyfin::{join_all, Job};
 use crate::mappinglayer::{discover::tmdb_for_anilist, Ctx as MapCtx, MediaType};
+use crate::requesttargets;
+use crate::serviceslot::Slot;
 use crate::settings::Settings;
 use crate::state::AppState;
 use std::time::Duration;
@@ -297,8 +301,39 @@ fn results(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The TMDB match for a title (and year): an exact title match in the
-/// right year first, then any exact match, then the top result.
+/// A title as compared: letters and digits only, without accents, so `WALL-E`
+/// finds `WALL·E` and `Shogun` finds `Shōgun`.
+fn plain(title: &str) -> String {
+    title
+        .nfd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+        // Put back the marks that make another letter, as in Japanese.
+        .nfc()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether a TMDB title goes by this name, translated or original.
+#[must_use]
+pub fn is_named(v: &Value, title: &str) -> bool {
+    let wanted = plain(title);
+    !wanted.is_empty()
+        && ["title", "name", "original_title", "original_name"]
+            .iter()
+            .filter_map(|k| v.get(*k).and_then(Value::as_str))
+            .any(|t| plain(t) == wanted)
+}
+
+/// Whether a TMDB year fits the one the model gave, which may be a little off.
+#[must_use]
+pub fn is_near(wanted: Option<i64>, found: Option<i64>) -> bool {
+    wanted.is_none_or(|w| found.is_some_and(|f| w.abs_diff(f) <= 2))
+}
+
+/// The TMDB match for a title (and year): the exact title match closest to
+/// that year if it is near, else the best result in that year, else the best
+/// in any.
 pub async fn search_title(
     state: &AppState,
     language: &str,
@@ -318,6 +353,10 @@ pub async fn search_title(
     if year.is_some() {
         attempts.push(None);
     }
+    // The model may have the year slightly wrong, so an exact match near it
+    // beats a loose one in that year. One from another time is likely another
+    // title, and TMDB just spells the wanted one differently.
+    let mut top = None;
     for y in attempts {
         let mut params: Vec<(&str, String)> = vec![
             ("query", title.to_owned()),
@@ -332,23 +371,25 @@ pub async fn search_title(
             continue;
         };
         let found = results(&answer);
-        let wanted = title.trim().to_lowercase();
-        let named = |r: &&Value| {
-            ["title", "name", "original_title", "original_name"]
+        let exact =
+            found
                 .iter()
-                .filter_map(|k| r.get(*k).and_then(Value::as_str))
-                .any(|t| t.trim().to_lowercase() == wanted)
-        };
-        let best = found
-            .iter()
-            .find(|r| named(r) && (year.is_none() || year_of(r) == year))
-            .or_else(|| found.iter().find(named))
-            .or_else(|| found.first());
-        if let Some(c) = best.and_then(|r| candidate(r, media_type, source)) {
-            return Some(c);
+                .filter(|r| is_named(r, title))
+                .min_by_key(|r| match (year, year_of(r)) {
+                    (Some(wanted), Some(y)) => wanted.abs_diff(y),
+                    (Some(_), None) => u64::MAX,
+                    (None, _) => 0,
+                });
+        let near = exact.is_some_and(|r| is_near(year, year_of(r)));
+        let best = exact
+            .or_else(|| found.first())
+            .and_then(|r| candidate(r, media_type, source));
+        if near && best.is_some() {
+            return best;
         }
+        top = top.or(best);
     }
-    None
+    top
 }
 
 async fn title_list(
@@ -712,11 +753,63 @@ const LIBRARY_SAMPLE: i64 = 60;
 /// Fails on database errors, so a library filter never runs on a guess.
 async fn library_keys(state: &AppState, wanted_too: bool) -> anyhow::Result<HashSet<Key>> {
     let statuses = if wanted_too { "2, 3, 4, 5" } else { "4, 5" };
+    media_keys(
+        state,
+        &format!(r#""status" IN ({statuses}) OR "status4k" IN ({statuses})"#),
+    )
+    .await
+}
+
+/// Titles never worth a pick for this request: blocklisted ones, and
+/// available or requested ones when the admin hides those. A library-only
+/// request asked for the available ones.
+///
+/// As on the pages that list the picks, the copy that counts for `user_id`
+/// is the first their requests go to, and requests for a labelled server's
+/// copy hide nothing.
+///
+/// # Errors
+///
+/// Fails on database errors.
+pub async fn hidden_keys(
+    state: &AppState,
+    settings: &Settings,
+    user_id: i64,
+    availability: Option<&str>,
+) -> anyhow::Result<HashSet<Key>> {
+    let on = |pointer: &str| crate::settings::public::truthy(settings.get(pointer));
+    let mut hidden = String::from(r#""status" = 6"#);
+    if on("/main/hideAvailable") && availability != Some("library") {
+        let targets = state.db.user_record(user_id).await?;
+        let targets = targets.and_then(|(user, _)| user.request_targets);
+        for kind in requesttargets::MEDIA_TYPES {
+            let there = match requesttargets::effective(settings, targets.as_deref(), kind).first()
+            {
+                Some(Slot::Service(id)) => format!(
+                    r#""id" IN (SELECT s."mediaId" FROM "media_service_status" s WHERE s."serviceId" = {id} AND s."status" IN (4, 5))"#
+                ),
+                Some(Slot::Standard | Slot::Uhd) | None => {
+                    String::from(r#"("status" IN (4, 5) OR "status4k" IN (4, 5))"#)
+                }
+            };
+            write!(hidden, r#" OR ("mediaType" = '{kind}' AND {there})"#)?;
+        }
+    }
+    if on("/main/hideRequested") {
+        hidden.push_str(
+            r#" OR "id" IN (SELECT r."mediaId" FROM "media_request" r WHERE r."status" IN (1, 2) AND r."isServiceRequest" = false)"#,
+        );
+    }
+    media_keys(state, &hidden).await
+}
+
+/// The titles of the media rows this condition matches.
+async fn media_keys(state: &AppState, filter: &str) -> anyhow::Result<HashSet<Key>> {
     Ok(state
         .db
         .rows(
             &format!(
-                r#"SELECT "mediaType", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE "status" IN ({statuses}) OR "status4k" IN ({statuses})"#
+                r#"SELECT "mediaType", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE {filter}"#
             ),
             &[],
         )
@@ -1163,6 +1256,136 @@ mod tests {
             g.ids("movie", &[String::from("action")]),
             vec![28],
             "movie genre"
+        );
+    }
+
+    #[tokio::test]
+    async fn hides_what_the_server_hides() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-hidden").await?;
+        let db = &scratch.db;
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar") VALUES (1, 'hidden@example.test', 0, 1, '')"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "status4k") VALUES (1, 'movie', 1, 6, 6), (2, 'movie', 2, 5, 1), (3, 'tv', 3, 1, 4), (4, 'movie', 4, 2, 1), (5, 'movie', 5, 1, 1)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById") VALUES (1, 'movie', 4, 1), (3, 'movie', 5, 1)"#, &[]).await?;
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        let on = json!({"hideAvailable": true, "hideRequested": true});
+        for (main, availability, expected) in [
+            (json!({}), None, vec![("movie", 1)]),
+            (
+                on.clone(),
+                None,
+                vec![("movie", 1), ("movie", 2), ("movie", 4), ("tv", 3)],
+            ),
+            (on, Some("library"), vec![("movie", 1), ("movie", 4)]),
+        ] {
+            let settings = Settings::from_file_value(json!({"main": main}), None)?;
+            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, 1, availability)
+                .await?
+                .into_iter()
+                .collect();
+            hidden.sort_unstable();
+            assert_eq!(hidden, expected, "{availability:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hides_by_the_copy_that_counts_for_the_user() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-hidden-copies").await?;
+        let db = &scratch.db;
+        // User 1 follows the default, user 2 asks for the dub of movies.
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar", "requestTargets") VALUES (1, 'a@example.test', 0, 1, '', NULL), (2, 'b@example.test', 0, 1, '', '{"movie":[1],"tv":null}')"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "status4k") VALUES (1, 'movie', 1, 5, 1), (2, 'movie', 2, 1, 1), (3, 'tv', 3, 5, 1), (4, 'movie', 4, 1, 1), (5, 'movie', 5, 6, 1)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 1, 3), (2, 1, 5), (4, 2, 5)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 1, 2, true, 1)"#, &[]).await?;
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}, {"id": 2, "buttonLabel": "Kids"}]);
+        for (user, available, requested, expected) in [
+            (1, true, false, vec![("movie", 1), ("movie", 5), ("tv", 3)]),
+            (2, true, false, vec![("movie", 2), ("movie", 5), ("tv", 3)]),
+            (2, false, true, vec![("movie", 5)]),
+        ] {
+            let main = json!({"hideAvailable": available, "hideRequested": requested});
+            let settings =
+                Settings::from_file_value(json!({"main": main, "radarr": servers}), None)?;
+            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, user, None)
+                .await?
+                .into_iter()
+                .collect();
+            hidden.sort_unstable();
+            assert_eq!(hidden, expected, "user {user}, {available}, {requested}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wrong_year_still_finds_the_title() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-title-year").await?;
+        let state = AppState::for_tests(scratch.db.clone(), &std::env::temp_dir())?;
+        let remember = |query: &str, year: Option<&str>, results: Value| {
+            let mut params = vec![
+                ("query", query),
+                ("page", "1"),
+                ("include_adult", "false"),
+                ("language", "en"),
+            ];
+            params.extend(year.map(|y| ("primary_release_year", y)));
+            crate::tmdb::remember_for_tests("/search/movie", &params, json!({"results": results}));
+        };
+        let making_of = json!({"id": 955_101, "title": "Making of Wrong-Year Fixture", "release_date": "2017-01-01"});
+        remember("Wrong Year Fixture", Some("2017"), json!([making_of]));
+        remember(
+            "Wrong Year Fixture",
+            None,
+            json!([
+                {"id": 955_102, "title": "Wrong-Year Fixture", "release_date": "1977-01-01"},
+                {"id": 955_103, "title": "Wrong-Year Fixture", "release_date": "2018-01-01"},
+            ]),
+        );
+        remember("Year Fixture Lost", Some("2017"), json!([making_of]));
+        remember("Year Fixture Lost", None, json!([]));
+        let decades_away =
+            json!({"id": 955_104, "title": "Year Fixture Seven", "release_date": "1979-01-01"});
+        remember(
+            "Year Fixture Seven",
+            Some("2017"),
+            json!([{"id": 955_105, "title": "Year Fixture Se7en", "release_date": "2017-01-01"}]),
+        );
+        remember("Year Fixture Seven", None, json!([decades_away]));
+        remember("Year Fixture Old", Some("2017"), json!([]));
+        remember(
+            "Year Fixture Old",
+            None,
+            json!([
+                making_of,
+                {"id": 955_106, "title": "Year Fixture Old", "release_date": "1979-01-01"},
+            ]),
+        );
+        for (title, expected) in [
+            ("Wrong Year Fixture", 955_103),
+            ("Year Fixture Lost", 955_101),
+            ("Year Fixture Seven", 955_105),
+            ("Year Fixture Old", 955_106),
+        ] {
+            let found = search_title(&state, "en", title, Some(2017), "movie", "idea", false).await;
+            assert_eq!(found.map(|c| c.tmdb_id), Some(expected), "{title}");
+        }
+        assert!(!is_named(&making_of, "Wrong Year Fixture"));
+        assert!(!is_named(&json!({"title": "?"}), "!"), "nothing to compare");
+        Ok(())
+    }
+
+    #[test]
+    fn accents_do_not_hide_a_title() {
+        for (tmdb, model) in [
+            ("Shōgun", "Shogun"),
+            ("Pokémon", "POKEMON"),
+            ("Amelie", "Amélie"),
+        ] {
+            assert!(is_named(&json!({"name": tmdb}), model), "{model}");
+        }
+        assert!(
+            !is_named(&json!({"name": "パパ"}), "ハハ"),
+            "other letters stay other letters"
         );
     }
 }

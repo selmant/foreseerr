@@ -21,6 +21,7 @@ pub mod signals;
 pub mod store;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +34,11 @@ use self::retrieve::{kind_of, Candidate, Genres, Key, Sources};
 use self::store::{Origin, Reserve, Stage, Verdict};
 use super::{AiError, Effective, ErrorKind, Policy, Prompt, Source, Unavailable};
 use crate::auth::CurrentUser;
+use crate::concurrency::map_with_concurrency;
 use crate::db::Bind;
+use crate::library::{Lib, Link};
+use crate::mappinglayer::synccache::{is_anilist_watched_status, AnilistEntry};
+use crate::mappinglayer::{watched, MediaType};
 use crate::settings::Settings;
 use crate::state::AppState;
 
@@ -50,6 +55,12 @@ const TASTE_AFTER_FEEDBACK: usize = 3;
 const PLAN_TIMEOUT: Duration = Duration::from_mins(3);
 /// Looking up candidates gets this long; slow sources are dropped.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// Each service gets this long to list watched titles.
+const WATCHED_TIMEOUT: Duration = Duration::from_secs(10);
+/// Each service gets this long to list the history sent with a request.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(15);
+/// The most history lines sent with a request.
+const MAX_HISTORY_LINES: usize = 100;
 
 /// What someone asked for.
 #[derive(Debug, Clone, Default)]
@@ -413,13 +424,7 @@ async fn person(
     }
     // Hiding what they already watched happens here, on this server; it
     // sends nothing to the model.
-    let watched = tokio::time::timeout(
-        Duration::from_secs(10),
-        crate::mappinglayer::watched::load_combined(state, settings, user_id),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("Watch history took too long to load. Try again."))?
-    .map_err(|_| anyhow::anyhow!("Watch history could not be loaded. Try again."))?;
+    let watched = watched::load_within(state, settings, user_id, WATCHED_TIMEOUT).await;
     for (kind, ids) in [("movie", &watched.movie), ("tv", &watched.tv)] {
         for id in ids {
             if let Some(id) = whole(*id) {
@@ -465,9 +470,7 @@ async fn person(
         }
     }
     let history = if prefs.use_history {
-        tokio::time::timeout(Duration::from_secs(15), history(state, settings, user_id))
-            .await
-            .unwrap_or_default()
+        history(state, settings, user_id).await
     } else {
         Vec::new()
     };
@@ -507,56 +510,174 @@ fn title_year(item: Option<&Value>) -> Option<String> {
     )
 }
 
-/// Recent and top-rated titles from Trakt, Simkl and the Foreseerr
-/// watchlist, as short lines. Only called with the person's consent.
-async fn history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<String> {
+/// Their best rated and last watched titles on Trakt.
+async fn trakt_history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<String> {
     let mut lines = Vec::new();
-    if let Ok(client) = crate::mediaactions::trakt::user_client(state, settings, user_id).await {
-        if let Ok(snap) = crate::mappinglayer::synccache::warm_trakt(&client, user_id).await {
-            for (items, key) in [
-                (&snap.ratings_movies, "movie"),
-                (&snap.ratings_shows, "show"),
-            ] {
-                let mut rated: Vec<(i64, String)> = items
-                    .iter()
-                    .filter_map(|r| {
-                        let rating = r.get("rating").and_then(Value::as_i64)?;
-                        Some((rating, title_year(r.get(key))?))
-                    })
-                    .collect();
-                rated.sort_by_key(|(rating, _)| std::cmp::Reverse(*rating));
-                lines.extend(
-                    rated
-                        .into_iter()
-                        .take(12)
-                        .map(|(rating, t)| format!("{t}: rated {rating}/10")),
-                );
-            }
-            for (items, key) in [
-                (&snap.watched_movies, "movie"),
-                (&snap.watched_shows, "show"),
-            ] {
-                let mut watched: Vec<(String, String)> = items
-                    .iter()
-                    .filter_map(|w| {
-                        let when = w
-                            .get("last_watched_at")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        Some((when, title_year(w.get(key))?))
-                    })
-                    .collect();
-                watched.sort_by(|a, b| b.0.cmp(&a.0));
-                lines.extend(
-                    watched
-                        .into_iter()
-                        .take(10)
-                        .map(|(_, t)| format!("{t}: watched")),
-                );
-            }
+    let Ok(client) = crate::mediaactions::trakt::user_client(state, settings, user_id).await else {
+        return lines;
+    };
+    let Ok(snap) = crate::mappinglayer::synccache::warm_trakt(&client, user_id).await else {
+        return lines;
+    };
+    for (items, key) in [
+        (&snap.ratings_movies, "movie"),
+        (&snap.ratings_shows, "show"),
+    ] {
+        let mut rated: Vec<(i64, String)> = items
+            .iter()
+            .filter_map(|r| {
+                let rating = r.get("rating").and_then(Value::as_i64)?;
+                Some((rating, title_year(r.get(key))?))
+            })
+            .collect();
+        rated.sort_by_key(|(rating, _)| std::cmp::Reverse(*rating));
+        lines.extend(
+            rated
+                .into_iter()
+                .take(12)
+                .map(|(rating, t)| format!("{t}: rated {rating}/10")),
+        );
+    }
+    for (items, key) in [
+        (&snap.watched_movies, "movie"),
+        (&snap.watched_shows, "show"),
+    ] {
+        let mut watched: Vec<(String, String)> = items
+            .iter()
+            .filter_map(|w| {
+                let when = w
+                    .get("last_watched_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Some((when, title_year(w.get(key))?))
+            })
+            .collect();
+        watched.sort_by(|a, b| b.0.cmp(&a.0));
+        lines.extend(
+            watched
+                .into_iter()
+                .take(10)
+                .map(|(_, t)| format!("{t}: watched")),
+        );
+    }
+    lines
+}
+
+/// The movies and series they last watched on Jellyfin.
+async fn jellyfin_history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<String> {
+    let lib = Lib {
+        state,
+        settings,
+        user_id,
+    };
+    let Ok(Link::Linked(linked)) = lib.link().await else {
+        return Vec::new();
+    };
+    let client = &linked.client;
+    // A series only counts as played once every episode is, so the ones
+    // they are watching come from the episodes.
+    let played = |kind: &str, limit: usize| {
+        [
+            ("userId", client.user_id().to_owned()),
+            ("Recursive", String::from("true")),
+            ("IncludeItemTypes", kind.to_owned()),
+            ("Filters", String::from("IsPlayed")),
+            ("SortBy", String::from("DatePlayed")),
+            ("SortOrder", String::from("Descending")),
+            ("Limit", limit.to_string()),
+        ]
+    };
+    let (movie_params, episode_params) = (played("Movie", 10), played("Episode", 100));
+    let (movies, episodes) =
+        tokio::join!(client.browse(&movie_params), client.browse(&episode_params));
+    let mut lines: Vec<String> = movies
+        .map(|(items, _)| items)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| {
+            let year = item
+                .num("ProductionYear")
+                .map(|y| format!(" ({y:.0})"))
+                .unwrap_or_default();
+            Some(format!("{}{year}: watched", item.str("Name")?))
+        })
+        .collect();
+    let mut series: Vec<String> = Vec::new();
+    for item in episodes.map(|(items, _)| items).unwrap_or_default() {
+        let Some(line) = item.str("SeriesName").map(|s| format!("{s}: watched")) else {
+            continue;
+        };
+        if series.len() < 10 && !series.contains(&line) {
+            series.push(line);
         }
     }
+    lines.append(&mut series);
+    lines
+}
+
+/// Their best rated (then other watched) titles on `AniList`. Its list is
+/// kept as TMDB ids, so the names come from TMDB.
+async fn anilist_history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<String> {
+    let Some(list) = watched::anilist_list(state, settings, user_id).await else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = list
+        .entries
+        .iter()
+        .filter(|e| e.rating.is_some() || is_anilist_watched_status(e.status.as_deref()))
+        .collect();
+    entries.sort_by(|a, b| {
+        let rating = |e: &AnilistEntry| e.rating.unwrap_or_default();
+        rating(b).total_cmp(&rating(a))
+    });
+    // Seasons listed apart on AniList are one title on TMDB.
+    let mut seen = HashSet::new();
+    let titles: Vec<(Key, Option<f64>)> = entries
+        .into_iter()
+        .map(|e| {
+            let kind = match e.media_type {
+                MediaType::Movie => "movie",
+                MediaType::Tv => "tv",
+            };
+            ((kind, e.tmdb_id), e.rating)
+        })
+        .filter(|(key, _)| seen.insert(*key))
+        .take(15)
+        .collect();
+    let lang = language(settings);
+    let lang = lang.as_str();
+    map_with_concurrency(titles, 5, |((kind, id), rating)| async move {
+        let details = state.tmdb.title_summary(kind, id, lang).await.ok()?;
+        let title = retrieve::candidate(&details, kind, "history")?;
+        let year = title.year.map(|y| format!(" ({y})")).unwrap_or_default();
+        let what = rating.map_or_else(|| String::from("watched"), |r| format!("rated {r}/10"));
+        Some(format!("{}{year}: {what}", title.title))
+    })
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// One history source: nothing from it when it's too slow.
+async fn or_nothing(source: impl Future<Output = Vec<String>> + Send) -> Vec<String> {
+    tokio::time::timeout(HISTORY_TIMEOUT, source)
+        .await
+        .unwrap_or_default()
+}
+
+/// Recent and top-rated titles from Trakt, Jellyfin, `AniList`, Simkl and
+/// the Foreseerr watchlist, as short lines. Only called with the person's
+/// consent.
+async fn history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<String> {
+    let services: [Vec<String>; 3] = tokio::join!(
+        or_nothing(Box::pin(trakt_history(state, settings, user_id))),
+        or_nothing(Box::pin(jellyfin_history(state, settings, user_id))),
+        or_nothing(Box::pin(anilist_history(state, settings, user_id))),
+    )
+    .into();
+    let mut lines = services.concat();
     let simkl = state
         .db
         .rows(
@@ -587,8 +708,10 @@ async fn history(state: &AppState, settings: &Settings, user_id: i64) -> Vec<Str
                 .map(|r| format!("{}: on their watchlist", r.title)),
         );
     }
-    lines.dedup();
-    lines.truncate(60);
+    // Two services often list the same title.
+    let mut seen = HashSet::new();
+    lines.retain(|line| seen.insert(line.clone()));
+    lines.truncate(MAX_HISTORY_LINES);
     lines
 }
 
@@ -695,6 +818,11 @@ async fn work(
     let mut person = person(state, settings, user.id, request, seed_line)
         .await
         .map_err(db_err)?;
+    person.excluded.extend(
+        retrieve::hidden_keys(state, settings, user.id, request.availability)
+            .await
+            .map_err(db_err)?,
+    );
 
     let plan_schema = prompts::plan_schema();
     let plan: Plan = tokio::time::timeout(
@@ -811,7 +939,11 @@ async fn work(
         )
         .await
         {
-            if (!request.anime || c.is_anime())
+            // The reason is about the title the model named; a loose match
+            // or a namesake from another time would show it on another one.
+            if retrieve::is_named(&c.tmdb, &extra.title)
+                && retrieve::is_near(extra.year, c.year)
+                && (!request.anime || c.is_anime())
                 && (user.show_adult || !c.adult)
                 && !person.excluded.contains(&c.key())
                 && gathered.allows(&c.key())
@@ -1132,6 +1264,232 @@ mod worker_review_tests {
         for key in [("movie", 101), ("tv", 102), ("movie", 103), ("tv", 104)] {
             assert!(person.excluded.contains(&key), "{key:?}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hidden_titles_and_mismatched_extras_never_become_picks() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("worker-hidden").await?;
+        scratch.db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar") VALUES (1, 'hidden@example.test', 0, 1, '')"#, &[]).await?;
+        scratch.db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 955302, 5), (2, 'movie', 955303, 6)"#, &[]).await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-ai-hidden-{}",
+            crate::standalone::settingsfile::uuid_v4()?
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let state = AppState::for_tests(scratch.db.clone(), &dir)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let idea = |title: &str| json!({"title": title, "year": 2020, "mediaType": "movie"});
+                let extra = |title: &str| json!({"title": title, "year": 2020, "mediaType": "movie", "why": "Named on the web"});
+                let pick = |id: &str| json!({"ref": id, "why": "Fits"});
+                let answer = if body.pointer("/response_format/json_schema/name").and_then(Value::as_str) == Some("recommendation_plan") {
+                    json!({"summary": "Test", "mediaTypes": ["movie"], "anime": false,
+                        "titleIdeas": [idea("Hidden Test New"), idea("Hidden Test Available"), idea("Hidden Test Blocklisted")],
+                        "genres": [], "keywords": [], "yearFrom": null, "yearTo": null, "webQueries": []})
+                } else {
+                    json!({"headline": "Test", "refinements": [],
+                        "picks": [pick("m955301"), pick("m955302"), pick("m955303")],
+                        "extra": [extra("Hidden Test Available"), extra("Hidden Test Missing"), extra("Hidden Test Namesake"), extra("Hidden Test Extra")]})
+                };
+                axum::Json(json!({"choices": [{"message": {"content": answer.to_string()}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        state
+            .settings
+            .update(|doc| {
+                if let Some(doc) = doc.as_object_mut() {
+                    doc.insert(String::from("ai"), json!({"enabled": true}));
+                    doc.insert(String::from("main"), json!({"hideAvailable": true}));
+                }
+            })
+            .await?;
+        let vault = super::super::vault(&state).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let held = super::super::store::lock().await;
+        super::super::store::save(
+            &state.db,
+            &vault,
+            Owner::Server,
+            Write {
+                kind: Kind::OpenAi,
+                base_url: Some(url),
+                model: Some(String::from("test")),
+                credentials: None,
+                identity: None,
+                status: Status::Ok,
+            },
+            &held,
+        )
+        .await?;
+        drop(held);
+        let settings = state.settings.current().await?;
+        let user = CurrentUser {
+            id: 1,
+            permissions: 0,
+            webpush_enabled: false,
+            locale: None,
+            show_adult: false,
+        };
+        let eff = super::super::effective(&state, &settings, &user)
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        for kind in ["movie", "tv"] {
+            crate::tmdb::remember_for_tests(
+                &format!("/genre/{kind}/list"),
+                &[("language", "en")],
+                json!({"genres": []}),
+            );
+        }
+        for (query, id, title, released) in [
+            ("Hidden Test New", 955_301, "Hidden Test New", "2020"),
+            (
+                "Hidden Test Available",
+                955_302,
+                "Hidden Test Available",
+                "2020",
+            ),
+            (
+                "Hidden Test Blocklisted",
+                955_303,
+                "Hidden Test Blocklisted",
+                "2020",
+            ),
+            ("Hidden Test Missing", 955_304, "Something Else", "2020"),
+            ("Hidden Test Extra", 955_305, "Hidden Test: Extra", "2020"),
+            (
+                "Hidden Test Namesake",
+                955_306,
+                "Hidden Test Namesake",
+                "1979",
+            ),
+        ] {
+            for year in [Some("2020"), None] {
+                let mut params = vec![
+                    ("query", query),
+                    ("page", "1"),
+                    ("include_adult", "false"),
+                    ("language", "en"),
+                ];
+                params.extend(year.map(|y| ("primary_release_year", y)));
+                let results = if year.is_none_or(|y| y == released) {
+                    json!([{"id": id, "title": title, "release_date": format!("{released}-01-01")}])
+                } else {
+                    json!([])
+                };
+                crate::tmdb::remember_for_tests(
+                    "/search/movie",
+                    &params,
+                    json!({"results": results}),
+                );
+            }
+        }
+        let request = Request {
+            prompt: String::from("Test"),
+            only: Some("movie"),
+            ..Request::default()
+        };
+        let id =
+            store::create_run(&state.db, 1, &request.to_json(None), "server", Some("test")).await?;
+        let result = work(&state, &settings, &user, &eff, id, &request)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        server.abort();
+        let picks: Vec<i64> = result
+            .get("picks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.get("tmdbId").and_then(Value::as_i64))
+            .collect();
+        assert_eq!(picks, [955_301, 955_305]);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_reads_jellyfin_and_anilist_only_with_consent() -> anyhow::Result<()> {
+        const USER: i64 = 955_401;
+        let scratch = scratch::sqlite("ai-history-sources").await?;
+        let db = &scratch.db;
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar", "jellyfinUserId", "jellyfinAuthToken", "jellyfinDeviceId") VALUES (?1, 'history@example.test', 0, 3, '', 'own-id', 'token', 'device')"#, &[Bind::Int(USER)]).await?;
+        db.execute(r#"INSERT INTO "user_settings" ("userId", "anilistAccessToken", "anilistUserId") VALUES (?1, 'token', 7)"#, &[Bind::Int(USER)]).await?;
+        db.execute(r#"INSERT INTO "ai_user_settings" ("userId", "useOwnConnection", "useHistory") VALUES (?1, FALSE, FALSE)"#, &[Bind::Int(USER)]).await?;
+        crate::mappinglayer::synccache::seed_anilist(
+            USER,
+            crate::mappinglayer::synccache::AnilistSnapshot {
+                entries: vec![AnilistEntry {
+                    anilist_id: 1,
+                    list_entry_id: None,
+                    tmdb_id: 955_402,
+                    media_type: MediaType::Tv,
+                    status: Some(String::from("COMPLETED")),
+                    rating: Some(8.5),
+                    progress: None,
+                    episode_count: None,
+                }],
+                fetched_at: crate::jsnum::now() / 1000.0,
+            },
+        );
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            955_402,
+            "en",
+            json!({"id": 955_402, "name": "History Anime", "first_air_date": "2023-09-29"}),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = axum::Router::new().route(
+            "/Items",
+            axum::routing::get(
+                |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let of = |key: &str| query.get(key).map(String::as_str);
+                    let items = match (of("userId"), of("IncludeItemTypes")) {
+                        (Some("own-id"), Some("Movie")) => {
+                            json!([{"Id": "a", "Type": "Movie", "Name": "Seen Film", "ProductionYear": 1999}])
+                        }
+                        (Some("own-id"), Some("Episode")) => json!([
+                            {"Id": "b", "Type": "Episode", "Name": "Two", "SeriesName": "Seen Show"},
+                            {"Id": "c", "Type": "Episode", "Name": "One", "SeriesName": "Seen Show"},
+                        ]),
+                        _ => json!([]),
+                    };
+                    axum::Json(json!({"Items": items, "TotalRecordCount": 0}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        let settings = Settings::from_file_value(
+            json!({
+                "main": {"mediaServerType": 2},
+                "jellyfin": {"ip": "127.0.0.1", "port": port, "urlBase": ""},
+                "anilist": {"clientId": "id", "clientSecret": "secret"},
+            }),
+            None,
+        )?;
+        let without = person(&state, &settings, USER, &Request::default(), None).await?;
+        assert!(without.ctx.history.is_empty(), "no consent");
+        db.execute(
+            r#"UPDATE "ai_user_settings" SET "useHistory" = TRUE WHERE "userId" = ?1"#,
+            &[Bind::Int(USER)],
+        )
+        .await?;
+        let with = person(&state, &settings, USER, &Request::default(), None).await?;
+        server.abort();
+        assert_eq!(
+            with.ctx.history,
+            [
+                "Seen Film (1999): watched",
+                "Seen Show: watched",
+                "History Anime (2023): rated 8.5/10",
+            ]
+        );
         Ok(())
     }
 }

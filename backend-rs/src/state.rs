@@ -61,6 +61,8 @@ pub struct AppState {
     pub outbound: reqwest::Client,
     /// Provider dispatch and connection removal are ordered per owner.
     pub ai_dispatch: crate::ai::dispatch::Dispatches,
+    /// Which selection of a replaced request is sent to Sonarr.
+    pub sends: crate::lifecycle::Sends,
     /// Rotten Tomatoes, `IMDb` and `MDBList` ratings.
     pub ratings: Ratings,
     startup_network: NetworkSnapshot,
@@ -97,6 +99,7 @@ impl AppState {
             ratings,
             outbound: outbound_shared,
             ai_dispatch: crate::ai::dispatch::Dispatches::default(),
+            sends: crate::lifecycle::Sends::default(),
             startup_network,
         })
     }
@@ -111,7 +114,8 @@ impl AppState {
     pub fn for_tests(db: Db, config_dir: &std::path::Path) -> Result<Self> {
         crate::install_tls_provider();
         let env = Env {
-            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            host: Some(String::from("127.0.0.1")),
+            port: 0,
             config_dir: config_dir.to_owned(),
             app_root: config_dir.to_owned(),
             plugin_mode: false,
@@ -133,6 +137,7 @@ impl AppState {
             ratings: Ratings::new(outbound.clone()),
             outbound,
             ai_dispatch: crate::ai::dispatch::Dispatches::default(),
+            sends: crate::lifecycle::Sends::default(),
             startup_network: NetworkSnapshot::of(&current),
             env,
             version,

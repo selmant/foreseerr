@@ -41,6 +41,7 @@ impl Settings {
         let mut data: Value =
             serde_json::from_str(DEFAULTS).context("parsing settings defaults")?;
         merge(&mut data, file);
+        numbers_from_text(&mut data);
         Ok(Self {
             data,
             api_key_override,
@@ -101,6 +102,21 @@ impl Settings {
             self.get("/network/forceIpv4First"),
             self.get("/network/dnsCache/enabled"),
         ]
+    }
+}
+
+/// Numbers that settings forms of this and older versions saved as text.
+/// JavaScript used `"100"` as a number; here it would read as missing.
+const NUMBERS_SAVED_AS_TEXT: [&str; 2] = ["/main/blocklistedTagsLimit", "/network/proxy/port"];
+
+/// Turn whole numbers stored as text into numbers; other text is left.
+fn numbers_from_text(data: &mut Value) {
+    for pointer in NUMBERS_SAVED_AS_TEXT {
+        if let Some(value) = data.pointer_mut(pointer) {
+            if let Some(number) = value.as_str().and_then(|s| s.trim().parse::<u32>().ok()) {
+                *value = Value::from(number);
+            }
+        }
     }
 }
 
@@ -343,6 +359,39 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn numbers_saved_as_text_read_as_numbers() -> Result<()> {
+        let file = json!({
+            "main": {"blocklistedTagsLimit": "100"},
+            "network": {"proxy": {"port": "3128"}}
+        });
+        let settings = Settings::from_file_value(file, None)?;
+        assert_eq!(
+            settings.get("/main/blocklistedTagsLimit"),
+            Some(&json!(100)),
+            "the limit"
+        );
+        assert_eq!(
+            settings.get("/network/proxy/port"),
+            Some(&json!(3128)),
+            "the port"
+        );
+        let file =
+            json!({"main": {"blocklistedTagsLimit": 7}, "network": {"proxy": {"port": "x"}}});
+        let settings = Settings::from_file_value(file, None)?;
+        assert_eq!(
+            settings.get("/main/blocklistedTagsLimit"),
+            Some(&json!(7)),
+            "a number stays"
+        );
+        assert_eq!(
+            settings.get("/network/proxy/port"),
+            Some(&json!("x")),
+            "other text stays"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn missing_or_invalid_settings_keep_the_last_valid_secrets() -> Result<()> {

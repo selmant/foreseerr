@@ -228,9 +228,7 @@ fn credential_present(headers: &HeaderMap) -> bool {
         .get_all("x-api-key")
         .iter()
         .any(|v| !v.as_bytes().is_empty());
-    let cookie = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
+    let cookie = crate::openapi::request::node_header(headers, "cookie")
         .and_then(|h| {
             h.split(';').find_map(|pair| {
                 let (k, v) = pair.split_once('=')?;
@@ -523,6 +521,10 @@ mod tests {
         assert!(!has(&[])?, "none");
         assert!(!has(&[("cookie", "connect.sid=")])?, "empty cookie");
         assert!(has(&[("cookie", "a=b; connect.sid=x")])?, "cookie");
+        assert!(
+            has(&[("cookie", "a=\u{e9}; connect.sid=x")])?,
+            "next to a cookie that isn't ASCII"
+        );
         assert!(has(&[("X-Api-Key", "k")])?, "header");
         assert!(!has(&[("X-Api-Key", "")])?, "empty header");
         Ok(())

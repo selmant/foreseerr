@@ -1,7 +1,4 @@
-import { useUser } from '@app/hooks/useUser';
 import axios from 'axios';
-import { visibleAiPicks } from '@shared/lib/aiVisibility';
-import { Permission } from '@shared/lib/permissions';
 import AiPickCard from '@app/components/Ai/AiPickCard';
 import {
   isWorking,
@@ -12,6 +9,7 @@ import Slider from '@app/components/Slider';
 import TitleCard from '@app/components/TitleCard';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
+import useVisibleAiPicks from '@app/hooks/useVisibleAiPicks';
 import defineMessages from '@app/utils/defineMessages';
 import {
   ArrowRightCircleIcon,
@@ -48,7 +46,6 @@ interface RowResponse {
 /** A Discover row of AI picks for a prompt, personal to whoever views it. */
 const AiPicksSlider = ({ sliderKey, title, sliderId }: AiPicksSliderProps) => {
   const intl = useIntl();
-  const { hasPermission } = useUser();
   const settings = useSettings();
   const { addToast } = useToasts();
   const enabled = settings.currentSettings.aiEnabled === true;
@@ -65,6 +62,7 @@ const AiPicksSlider = ({ sliderKey, title, sliderId }: AiPicksSliderProps) => {
   const { data: polled, mutate } = useAiRun(rowRun?.id ?? null);
   const run = polled ?? rowRun;
   const saveFeedback = useAiFeedback(run, mutate);
+  const visible = useVisibleAiPicks(run);
   // Keep cards edited here mounted while their feedback panel is open.
   // Ratings arriving from either fetch still hide picks on cache reuse.
   const editedHere = useRef({ id: run?.id ?? null, keys: new Set<string>() });
@@ -94,14 +92,7 @@ const AiPicksSlider = ({ sliderKey, title, sliderId }: AiPicksSliderProps) => {
       .filter((pick) => pick.feedback != null)
       .map((pick) => `${pick.mediaType}-${pick.tmdbId}`)
   );
-  const picks = visibleAiPicks(
-    run?.result?.picks ?? [],
-    settings.currentSettings,
-    hasPermission([Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST], {
-      type: 'or',
-    }),
-    run?.request.availability
-  ).filter((p) => {
+  const picks = visible.filter((p) => {
     const key = `${p.mediaType}-${p.tmdbId}`;
     return !rated.has(key) || editedHere.current.keys.has(key);
   });

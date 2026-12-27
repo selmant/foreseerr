@@ -143,6 +143,7 @@ async fn login(client: &reqwest::Client) -> Result<()> {
     TVDB.pace.wait().await;
     let body: Value = client
         .post(format!("{BASE_URL}/login"))
+        .timeout(crate::outbound::METADATA_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(json!({ "apiKey": API_KEY }).to_string())
@@ -191,6 +192,7 @@ pub async fn get_ttl(client: &reqwest::Client, path: &str, ttl: Duration) -> Res
     TVDB.pace.wait().await;
     let value: Value = client
         .get(&url)
+        .timeout(crate::outbound::METADATA_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
@@ -211,6 +213,19 @@ pub async fn get_ttl(client: &reqwest::Client, path: &str, ttl: Duration) -> Res
 /// so each token has its own entries.
 fn cache_key(path: &str, token: &str) -> String {
     format!("{BASE_URL}{path} {token}")
+}
+
+/// Put an answer in the `tvdb` cache as a request would, and a token that
+/// needs no login, for tests that must not reach TVDB.
+#[cfg(test)]
+pub fn remember_for_tests(path: &str, value: Value) {
+    // {"exp":4102444800}: the year 2100.
+    const TOKEN: &str = "test.eyJleHAiOjQxMDI0NDQ4MDB9.test";
+    *lock(&TVDB.state) = State {
+        created: true,
+        token: Some(TOKEN.to_owned()),
+    };
+    memcache::set(CacheId::Tvdb, cache_key(path, TOKEN), value, CACHE_TTL);
 }
 
 /// `Buffer.from(s, 'base64')`: standard and URL-safe alphabets, anything

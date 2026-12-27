@@ -9,11 +9,12 @@ use std::sync::Arc;
 use axum::http::Method;
 use serde_json::{Map, Value};
 
-use super::draft::{body_object, downloads_for, forward_on_err, known_keys, opt_text, user_json};
+use super::draft::{body_object, downloads_for, forward_on_err, opt_text, user_json};
 use super::requestcreate::{
     has_all, names_labelled, press_units, Quota, LABELLED_SERVER, SEASONS_ONLY,
 };
 use super::{Outcome, Ready, Table};
+use crate::auth::CurrentUser;
 use crate::db::{Bind, Db, RequestRow, SeasonRequestRow};
 use crate::dbtx::Exec;
 use crate::jobs::syncutil::Tx;
@@ -44,7 +45,7 @@ pub(super) fn lc(ctx: &Ready<'_>) -> Lc {
     }
 }
 
-/// The edit body as the spec lets it through.
+/// The edit body as the spec lets it through; other keys are ignored.
 pub(super) struct Body {
     media_type: String,
     pub(super) seasons: Option<Vec<i64>>,
@@ -92,22 +93,6 @@ fn int_list(value: &Value, what: &str) -> Result<Vec<i64>, String> {
 fn parse_body(ctx: &Ready<'_>) -> Result<Body, super::Fallback> {
     use super::params::body_int;
     let body = body_object(ctx)?;
-    known_keys(
-        body,
-        &[
-            "mediaType",
-            "seasons",
-            "is4k",
-            "serverId",
-            "profileId",
-            "rootFolder",
-            "languageProfileId",
-            "metadataLanguageId",
-            "userId",
-            "tags",
-            "episodeSelection",
-        ],
-    )?;
     let media_type = match body.get("mediaType").and_then(Value::as_str) {
         Some(t @ ("movie" | "tv")) => t.to_owned(),
         _ => return Err(String::from("mediaType is the validator's").into()),
@@ -431,74 +416,84 @@ fn edit_exceeds(
     quota.edit_exceeds(row.ignore_quota, units_of(&after), held)
 }
 
-/// `PUT /request/{id}`.
-fn edit<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
-    Box::pin(async move {
-        forward_on_err!(ctx.no_query());
-        let user = forward_on_err!(ctx.authenticated(0));
-        let id = forward_on_err!(super::params::path_int(ctx, 0));
-        let mut body = forward_on_err!(parse_body(ctx));
-        // Serialized with request creation, so an edit and a new request
-        // can't both claim the same season or the same quota.
-        let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
-        let lc = lc(ctx);
-        let mut e = match lc.load(id).await {
-            Ok(Some(e)) => e,
-            Ok(None) => return ctx.error(404, "Request not found."),
-            Err(err) => return Outcome::forward(format!("loading request {id} failed: {err:#}")),
-        };
-        let Some(media_type) = e.media.as_ref().map(|m| m.media_type.clone()) else {
-            return Outcome::forward(String::from("the request has no media"));
-        };
-        if body.media_type != media_type {
-            return ctx.error(400, "A request cannot change its media type.");
+/// A pending request the caller may edit.
+struct Editable {
+    e: Entity,
+    /// The requester after the edit.
+    request_user: UserRel,
+    tv: bool,
+    /// A series request for episodes, or becoming one.
+    episodic: bool,
+    /// Whether the request moves to another user.
+    owner_changing: bool,
+}
+
+/// The request as stored, once the caller's rights to this edit are
+/// settled; routing they may not pick is taken out of `body`.
+async fn editable(
+    ctx: &Ready<'_>,
+    user: &CurrentUser,
+    id: i64,
+    body: &mut Body,
+) -> Result<Editable, Outcome> {
+    let e = match lc(ctx).load(id).await {
+        Ok(Some(e)) => e,
+        Ok(None) => return Err(ctx.error(404, "Request not found.")),
+        Err(err) => {
+            return Err(Outcome::forward(format!(
+                "loading request {id} failed: {err:#}"
+            )))
         }
-        let Some(owner) = e.row.requested_by_id else {
-            return Outcome::forward(String::from("the request has no requester"));
-        };
-        let tv = media_type == "tv";
-        if (owner != user.id || (!tv && !user.has_permission(REQUEST_ADVANCED)))
-            && !user.has_permission(MANAGE_REQUESTS)
-        {
-            return ctx.error(403, "You do not have permission to modify this request.");
+    };
+    let Some(media_type) = e.media.as_ref().map(|m| m.media_type.clone()) else {
+        return Err(Outcome::forward("the request has no media"));
+    };
+    if body.media_type != media_type {
+        return Err(ctx.error(400, "A request cannot change its media type."));
+    }
+    let Some(owner) = e.row.requested_by_id else {
+        return Err(Outcome::forward("the request has no requester"));
+    };
+    let tv = media_type == "tv";
+    if (owner != user.id || (!tv && !user.has_permission(REQUEST_ADVANCED)))
+        && !user.has_permission(MANAGE_REQUESTS)
+    {
+        return Err(ctx.error(403, "You do not have permission to modify this request."));
+    }
+    if e.row.status != PENDING {
+        return Err(ctx.error(409, "Only pending requests can be modified."));
+    }
+    // A movie edit is only open to advanced requesters (above); a series
+    // owner without the permission may change the seasons, not where
+    // the request goes.
+    if tv && !user.has_permission(MANAGE_REQUESTS | REQUEST_ADVANCED) {
+        body.keep_routing();
+    }
+    check_copy(ctx, &e, body).map_err(|why| ctx.error(400, why))?;
+    if e.row.is_service_request && body.routing {
+        // Its server isn't up for a change, so leaving it out isn't one.
+        body.server_id = e.row.server_id;
+    }
+    let mut request_user: Option<UserRel> = e.requested_by.clone();
+    if let Some(uid) = body.user_id {
+        if uid != owner && !has_all(user.permissions, MANAGE_USERS | MANAGE_REQUESTS) {
+            return Err(ctx.error(
+                403,
+                "You do not have permission to modify the request user.",
+            ));
         }
-        if e.row.status != PENDING {
-            return ctx.error(409, "Only pending requests can be modified.");
+        match ctx.state.db.user_record(uid).await {
+            Ok(Some(rel)) => request_user = Some(rel),
+            // `findOneOrFail` throws into the handler's catch.
+            Ok(None) => return Err(ctx.error(500, "User not found.")),
+            Err(e) => return Err(ctx.error(500, &crate::db::failure_message(&e))),
         }
-        // A movie edit is only open to advanced requesters (above); a series
-        // owner without the permission may change the seasons, not where
-        // the request goes.
-        if tv && !user.has_permission(MANAGE_REQUESTS | REQUEST_ADVANCED) {
-            body.keep_routing();
-        }
-        if let Err(why) = check_copy(ctx, &e, &body) {
-            return ctx.error(400, why);
-        }
-        if e.row.is_service_request && body.routing {
-            // Its server isn't up for a change, so leaving it out isn't one.
-            body.server_id = e.row.server_id;
-        }
-        let mut request_user: Option<UserRel> = e.requested_by.clone();
-        if let Some(uid) = body.user_id {
-            if uid != owner && !has_all(user.permissions, MANAGE_USERS | MANAGE_REQUESTS) {
-                return ctx.error(
-                    403,
-                    "You do not have permission to modify the request user.",
-                );
-            }
-            match ctx.state.db.user_record(uid).await {
-                Ok(Some(rel)) => request_user = Some(rel),
-                // `findOneOrFail` throws into the handler's catch.
-                Ok(None) => return ctx.error(500, "User not found."),
-                Err(e) => return ctx.error(500, &crate::db::failure_message(&e)),
-            }
-        }
-        let Some(request_user) = request_user else {
-            return Outcome::forward(String::from("the requester is gone"));
-        };
-        // A new owner's quota is charged for the whole request.
-        let owner_changing = request_user.0.id != owner;
-        let episodic = e
+    }
+    let Some(request_user) = request_user else {
+        return Err(Outcome::forward("the requester is gone"));
+    };
+    let episodic = tv
+        && (e
             .row
             .episode_selection_type
             .as_ref()
@@ -506,9 +501,67 @@ fn edit<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             || body
                 .episode_selection
                 .as_ref()
-                .is_some_and(|s| !s.is_null());
-        if tv && episodic {
-            return super::requestepisodes::edit(ctx, &e, &body, &request_user).await;
+                .is_some_and(|s| !s.is_null()));
+    Ok(Editable {
+        // A new owner's quota is charged for the whole request.
+        owner_changing: request_user.0.id != owner,
+        e,
+        request_user,
+        tv,
+        episodic,
+    })
+}
+
+/// `PUT /request/{id}`.
+fn edit<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+    Box::pin(async move {
+        forward_on_err!(ctx.no_query());
+        let user = forward_on_err!(ctx.authenticated(0));
+        let id = forward_on_err!(super::params::path_int(ctx, 0));
+        let mut body = forward_on_err!(parse_body(ctx));
+        let before = match editable(ctx, user, id, &mut body).await {
+            Ok(before) => before,
+            Err(answer) => return answer,
+        };
+        // An episode selection asks TMDB, TVDB and Jellyfin, so before the
+        // lock.
+        let resolved = if before.episodic {
+            match super::requestepisodes::resolved(ctx, &before.e, &body, &before.request_user)
+                .await
+            {
+                Ok(resolved) => Some(resolved),
+                Err(answer) => return answer,
+            }
+        } else {
+            None
+        };
+        // Serialized with request creation, so an edit and a new request
+        // can't both claim the same season or the same quota. The request
+        // is read again: it may have changed since.
+        let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
+        let Editable {
+            mut e,
+            request_user,
+            tv,
+            episodic,
+            owner_changing,
+        } = match editable(ctx, user, id, &mut body).await {
+            Ok(now) => now,
+            Err(answer) => return answer,
+        };
+        if episodic {
+            // Seasons only, for a request that took episodes meanwhile.
+            let Some(resolved) = resolved else {
+                return super::requestepisodes::selection_needed(ctx);
+            };
+            // A watch-ahead starts where its requester is in the show.
+            if resolved.kind == "watchAhead" && before.request_user.0.id != request_user.0.id {
+                return ctx.error(
+                    409,
+                    "The request was given to another user meanwhile. Try again.",
+                );
+            }
+            return super::requestepisodes::edit(ctx, &e, &body, &request_user, resolved).await;
         }
         let (siblings, rest) = forward_on_err!(press_of(ctx, &e).await);
         let mut emptied = Vec::new();
@@ -658,6 +711,7 @@ impl Along {
                 media: None,
                 requested_by: None,
                 modified_by: None,
+                replaced: 0,
             };
             along.removals.extend(removal(db, &gone).await?);
         }
@@ -881,8 +935,10 @@ mod tests {
     use super::*;
 
     use anyhow::Context;
+    use serde_json::json;
 
     use crate::dbtx::scratch::{self, ints, PENDING_SEASON_ONE};
+    use crate::routes::testkit::Kit;
 
     #[test]
     fn an_edit_never_adds_seasons_the_library_covers() -> anyhow::Result<()> {
@@ -924,6 +980,7 @@ mod tests {
             media: None,
             requested_by: None,
             modified_by: None,
+            replaced: 0,
         })
     }
 
@@ -1003,9 +1060,7 @@ mod tests {
 
     /// Requests 1 (standard) and 2 (labelled server 1) for season 1 of a
     /// series, 3 and 4 the same for a movie, all by an advanced requester.
-    async fn edit_kit(
-        tag: &str,
-    ) -> anyhow::Result<(scratch::Scratch, crate::routes::testkit::Kit)> {
+    async fn edit_kit(tag: &str) -> anyhow::Result<(scratch::Scratch, Kit)> {
         let scratch = scratch::sqlite(tag).await?;
         let db = &scratch.db;
         scratch::run(db, &PENDING_SEASON_ONE).await?;
@@ -1024,7 +1079,7 @@ mod tests {
             {"id": 1, "is4k": false, "isDefault": false, "buttonLabel": "Dub"},
             {"id": 2, "is4k": false, "isDefault": false}
         ]);
-        let kit = crate::routes::testkit::Kit::new(
+        let kit = Kit::new(
             tag,
             db.clone(),
             serde_json::json!({"radarr": servers, "sonarr": servers}),
@@ -1033,7 +1088,7 @@ mod tests {
     }
 
     async fn put(
-        kit: &crate::routes::testkit::Kit,
+        kit: &Kit,
         id: i64,
         permissions: i64,
         body: Value,
@@ -1152,10 +1207,7 @@ mod tests {
 
     /// Requests 1 and 2 of [`edit_kit`] as one press, by a user with this
     /// many seasons to ask for.
-    async fn limited_kit(
-        tag: &str,
-        limit: i64,
-    ) -> anyhow::Result<(scratch::Scratch, crate::routes::testkit::Kit)> {
+    async fn limited_kit(tag: &str, limit: i64) -> anyhow::Result<(scratch::Scratch, Kit)> {
         let (scratch, kit) = edit_kit(tag).await?;
         scratch::run(
             &scratch.db,
@@ -1343,6 +1395,129 @@ mod tests {
             [9, 0],
             "the options are one server's"
         );
+        Ok(())
+    }
+
+    async fn put_first(kit: &Kit, body: Value) -> anyhow::Result<(u16, Value)> {
+        kit.call(
+            edit,
+            (Method::PUT, "/api/v1/request/1"),
+            Some((1, 2)),
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn keys_an_edit_does_not_know_change_nothing() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestedit-keys").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        let kit = Kit::new("requestedit-keys", db.clone(), json!({}))?;
+        let (status, _) = put_first(
+            &kit,
+            json!({
+                "mediaType": "tv", "seasons": [1, 2],
+                "id": 9, "status": 2, "ignoreQuota": true, "isAutoRequest": true,
+            }),
+        )
+        .await?;
+        assert_eq!(status, 200, "edited");
+        let row = db.request_by_id(1).await?.context("request 1")?;
+        assert_eq!(row.seasons.len(), 2, "the season is added");
+        assert_eq!(row.status, PENDING, "not approved by the body");
+        assert!(!row.ignore_quota, "no quota bypass from the body");
+        assert!(!row.is_auto_request, "nor the auto-request flag");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_watch_ahead_is_not_saved_for_another_viewer() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestedit-viewer").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (2, 'other@example.test', '', 32)"#,
+                r#"UPDATE "media" SET "tmdbId" = 9310002"#,
+            ],
+        )
+        .await?;
+        for language in ["en", "eng"] {
+            crate::tmdb::remember_title_for_tests(
+                "tv",
+                9_310_002,
+                language,
+                json!({
+                    "id": 9_310_002, "name": "T", "genres": [], "original_language": "en",
+                    "keywords": {"results": []}, "external_ids": {"tvdb_id": 9410},
+                }),
+            );
+        }
+        crate::tvdb::remember_for_tests(
+            "/series/9410/extended?meta=episodes&short=true",
+            json!({"data": {"seasons": [{"number": 1, "type": {"type": "official"}}]}}),
+        );
+        crate::tvdb::remember_for_tests(
+            "/series/9410/episodes/default/eng?page=0",
+            json!({"data": {"episodes": [
+                {"id": 9411, "seasonNumber": 1, "number": 1, "name": "One", "aired": "2020-01-01"},
+            ]}}),
+        );
+        let kit = Kit::new(
+            "requestedit-viewer",
+            db.clone(),
+            json!({
+                "main": {"partialRequestsEnabled": true},
+                "metadataSettings": {"tv": "tvdb", "anime": "tvdb"},
+            }),
+        )?;
+        let body = || {
+            json!({
+                "mediaType": "tv",
+                "episodeSelection": {"type": "watchAhead", "count": 1},
+            })
+        };
+        let held = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+        let transfer = async {
+            // The edit has looked the episodes up and waits for the lock.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            scratch::run(db, &[r#"UPDATE "media_request" SET "requestedById" = 2"#]).await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let (answer, transferred) = tokio::join!(put_first(&kit, body()), transfer);
+        transferred?;
+        let (status, json) = answer?;
+        assert_eq!(status, 409, "the other viewer is elsewhere: {json}");
+        let (status, json) = put_first(&kit, body()).await?;
+        assert_eq!(status, 200, "asked again: {json}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edits_episodes_are_looked_up_before_the_lock() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestedit-lookup").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(db, &[r#"UPDATE "media" SET "tmdbId" = 9310001"#]).await?;
+        crate::tmdb::remember_title_for_tests(
+            "tv",
+            9_310_001,
+            "en",
+            json!({"id": 9_310_001, "name": "T", "keywords": {"results": []}}),
+        );
+        let kit = Kit::new("requestedit-lookup", db.clone(), json!({}))?;
+        let _held = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+        let body = json!({
+            "mediaType": "tv",
+            "episodeSelection": {"type": "single", "episodeTvdbId": 1},
+        });
+        let answer =
+            tokio::time::timeout(std::time::Duration::from_secs(20), put_first(&kit, body))
+                .await??;
+        assert_eq!(answer.0, 400, "judged while others request");
         Ok(())
     }
 }

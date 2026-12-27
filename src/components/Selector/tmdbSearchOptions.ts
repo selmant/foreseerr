@@ -1,3 +1,4 @@
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import type {
   TmdbCompanySearchResponse,
   TmdbKeywordSearchResponse,
@@ -6,10 +7,6 @@ import axios from 'axios';
 
 export type SelectorOption = { label: string; value: number };
 
-/**
- * Axios encodes query parameters. Passing the user's text directly avoids
- * turning characters such as `%` and `+` into a second layer of encoding.
- */
 export async function loadCompanyOptions(
   inputValue: string
 ): Promise<SelectorOption[]> {
@@ -18,8 +15,7 @@ export async function loadCompanyOptions(
   }
 
   const response = await axios.get<TmdbCompanySearchResponse>(
-    '/api/v1/search/company',
-    { params: { query: inputValue } }
+    `/api/v1/search/company?query=${encodeURIExtraParams(inputValue)}`
   );
 
   return response.data.results.map((result) => ({
@@ -32,8 +28,7 @@ export async function loadKeywordOptions(
   inputValue: string
 ): Promise<SelectorOption[]> {
   const response = await axios.get<TmdbKeywordSearchResponse>(
-    '/api/v1/search/keyword',
-    { params: { query: inputValue } }
+    `/api/v1/search/keyword?query=${encodeURIExtraParams(inputValue)}`
   );
 
   return response.data.results.map((result) => ({
