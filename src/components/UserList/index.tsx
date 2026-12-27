@@ -12,6 +12,7 @@ import { Transition } from '@app/components/Common/Transition';
 import BulkEditModal from '@app/components/UserList/BulkEditModal';
 import PlexImportModal from '@app/components/UserList/PlexImportModal';
 import useDebouncedState from '@app/hooks/useDebouncedState';
+import { encodeURIExtraParams } from '@app/hooks/useDiscover';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
@@ -144,7 +145,7 @@ const UserList = () => {
     `/api/v1/user?take=${currentPageSize}&skip=${
       pageIndex * currentPageSize
     }&sort=${currentSort}&sortDirection=${sortDirection}${
-      searchQuery ? `&q=${encodeURIComponent(searchQuery)}` : ''
+      searchQuery ? `&q=${encodeURIExtraParams(searchQuery)}` : ''
     }`,
     { keepPreviousData: true }
   );
