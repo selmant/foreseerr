@@ -223,12 +223,8 @@ async fn start(
     })
 }
 
-fn item_defaults() -> [(&'static str, Value); 3] {
-    [
-        ("page", Value::from(1)),
-        ("type", Value::from("all")),
-        ("includeNoRating", Value::Bool(true)),
-    ]
+fn item_defaults() -> [(&'static str, Value); 2] {
+    [("page", Value::from(1)), ("type", Value::from("all"))]
 }
 
 /// `createTraktUserClient(userId)`: a direct Trakt link, or the Better
@@ -681,13 +677,7 @@ fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     const FALLBACK: &str = "Unable to retrieve Trakt recommendations.";
     Box::pin(async move {
         let params: [&[Param]; 5] = [&PAGE_TYPE, &RECS, &BROWSE, &RATING_PARAMS, &TAIL];
-        let defaults = [
-            ("page", Value::from(1)),
-            ("type", Value::from("all")),
-            ("ignoreCollected", Value::Bool(false)),
-            ("ignoreWatchlisted", Value::Bool(false)),
-            ("includeNoRating", Value::Bool(true)),
-        ];
+        let defaults = [("page", Value::from(1)), ("type", Value::from("all"))];
         let start = match start(ctx, &params, &defaults, true).await {
             Ok(start) => start,
             Err(why) => return Outcome::forward(why),
