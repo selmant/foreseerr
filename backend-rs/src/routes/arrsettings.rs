@@ -483,7 +483,9 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(id) => id,
         Err(why) => return Outcome::forward(why),
     };
-    // A request being made for it is written first, so it is retired too.
+    // A request being made for it is written first, so it is retired too. One
+    // still being sent finds itself closed before the add and before it is
+    // marked failed.
     let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
     let removed = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;

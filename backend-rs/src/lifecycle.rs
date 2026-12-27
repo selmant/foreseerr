@@ -206,6 +206,39 @@ impl Lc {
         self.state.sends.replaced(e.row.id) != e.replaced
     }
 
+    /// Whether a request for a labelled server's copy was declined since `e`
+    /// was loaded, as deleting that server does with its open ones; `e` is
+    /// declined then too. Called under [`REQUEST_LOCK`], which the deletion
+    /// holds, so that the answer still counts for what is written next.
+    async fn closed(&self, e: &mut Entity) -> Result<bool> {
+        if !matches!(e.row.slot(), Slot::Service(_)) {
+            return Ok(false);
+        }
+        let declined = self
+            .state
+            .db
+            .scalar(
+                r#"SELECT COUNT(*) FROM "media_request" WHERE "id" = ?1 AND "status" = ?2"#,
+                &[Bind::Int(e.row.id), Bind::Int(DECLINED)],
+            )
+            .await?;
+        if declined == 0 {
+            return Ok(false);
+        }
+        tracing::info!(
+            "Request {} was declined, or its server deleted, while it was being sent; it stays declined",
+            e.row.id
+        );
+        e.row.status = DECLINED;
+        Ok(true)
+    }
+
+    /// [`Self::closed`], asked right before another server is.
+    async fn closed_by_now(&self, e: &mut Entity) -> Result<bool> {
+        let _guard = REQUEST_LOCK.lock().await;
+        self.closed(e).await
+    }
+
     fn main_locale(&self) -> String {
         let locale = self.settings.str("/main/locale");
         if locale.is_empty() {
@@ -255,12 +288,12 @@ impl Lc {
         }
     }
 
-    /// [`Self::save`] unless the request was replaced meanwhile; whether it
-    /// still was this one.
-    async fn save_unless_superseded(&self, e: &mut Entity) -> Result<bool> {
+    /// [`Self::save`] unless the request was replaced or closed meanwhile;
+    /// whether it still was this one.
+    async fn save_unless_outdated(&self, e: &mut Entity) -> Result<bool> {
         // A replacement holds the lock from reading the request to its commit.
         let guard = REQUEST_LOCK.lock().await;
-        if self.superseded(e) {
+        if self.superseded(e) || self.closed(e).await? {
             return Ok(false);
         }
         let changed = self.write(e, true).await?;
@@ -661,6 +694,13 @@ impl Lc {
 
     /// `updateParentStatus`: [`update_parent_status`].
     async fn update_parent_status(&self, e: &mut Entity) -> Result<()> {
+        // Not while a labelled server is deleted: its request would be
+        // closed between the look at it and the writes.
+        let _guard = if matches!(e.row.slot(), Slot::Service(_)) {
+            Some(REQUEST_LOCK.lock().await)
+        } else {
+            None
+        };
         update_parent_status(&self.state.db, e).await
     }
 
@@ -806,8 +846,7 @@ impl Lc {
                     season.status = COMPLETED;
                 }
             }
-            self.save(e).await?;
-            return Ok(true);
+            return self.save_unless_outdated(e).await;
         }
         tracing::warn!(
             "The {tier}{service} server for request {} no longer exists, marking status as FAILED",
@@ -815,7 +854,7 @@ impl Lc {
         );
         if e.row.status != FAILED {
             e.row.status = FAILED;
-            if self.save_unless_superseded(e).await? {
+            if self.save_unless_outdated(e).await? {
                 self.send_request_notification(e, media, Kind::MediaFailed);
             }
         }
@@ -840,14 +879,18 @@ impl Lc {
             };
             if let Some(media) = media {
                 e.row.status = FAILED;
-                self.save(e).await?;
-                self.send_request_notification(e, media, Kind::MediaFailed);
+                if self.save_unless_outdated(e).await? {
+                    self.send_request_notification(e, media, Kind::MediaFailed);
+                }
             }
             Ok(false)
         })
     }
 
     async fn send_to_radarr_inner(&self, e: &mut Entity) -> Result<bool> {
+        if self.closed_by_now(e).await? {
+            return Ok(false);
+        }
         if self
             .settings
             .get("/radarr")
@@ -900,8 +943,7 @@ impl Lc {
         if copy_available(&media, &e.row) {
             tracing::warn!("Media already exists, marking request as COMPLETED");
             e.row.status = COMPLETED;
-            self.save(e).await?;
-            return Ok(true);
+            return self.save_unless_outdated(e).await;
         }
         let tmdb_id = e.media.as_ref().map_or(media.tmdb_id, |m| m.tmdb_id);
         let movie = self.state.tmdb.movie(tmdb_id, &self.main_locale()).await?;
@@ -933,14 +975,19 @@ impl Lc {
             search_now: !truthy(server.get("preventSearch")),
         };
         let lc = self.clone();
-        let snapshot = e.clone();
+        let mut snapshot = e.clone();
         tokio::spawn(async move {
             let arr = Arr {
                 client: &lc.state.servarr,
                 server: &server,
                 timeout,
             };
-            match arr.add_movie(&options).await {
+            let result = match lc.closed_by_now(&mut snapshot).await {
+                Ok(true) => return,
+                Ok(false) => arr.add_movie(&options).await,
+                Err(err) => Err(err),
+            };
+            match result {
                 Ok(added) => {
                     if let Err(err) = lc.record_service(&snapshot, &server, &added).await {
                         tracing::error!("recording the Radarr movie failed: {err:#}");
@@ -949,11 +996,11 @@ impl Lc {
                 Err(err) => {
                     tracing::warn!("Something went wrong sending movie request to Radarr, marking status as FAILED: {err:#}");
                     let mut failed = snapshot;
-                    if failed.row.status != FAILED {
-                        failed.row.status = FAILED;
-                        if let Err(err) = lc.save(&mut failed).await {
-                            tracing::error!("Failed to mark request as FAILED: {err:#}");
-                        }
+                    failed.row.status = FAILED;
+                    match lc.save_unless_outdated(&mut failed).await {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(err) => tracing::error!("Failed to mark request as FAILED: {err:#}"),
                     }
                     lc.send_request_notification(&failed, media, Kind::MediaFailed);
                 }
@@ -976,6 +1023,8 @@ impl Lc {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             );
+            // Not while that server is deleted, which takes the row away.
+            let _guard = REQUEST_LOCK.lock().await;
             return await_copy(&self.state.db, &e.row, media_id, id, Some(external)).await;
         }
         let suffix = if e.row.is4k { "4k" } else { "" };
@@ -1026,12 +1075,12 @@ impl Lc {
     }
 
     /// `requestRepository.update(id, { status: FAILED })`: no hooks. Not
-    /// when the request was replaced meanwhile: the failure isn't the new
-    /// selection's. Whether it was marked.
+    /// when the request was replaced meanwhile, as the failure isn't the new
+    /// selection's, or closed. Whether it was marked.
     async fn mark_failed_quietly(&self, e: &mut Entity) -> Result<bool> {
         // A replacement holds the lock from reading the request to its commit.
         let _guard = REQUEST_LOCK.lock().await;
-        if self.superseded(e) {
+        if self.superseded(e) || self.closed(e).await? {
             return Ok(false);
         }
         e.row.status = FAILED;
@@ -1046,6 +1095,9 @@ impl Lc {
     }
 
     async fn send_to_sonarr_inner(&self, e: &mut Entity) -> Result<bool> {
+        if self.closed_by_now(e).await? {
+            return Ok(false);
+        }
         if self
             .settings
             .get("/sonarr")
@@ -1081,8 +1133,7 @@ impl Lc {
             for episode in &mut e.row.episodes {
                 episode.status = COMPLETED;
             }
-            self.save(e).await?;
-            return Ok(true);
+            return self.save_unless_outdated(e).await;
         }
         let series = self
             .state
@@ -1214,7 +1265,7 @@ impl Lc {
     /// The background `addSeries` of `sendToSonarr` and what follows it.
     fn spawn_series_add(
         &self,
-        snapshot: Entity,
+        mut snapshot: Entity,
         server: Value,
         options: SeriesOptions,
         media: MediaRow,
@@ -1235,8 +1286,13 @@ impl Lc {
                 log_superseded(&snapshot, None);
                 return;
             }
+            let closed = lc.closed_by_now(&mut snapshot).await;
+            if matches!(closed, Ok(true)) {
+                return;
+            }
             let tmdb_id = media.tmdb_id;
             let result = async {
+                closed?;
                 let aired = crate::episodeorder::Tvdb(&lc.state.outbound);
                 let SeriesAdded {
                     series: added,
@@ -1285,7 +1341,7 @@ impl Lc {
                     if may_complete && episodes_done(&entity.row.episodes) == EpisodesDone::Complete
                     {
                         entity.row.status = COMPLETED;
-                        lc.save_unless_superseded(&mut entity).await?;
+                        lc.save_unless_outdated(&mut entity).await?;
                     }
                 }
                 anyhow::Ok(())
@@ -1339,7 +1395,9 @@ impl Lc {
             return Ok(());
         }
         if let (Slot::Service(id), Some(media_id)) = (e.row.slot(), e.row.media_id) {
-            // The approval marked them processing; nothing will come.
+            // The approval marked them processing; nothing will come. Another
+            // request may be adding its seasons to the row.
+            let _guard = REQUEST_LOCK.lock().await;
             let media = self.state.db.media_by_ids(&[media_id], false).await?.pop();
             let row = media.as_ref().and_then(|m| m.service(id));
             if let Some((sql, binds)) =

@@ -806,3 +806,99 @@ async fn a_version_already_there_is_told_apart_from_the_rest() -> Result<()> {
     );
     Ok(())
 }
+
+/// Delete the dub's servers as the settings do, closing their requests.
+async fn delete_dub(kit: &Kit) -> Result<()> {
+    let _guard = REQUEST_LOCK.lock().await;
+    for kind in ["movie", "tv"] {
+        serviceslot::retire(&kit.scratch.db, kind, 1).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dub_closed_while_it_is_sent_stays_closed() -> Result<()> {
+    // The server answers what is asked before the add, or the add's own
+    // first question, only once it is deleted: well, or with an error.
+    let calls = [
+        (1, "/tag"),
+        (2, "/tag"),
+        (1, "/movie/lookup"),
+        (2, "/series/lookup"),
+    ];
+    for (index, (media, held)) in calls.into_iter().enumerate() {
+        for fails in [true, false] {
+            // Once an add has begun it can't be taken back.
+            if held != "/tag" && !fails {
+                continue;
+            }
+            let mut kit = Kit::new(&format!("lifecycle-closed-{index}-{fails}")).await?;
+            let mut dub = kit.dub.entry(1, Some("Dub"));
+            crate::settings::merge(&mut dub, json!({ "tagRequests": true }));
+            let servers = json!([kit.original.entry(0, None), dub]);
+            kit.lc.settings = Arc::new(Settings::from_file_value(
+                json!({ "radarr": servers, "sonarr": servers, "notifications": notifications(&kit.hook) }),
+                None,
+            )?);
+            let kit = kit;
+            let db = &kit.scratch.db;
+            let seasons: &[i64] = if media == 2 { &[1] } else { &[] };
+            kit.request(1, media, true, seasons).await?;
+            let gate = kit.dub.hold(held);
+            let case = format!("media {media}, {held}, fails: {fails}");
+            let close = async {
+                eventually(held, || async { Ok(kit.dub.holding()) }).await?;
+                delete_dub(&kit).await?;
+                if fails {
+                    kit.dub.fail("/");
+                }
+                gate.add_permits(1);
+                anyhow::Ok(())
+            };
+            let (decided, closed) = tokio::join!(kit.decide(1, APPROVED), close);
+            decided?;
+            closed?;
+            // Time for what runs in the background.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(ints(db, REQUESTS).await?, [DECLINED], "{case}");
+            let left = r#"SELECT "status" FROM "season_request""#;
+            assert_eq!(
+                ints(db, left).await?,
+                vec![DECLINED; seasons.len()],
+                "{case}"
+            );
+            assert!(service_rows(db).await?.is_empty(), "nothing waits: {case}");
+            let written = kit.dub.writes();
+            let added = written.iter().any(|w| w != "POST /tag");
+            assert!(!added, "{case}: {written:?}");
+            let failed = kit
+                .hook
+                .hooks()
+                .iter()
+                .any(|h| js_string(h.get("type")) == "MEDIA_FAILED");
+            assert!(!failed, "nobody is told it failed: {case}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dub_closed_before_its_turn_isnt_sent() -> Result<()> {
+    for media in [1, 2] {
+        let kit = Kit::new(&format!("lifecycle-closed-turn-{media}")).await?;
+        let db = &kit.scratch.db;
+        let seasons: &[i64] = if media == 2 { &[1] } else { &[] };
+        kit.request(1, media, true, seasons).await?;
+        // Approved at once; the hooks reach it after its server is deleted.
+        scratch::run(db, &[r#"UPDATE "media_request" SET "status" = 2"#]).await?;
+        let mut e = kit.lc.load(1).await?.context("the request")?;
+        delete_dub(&kit).await?;
+        kit.lc.after_insert(std::slice::from_mut(&mut e)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(kit.dub.calls().is_empty(), "not even asked: media {media}");
+        assert_eq!(ints(db, REQUESTS).await?, [DECLINED], "media {media}");
+        assert_eq!(e.row.status, DECLINED, "and answered so: media {media}");
+        assert!(service_rows(db).await?.is_empty(), "nothing waits for it");
+    }
+    Ok(())
+}

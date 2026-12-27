@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::db::Db;
 use crate::dbtx::scratch::{self, ints};
+use crate::fakearr::{eventually, FakeArr};
 use crate::routes::autorequest::AutoRequest;
 use crate::routes::testkit::Kit;
 
@@ -470,6 +471,62 @@ async fn a_hanging_server_holds_up_only_its_own_press() -> anyhow::Result<()> {
         ["1 standard+", "2 server 1+", "3 server 1"],
         "the slow press is saved whole"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_deleted_during_a_press_gets_nothing_of_it() -> anyhow::Result<()> {
+    const FILM: i64 = 9_200_006;
+    // The dub's server still answers, or is already off.
+    for off in [true, false] {
+        let (scratch, _) = routed(&format!("targets-deleted-{off}")).await?;
+        let db = &scratch.db;
+        let film = json!({"id": FILM, "title": "Film", "release_date": "1999-10-15", "genres": [], "original_language": "en", "keywords": {"keywords": []}});
+        crate::tmdb::remember_title_for_tests("movie", FILM, "en", film);
+        let original = FakeArr::start(Vec::new()).await?;
+        let dub = FakeArr::start(Vec::new()).await?;
+        let mut standard = original.entry(0, None);
+        crate::settings::merge(&mut standard, json!({"tagRequests": true}));
+        let servers = json!({"radarr": [standard, dub.entry(1, Some("Dub"))]});
+        let tag = format!("targets-deleted-now-{off}");
+        let kit = Kit::new(&tag, db.clone(), servers.clone())?;
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, servers))
+            .await?;
+        // Approved at once; the standard server is asked first, and slow.
+        scratch::run(
+            db,
+            &[r#"UPDATE "user" SET "permissions" = 160 WHERE "id" = 5"#],
+        )
+        .await?;
+        if off {
+            dub.fail("/");
+        }
+        let gate = original.hold("/tag");
+        let delete = async {
+            eventually("the slow call", || async { Ok(original.holding()) }).await?;
+            let held = REQUEST_LOCK.lock().await;
+            serviceslot::retire(db, "movie", 1).await?;
+            drop(held);
+            gate.add_permits(1);
+            anyhow::Ok(())
+        };
+        let press = post(&kit, (5, REQUEST | AUTO_APPROVE), movie(FILM));
+        let (answer, deleted) = tokio::join!(press, delete);
+        deleted?;
+        let (status, answer) = answer?;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(made(db).await?, ["1 standard+", "2 server 1+"], "both made");
+        eventually("the standard copy's add", || async {
+            Ok(original.writes().iter().any(|w| w == "POST /movie"))
+        })
+        .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let statuses = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+        assert_eq!(ints(db, statuses).await?, [APPROVED, 3], "off: {off}");
+        assert!(dub.calls().is_empty(), "off: {off}: {:?}", dub.calls());
+    }
     Ok(())
 }
 

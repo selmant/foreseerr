@@ -33,8 +33,9 @@ struct Shared {
     calls: Vec<Call>,
     /// Paths (their start) answered with a 503.
     failing: Vec<String>,
-    /// What the whole list waits for before it answers.
-    gate: Option<Arc<Semaphore>>,
+    /// The call that waits before it is answered (the start of its path;
+    /// none for the whole list), and what for.
+    gate: Option<(Option<String>, Arc<Semaphore>)>,
 }
 
 /// The server; it runs until the test's runtime ends.
@@ -127,9 +128,27 @@ impl FakeArr {
     /// Hold the answer to the next whole list until a permit is added.
     #[must_use]
     pub fn hold_list(&self) -> Arc<Semaphore> {
+        self.hold_next(None)
+    }
+
+    /// Hold the answer to the next call whose path and query start with
+    /// `path` until a permit is added. A [`Self::fail`] set by then applies
+    /// to it.
+    #[must_use]
+    pub fn hold(&self, path: &str) -> Arc<Semaphore> {
+        self.hold_next(Some(path.to_owned()))
+    }
+
+    fn hold_next(&self, path: Option<String>) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
-        lock(&self.shared).gate = Some(Arc::clone(&gate));
+        lock(&self.shared).gate = Some((path, Arc::clone(&gate)));
         gate
+    }
+
+    /// Whether the call to be held came in.
+    #[must_use]
+    pub fn holding(&self) -> bool {
+        lock(&self.shared).gate.is_none()
     }
 
     /// Every call so far.
@@ -188,15 +207,18 @@ impl FakeArr {
         };
         let gate = {
             let mut shared = lock(&self.shared);
-            let fails = shared
-                .failing
-                .iter()
-                .any(|p| logged.starts_with(p.as_str()));
-            shared.calls.push((method.to_owned(), logged, body.clone()));
-            if fails {
+            shared
+                .calls
+                .push((method.to_owned(), logged.clone(), body.clone()));
+            if shared.fails(&logged) {
                 return (503, json!({}));
             }
-            if matches!(path, "/movie" | "/series") && method == "GET" && query.is_empty() {
+            let list = matches!(path, "/movie" | "/series") && method == "GET" && query.is_empty();
+            let held = shared.gate.as_ref().is_some_and(|(held, _)| {
+                held.as_ref()
+                    .map_or(list, |held| logged.starts_with(held.as_str()))
+            });
+            if held {
                 shared.gate.take()
             } else {
                 None
@@ -204,9 +226,12 @@ impl FakeArr {
         };
         // The list as it was asked for, answered only later.
         let answer = lock(&self.shared).library(method, path, &query, body);
-        if let Some(gate) = gate {
+        if let Some((_, gate)) = gate {
             if let Ok(permit) = gate.acquire().await {
                 permit.forget();
+            }
+            if lock(&self.shared).fails(&logged) {
+                return (503, json!({}));
             }
         }
         answer
@@ -214,6 +239,10 @@ impl FakeArr {
 }
 
 impl Shared {
+    fn fails(&self, logged: &str) -> bool {
+        self.failing.iter().any(|p| logged.starts_with(p.as_str()))
+    }
+
     fn library(&mut self, method: &str, path: &str, query: &[&str], body: &Value) -> (u16, Value) {
         let mut parts = path.trim_start_matches('/').split('/');
         let kind = parts.next().unwrap_or_default();

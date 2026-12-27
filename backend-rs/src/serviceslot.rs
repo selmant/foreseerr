@@ -309,7 +309,9 @@ pub async fn upsert(exec: &mut Exec<'_>, media_id: i64, row: &ServiceStatusRow) 
 ///
 /// `external` is the title's id and slug on that server, once known; `None`
 /// keeps the stored ones. The approval and the add it starts both write
-/// here in either order, so neither may undo the other.
+/// here in either order, and so do two requests for different seasons, so
+/// none may undo another: call it in a transaction, for which the first
+/// statement holds the row (or its key) until the end.
 ///
 /// # Errors
 ///
@@ -321,33 +323,45 @@ pub async fn mark_processing(
     seasons: &[i64],
     external: Option<(Option<i64>, Option<String>)>,
 ) -> Result<()> {
-    let mut statuses = of_media(exec, &media_id.to_string())
-        .await?
-        .into_iter()
-        .find(|(_, row)| row.service_id == server_id)
-        .map(|(_, row)| row.season_statuses)
-        .unwrap_or_default();
+    let (external_id, slug) = external.unwrap_or_default();
+    let sql = format!(
+        r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status", "externalServiceId", "externalServiceSlug") VALUES (?1, ?2, {M_PROCESSING}, ?3, ?4) ON CONFLICT ("mediaId", "serviceId") DO UPDATE SET "status" = CASE WHEN "media_service_status"."status" IN ({M_PARTIAL}, {M_AVAILABLE}) THEN "media_service_status"."status" ELSE {M_PROCESSING} END, "externalServiceId" = COALESCE(excluded."externalServiceId", "media_service_status"."externalServiceId"), "externalServiceSlug" = COALESCE(excluded."externalServiceSlug", "media_service_status"."externalServiceSlug"), "updatedAt" = CURRENT_TIMESTAMP RETURNING "seasonStatuses""#
+    );
+    let binds = [
+        Bind::Int(media_id),
+        Bind::Int(server_id),
+        Bind::OptInt(external_id),
+        Bind::OptText(slug),
+    ];
+    let stored = exec
+        .rows(&sql, &binds)
+        .await
+        .context("marking a service status processing")?;
+    if seasons.is_empty() {
+        return Ok(());
+    }
+    let mut statuses = parse_seasons(
+        stored
+            .first()
+            .and_then(|row| row.get("seasonStatuses"))
+            .and_then(Value::as_str),
+    );
     for season in seasons {
         let status = statuses.entry(*season).or_insert(M_UNKNOWN);
         if !matches!(*status, M_PARTIAL | M_AVAILABLE) {
             *status = M_PROCESSING;
         }
     }
-    let (external_id, slug) = external.unwrap_or_default();
     exec.execute(
-        &format!(
-            r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status", "externalServiceId", "externalServiceSlug", "seasonStatuses") VALUES (?1, ?2, {M_PROCESSING}, ?3, ?4, ?5) ON CONFLICT ("mediaId", "serviceId") DO UPDATE SET "status" = CASE WHEN "media_service_status"."status" IN ({M_PARTIAL}, {M_AVAILABLE}) THEN "media_service_status"."status" ELSE {M_PROCESSING} END, "externalServiceId" = COALESCE(excluded."externalServiceId", "media_service_status"."externalServiceId"), "externalServiceSlug" = COALESCE(excluded."externalServiceSlug", "media_service_status"."externalServiceSlug"), "seasonStatuses" = excluded."seasonStatuses", "updatedAt" = CURRENT_TIMESTAMP"#
-        ),
+        r#"UPDATE "media_service_status" SET "seasonStatuses" = ?1 WHERE "mediaId" = ?2 AND "serviceId" = ?3"#,
         &[
+            Bind::OptText(store_seasons(&statuses)),
             Bind::Int(media_id),
             Bind::Int(server_id),
-            Bind::OptInt(external_id),
-            Bind::OptText(slug),
-            Bind::OptText(store_seasons(&statuses)),
         ],
     )
     .await
-    .context("marking a service status processing")?;
+    .context("marking the seasons of a service status processing")?;
     Ok(())
 }
 

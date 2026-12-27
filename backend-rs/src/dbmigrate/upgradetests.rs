@@ -23,6 +23,7 @@ use sqlx::AssertSqlSafe;
 use super::{assert_supported_schema, migrations, run, Migration};
 use crate::db::{Bind, Db};
 use crate::dbtx::Exec;
+use crate::jobs::syncutil::Tx;
 use crate::serviceslot::{self, ServiceStatusRow, Slot};
 
 /// Where an upgrade starts: the last migration timestamp the source shipped.
@@ -402,7 +403,7 @@ async fn check_groups(db: &Db, source: &str, movie: i64) -> Result<()> {
         &[Bind::Text(String::from(targets)), Bind::Int(user)],
     )
     .await?;
-    let mut tx = crate::jobs::syncutil::Tx::begin(db).await?;
+    let mut tx = Tx::begin(db).await?;
     crate::requesttargets::forget_server(&mut tx, "tv", 1).await?;
     tx.commit().await?;
     let left = r#"{"movie":["standard",1],"tv":null}"#;
@@ -564,6 +565,41 @@ async fn check_awaited_copy(db: &Db, source: &str, media_id: i64) -> Result<()> 
     waiting.status = 1;
     waiting.season_statuses.insert(2, 1);
     assert_eq!(row(3).await?, Some(waiting), "{source}: waits no more");
+    check_awaited_together(db, source, media_id).await
+}
+
+/// Two approvals at once for different seasons on server 4: with no row
+/// yet, then with one.
+async fn check_awaited_together(db: &Db, source: &str, media_id: i64) -> Result<()> {
+    for (first, second) in [(1, 2), (3, 4)] {
+        let mut tx = Tx::begin(db).await?;
+        serviceslot::mark_processing(&mut Exec::Tx(&mut tx), media_id, 4, &[first], None).await?;
+        let other = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut tx = Tx::begin(&db).await?;
+                let exec = &mut Exec::Tx(&mut tx);
+                serviceslot::mark_processing(exec, media_id, 4, &[second], None).await?;
+                tx.commit().await
+            })
+        };
+        // Time for the other one to read what is there.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await?;
+        other.await??;
+        let media = db.media_by_ids(&[media_id], false).await?.pop();
+        let row = media
+            .as_ref()
+            .and_then(|m| m.service(4))
+            .with_context(|| format!("{source}: the row of server 4"))?;
+        for season in [first, second] {
+            assert_eq!(
+                row.season_statuses.get(&season),
+                Some(&3),
+                "{source}: season {season} waits: {row:?}"
+            );
+        }
+    }
     Ok(())
 }
 
