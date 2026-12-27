@@ -6,7 +6,8 @@
 //! all of it back. Holding a write transaction across minutes of TMDB calls
 //! would block every other writer here, so the TMDB phase only collects
 //! the titles; the writes Node makes are then replayed in that order in one
-//! short transaction. A cancelled run writes nothing, as in Node.
+//! short transaction. A cancelled run writes nothing, as in Node. A keyword
+//! with a page TMDB failed to answer keeps the titles it had.
 
 use std::time::Duration;
 
@@ -127,6 +128,7 @@ async fn collect_and_write(job: &JobCtx, counters: &mut Counters) -> Result<Opti
         .unwrap_or(0);
     let mut hits: Vec<Hit> = Vec::new();
     let mut invalid: Vec<String> = Vec::new();
+    let mut incomplete: Vec<String> = Vec::new();
     if !tags_setting.is_empty() {
         let per_tag = i64::try_from(MOVIE_SORT.len() + TV_SORT.len()).unwrap_or(0);
         counters.total = i64::try_from(tags.len())
@@ -148,11 +150,13 @@ async fn collect_and_write(job: &JobCtx, counters: &mut Counters) -> Result<Opti
                 continue;
             }
             for media_type in ["movie", "tv"] {
-                let done = discover
+                let complete = discover
                     .process_tag(job, counters, media_type, tag, page_limit, &mut hits)
                     .await;
-                if !done {
-                    return Ok(None);
+                match complete {
+                    None => return Ok(None),
+                    Some(true) => {}
+                    Some(false) => incomplete.push(tag.clone()),
                 }
             }
         }
@@ -160,7 +164,7 @@ async fn collect_and_write(job: &JobCtx, counters: &mut Counters) -> Result<Opti
             clean_invalid(job, &tags, &tags_setting, &invalid).await?;
         }
     }
-    write(job, &hits).await?;
+    write(job, &hits, &incomplete).await?;
     Ok(Some(()))
 }
 
@@ -265,7 +269,8 @@ impl<'a> Discover<'a> {
             .map(std::sync::Arc::unwrap_or_clone)
     }
 
-    /// `processTagForType`: `false` when the run was cancelled.
+    /// `processTagForType`: `None` when the run was cancelled, otherwise
+    /// whether TMDB answered every page.
     async fn process_tag(
         &self,
         job: &JobCtx,
@@ -274,7 +279,7 @@ impl<'a> Discover<'a> {
         tag: &str,
         page_limit: i64,
         hits: &mut Vec<Hit>,
-    ) -> bool {
+    ) -> Option<bool> {
         let sorts: &[&str] = if media_type == "movie" {
             &MOVIE_SORT
         } else {
@@ -284,6 +289,7 @@ impl<'a> Discover<'a> {
         let mut query_max = page_limit.saturating_mul(len);
         let mut fixed = false;
         let mut query: i64 = 0;
+        let mut complete = true;
         while query < query_max {
             let page = if fixed { query + 1 } else { query / len + 1 };
             let sort = if fixed {
@@ -296,7 +302,7 @@ impl<'a> Discover<'a> {
                     .unwrap_or("popularity.desc")
             };
             if job.cancelled() {
-                return false;
+                return None;
             }
             match self.page(media_type, page, sort, tag).await {
                 Ok(response) => {
@@ -314,16 +320,21 @@ impl<'a> Discover<'a> {
                     }
                     report(job, true, counters);
                 }
-                Err(e) => tracing::error!(
-                    label = "Blocklisted Tags Processor",
-                    keyword_id = %tag,
-                    error_message = %format!("{e:#}"),
-                    "Error processing keyword in blocklisted tags"
-                ),
+                Err(e) => {
+                    // TMDB serves no page past 500 and refuses those with a
+                    // 400: there is nothing missing then.
+                    complete &= http_status(&e) == Some(400);
+                    tracing::error!(
+                        label = "Blocklisted Tags Processor",
+                        keyword_id = %tag,
+                        error_message = %format!("{e:#}"),
+                        "Error processing keyword in blocklisted tags"
+                    );
+                }
             }
             query += 1;
         }
-        true
+        Some(complete)
     }
 }
 
@@ -356,16 +367,24 @@ fn collect(response: &Value, media_type: &'static str, tag: &str, hits: &mut Vec
 }
 
 /// `cleanBlocklist`, then `processResults` for every collected title, in one
-/// transaction.
-async fn write(job: &JobCtx, hits: &[Hit]) -> Result<()> {
+/// transaction. The titles of the `incomplete` keywords stay: `hits` may
+/// lack them only because TMDB didn't answer.
+async fn write(job: &JobCtx, hits: &[Hit], incomplete: &[String]) -> Result<()> {
     let mut tx = Tx::begin(&job.state.db).await?;
     let doomed = tx
         .rows(
-            r#"SELECT CAST("media"."id" AS BIGINT) AS "id" FROM "media" INNER JOIN "blocklist" "blist" ON "blist"."tmdbId" = "media"."tmdbId" AND "blist"."mediaType" = "media"."mediaType" WHERE "blist"."blocklistedTags" IS NOT NULL"#,
+            r#"SELECT CAST("media"."id" AS BIGINT) AS "id", "blist"."blocklistedTags" AS "tags" FROM "media" INNER JOIN "blocklist" "blist" ON "blist"."tmdbId" = "media"."tmdbId" AND "blist"."mediaType" = "media"."mediaType" WHERE "blist"."blocklistedTags" IS NOT NULL"#,
             &[],
         )
         .await?;
-    let ids: Vec<i64> = doomed.iter().filter_map(|r| int(r, "id")).collect();
+    let ids: Vec<i64> = doomed
+        .iter()
+        .filter(|r| {
+            let tags = text(r, "tags").unwrap_or_default();
+            !incomplete.iter().any(|t| tags.contains(&format!(",{t},")))
+        })
+        .filter_map(|r| int(r, "id"))
+        .collect();
     for chunk in ids.chunks(500) {
         let list = chunk
             .iter()
@@ -469,6 +488,7 @@ fn js_int(n: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use serde_json::json;
 
     #[test]
@@ -499,6 +519,40 @@ mod tests {
             Some(String::from("B")),
             "tv names"
         );
+    }
+
+    /// TMDB knows the keyword (still cached) but fails on every page.
+    #[tokio::test]
+    async fn a_failed_page_keeps_the_keywords_titles() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve};
+        let mut h = harness(
+            "blocklist-outage",
+            json!({ "main": { "blocklistedTags": "9001", "blocklistedTagsLimit": 1 } }),
+            &[
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "status4k") VALUES (1, 'movie', 11, 6, 6), (2, 'movie', 12, 6, 6), (3, 'movie', 13, 6, 6)"#,
+                r#"INSERT INTO "blocklist" ("mediaType", "title", "tmdbId", "blocklistedTags", "mediaId") VALUES ('movie', 'A', 11, ',9001,', 1), ('movie', 'B', 12, ',9002,', 2), ('movie', 'C', 13, ',9002,9001,', 3)"#,
+            ],
+        )
+        .await?;
+        crate::tmdb::remember_for_tests("/keyword/9001", &[], json!({ "id": 9001 }));
+        // A proxy that refuses to connect stands in for the outage.
+        let proxy = format!("http://127.0.0.1:{}", serve(Vec::new()).await?);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(proxy)?)
+            .build()?;
+        let state = std::sync::Arc::get_mut(&mut h.job.state).context("the only handle")?;
+        state.tmdb = crate::tmdb::TmdbClient::new(client);
+        run(&h.job).await?;
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                &h.scratch.db,
+                r#"SELECT "tmdbId" FROM "blocklist" ORDER BY "tmdbId""#
+            )
+            .await?,
+            [11, 13],
+            "kept, but not the title of a keyword no longer set"
+        );
+        Ok(())
     }
 
     #[test]

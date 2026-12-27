@@ -560,8 +560,8 @@ impl JellyfinClient {
         items_or_empty(&body)
     }
 
-    /// `getItemsData(ids)`. While the availability sync runs, a 500 is an
-    /// empty list, as in Node.
+    /// `getItemsData(ids)`. An id Jellyfin doesn't have is left out of its
+    /// answer; a 500 is a fault of the server and says nothing about them.
     ///
     /// # Errors
     ///
@@ -589,14 +589,7 @@ impl JellyfinClient {
                     ),
                 ],
             )
-            .await;
-        let body = match body {
-            Ok(body) => body,
-            Err(JfError::Failed {
-                status: Some(500), ..
-            }) if crate::jobs::availability_sync::running() => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
+            .await?;
         items_or_empty(&body)
     }
 
