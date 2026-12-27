@@ -469,10 +469,11 @@ impl Client {
                 req = req.body(body.to_string());
             }
             let (status, data) = match req.send().await {
-                Ok(res) if res.status().is_success() => {
-                    let text = res.text().await.unwrap_or_default();
-                    return Ok(response_data(&text));
-                }
+                // A body that breaks off is no answer, not an empty one.
+                Ok(res) if res.status().is_success() => match res.text().await {
+                    Ok(text) => return Ok(response_data(&text)),
+                    Err(_) => (None, Value::Null),
+                },
                 Ok(res) => {
                     let status = res.status().as_u16();
                     if status == 429 {
@@ -546,7 +547,9 @@ impl Client {
         };
         let status = res.status().as_u16();
         if res.status().is_success() {
-            let text = res.text().await.unwrap_or_default();
+            let Ok(text) = res.text().await else {
+                return Err(Failure::Unavailable);
+            };
             return Ok(response_data(&text));
         }
         if status == 429 {

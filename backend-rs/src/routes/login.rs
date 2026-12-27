@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use super::{Outcome, Ready};
 use crate::auth::{now_ms, session_id};
-use crate::db::Bind;
+use crate::db::{Bind, Db};
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
 
@@ -127,7 +127,8 @@ pub(super) async fn start_session(ctx: &Ready<'_>, user_id: i64) -> Result<Optio
 }
 
 /// `POST /auth/logout`: soft-deletes the session; Jellyfin and Emby
-/// installs also unregister the user's device first.
+/// installs also unregister the user's device with their last session. All
+/// of a user's sessions and their paired player share that device's token.
 pub(super) fn logout<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(ctx.no_query());
@@ -152,13 +153,6 @@ pub(super) fn logout<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             .settings
             .get("/main/mediaServerType")
             .and_then(Value::as_i64);
-        // The plugin's Jellyfin owns the device; Node leaves it alone there.
-        let plugin = crate::runtime::active() && crate::runtime::plugin_mode();
-        if let (Some(2 | 3), Some(user_id), false) = (server_type, user_id, plugin) {
-            if let Err(why) = super::authjellyfin::forget_device(ctx, user_id).await {
-                return logout_failed(ctx, &why);
-            }
-        }
         let destroyed = ctx
             .state
             .db
@@ -171,8 +165,43 @@ pub(super) fn logout<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             tracing::error!("logout: database: {e:#}");
             return ctx.error(500, "Failed to destroy session.");
         }
+        // The plugin's Jellyfin owns the device; Node leaves it alone there.
+        let plugin = crate::runtime::active() && crate::runtime::plugin_mode();
+        if let (Some(2 | 3), Some(user_id), false) = (server_type, user_id, plugin) {
+            // The user is signed out by now, so a failure is only logged.
+            match signed_in(&ctx.state.db, user_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(why) = super::authjellyfin::forget_device(ctx, user_id).await {
+                        tracing::error!("logout: {why}");
+                    }
+                }
+                Err(e) => tracing::error!("logout: database: {e:#}"),
+            }
+        }
         ctx.json(&Value::Object(ok))
     })
+}
+
+/// Whether the user has a live session.
+async fn signed_in(db: &Db, user_id: i64) -> anyhow::Result<bool> {
+    let rows = db
+        .rows(
+            r#"SELECT "json" FROM "session" WHERE "expiredAt" > ?1 AND "destroyedAt" IS NULL AND "json" LIKE ?2"#,
+            &[
+                Bind::Int(now_ms()),
+                // Narrows the rows down; `7` matches `70` too.
+                Bind::Text(format!("%\"userId\":{user_id}%")),
+            ],
+        )
+        .await?;
+    Ok(rows.iter().any(|row| {
+        row.get("json")
+            .and_then(Value::as_str)
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+            .and_then(|session| session.get("userId").and_then(Value::as_i64))
+            == Some(user_id)
+    }))
 }
 
 /// Logout's catch-all 500, once the login state has been forgotten.
@@ -183,12 +212,113 @@ fn logout_failed(ctx: &Ready<'_>, why: &str) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::http::Method;
     use serde_json::json;
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
+    use crate::dbtx::scratch;
     use crate::routes::testkit::Kit;
+    use crate::simklapi::stub::{handler, Seen, Stub};
+
+    const SECRET: &str = "s3cr3t";
+
+    /// Signs out of the session `sid`.
+    async fn sign_out(kit: &Kit, sid: &str) -> anyhow::Result<u16> {
+        let signed = crate::auth::sign(sid, SECRET).unwrap_or_default();
+        let cookie = format!(
+            "connect.sid={}",
+            crate::ratings::encode_uri_component(&format!("s:{signed}"))
+        );
+        let (parts, ()) = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::COOKIE, cookie)
+            .body(())?
+            .into_parts();
+        let ready = Ready {
+            state: &kit.state,
+            shared: Arc::clone(&kit.state),
+            settings: Arc::clone(&kit.settings),
+            user: None,
+            req: &parts,
+            body: None,
+        };
+        let response = match logout(&ready).await {
+            Outcome::Done(response) => response,
+            Outcome::Forward(fallback) => fallback.respond(&parts),
+        };
+        Ok(response.status().as_u16())
+    }
+
+    #[tokio::test]
+    async fn the_jellyfin_device_goes_with_the_last_session() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("logout-device").await?;
+        let db = &scratch.db;
+        db.execute(
+            r#"INSERT INTO "user" ("id", "email", "avatar", "userType", "jellyfinUserId", "jellyfinDeviceId", "jellyfinAuthToken")
+               VALUES (7, 'ann@example.test', '', 3, 'ann', 'device', 'token')"#,
+            &[],
+        )
+        .await?;
+        let live = now_ms() + 60_000;
+        for (sid, user, expires) in [
+            ("phone", 7, live),
+            ("desktop", 7, live),
+            ("someone-else", 70, live),
+            ("expired", 7, 1),
+        ] {
+            db.execute(
+                r#"INSERT INTO "session" ("expiredAt", "id", "json") VALUES (?1, ?2, ?3)"#,
+                &[
+                    Bind::Int(expires),
+                    Bind::Text(sid.to_owned()),
+                    Bind::Text(json!({"cookie": {}, "userId": user}).to_string()),
+                ],
+            )
+            .await?;
+        }
+        let jellyfin = Stub::start(handler(|_| (200, json!({})))).await?;
+        let port = jellyfin
+            .base()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok());
+        let kit = Kit::new(
+            "logout-device",
+            db.clone(),
+            json!({
+                "sessionSecret": SECRET,
+                "main": {"mediaServerType": 2},
+                "jellyfin": {"ip": "127.0.0.1", "port": port, "useSsl": false, "urlBase": "", "apiKey": "key"}
+            }),
+        )?;
+        let token = || async {
+            let rows = db
+                .rows(
+                    r#"SELECT "jellyfinAuthToken" FROM "user" WHERE "id" = 7"#,
+                    &[],
+                )
+                .await?;
+            anyhow::Ok(
+                rows.first()
+                    .and_then(|r| r.get("jellyfinAuthToken"))
+                    .cloned(),
+            )
+        };
+
+        assert_eq!(sign_out(&kit, "phone").await?, 200);
+        assert!(jellyfin.requests().is_empty(), "the desktop still uses it");
+        assert_eq!(token().await?, Some(json!("token")));
+
+        assert_eq!(sign_out(&kit, "desktop").await?, 200);
+        let calls: Vec<String> = jellyfin.requests().iter().map(Seen::call).collect();
+        assert_eq!(calls, ["/Devices?Id=device"], "removed");
+        assert_eq!(token().await?, Some(Value::Null), "the token is dead");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn refused_sign_ins_match_the_fail2ban_filter() -> anyhow::Result<()> {
@@ -196,8 +326,8 @@ mod tests {
         let filter = regex::Regex::new(
             r#".*\[warn\]\[(API|Auth)\]\: Failed sign-in attempt.*"ip":"(?P<host>[0-9a-f.:]+)""#,
         )?;
-        let scratch = crate::dbtx::scratch::sqlite("fail2ban").await?;
-        crate::dbtx::scratch::run(
+        let scratch = scratch::sqlite("fail2ban").await?;
+        scratch::run(
             &scratch.db,
             &[r#"INSERT INTO "user" ("email", "permissions", "avatar") VALUES ('plex@example.com', 2, '')"#],
         )

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use super::stub::{config, handler, Stub};
+use super::stub::{config, handler, Stub, CUT_OFF};
 use super::*;
 
 fn oauth_error(status: u16, code: &str) -> (u16, Value) {
@@ -556,4 +556,16 @@ fn legacy_client_id_follows_legacy_simkl_client_id() {
         "",
         "the built-in ID is none"
     );
+}
+
+#[tokio::test]
+async fn a_body_that_breaks_off_is_a_failure() -> anyhow::Result<()> {
+    let stub = Stub::start(handler(|_| (CUT_OFF, json!({"shows": []})))).await?;
+    let client = config(&stub).with_token("v1-token");
+    assert_eq!(
+        client.request("/sync/all-items/shows", None).await,
+        Err(Failure::Unavailable)
+    );
+    assert_eq!(stub.paths().len(), 2, "a GET is tried once more");
+    Ok(())
 }

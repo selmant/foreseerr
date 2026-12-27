@@ -188,7 +188,7 @@ fn dates_and_buckets() {
 // sync guide (https://api.simkl.org/guides/sync).
 
 use crate::mediaactions::simklepisodes::cached_watched_coordinates;
-use crate::simklapi::stub::{config, handler, Seen, Stub};
+use crate::simklapi::stub::{config, handler, Seen, Stub, CUT_OFF};
 
 const USER: i64 = 7;
 
@@ -221,7 +221,7 @@ async fn sync_with(db: &Db, stub: &Stub) -> anyhow::Result<Value> {
         .await
         .map_err(anyhow::Error::msg)?;
     let previous = load_previous(db, USER).await?;
-    let outcome = pull(db, &client, USER, previous.as_ref()).await;
+    let outcome = pull_noting_failure(db, &client, USER, previous.as_ref()).await;
     settle(db, previous.as_ref(), outcome).await
 }
 
@@ -657,6 +657,96 @@ async fn reads_cached_episodes_of_shows_and_anime_only() -> anyhow::Result<()> {
             .await?
             .is_empty(),
         "another user's"
+    );
+    Ok(())
+}
+
+/// After the first sync something was removed from a list; Simkl's answers
+/// for what is left can't be read.
+#[tokio::test]
+async fn an_unreadable_list_removes_nothing() -> anyhow::Result<()> {
+    for answer in [
+        (CUT_OFF, json!({"shows": []})),
+        (200, json!("<html>Bad gateway</html>")),
+        (200, json!("")),
+    ] {
+        let db = linked_db().await?;
+        initial_sync(&db).await?;
+        let mut later = activities("2026-05-02T00:00:00Z");
+        set(
+            &mut later,
+            &["tv_shows", "removed_from_list"],
+            json!("2026-05-02T00:00:00Z"),
+        );
+        let (result, _) = sync_routed(&db, move |path| match path {
+            "/sync/activities" => (200, later.clone()),
+            _ => answer.clone(),
+        })
+        .await?;
+        assert_eq!(result.get("stale"), Some(&Value::Bool(true)), "failed");
+        assert_eq!(
+            cached(&db).await?,
+            ["movie:2:completed", "show:1:watching"],
+            "kept"
+        );
+        let state = load_previous(&db, USER).await?;
+        assert!(
+            state
+                .and_then(|s| s.activities)
+                .is_some_and(|a| a.contains("2026-05-01")),
+            "the next sync asks for the same changes again"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_first_sync_makes_the_next_one_wait() -> anyhow::Result<()> {
+    let db = linked_db().await?;
+    let (result, _) = sync_routed(&db, |_| (503, json!({}))).await?;
+    assert_eq!(result.get("stale"), Some(&Value::Bool(true)), "failed");
+    let state = load_previous(&db, USER)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no state row"))?;
+    assert!(!state.initial_sync_complete, "still to do");
+    let checked = state.last_checked_ms.unwrap_or_default();
+    let waiting = throttled(&state, checked + 1000).unwrap_or_default();
+    assert_eq!(waiting.get("stale"), Some(&Value::Bool(true)), "says so");
+    assert!(waiting.get("error").is_some(), "and why");
+    assert_eq!(
+        throttled(&state, checked + FIRST_SYNC_INTERVAL_MS),
+        None,
+        "but only for a moment"
+    );
+
+    initial_sync(&db).await?;
+    let state = load_previous(&db, USER)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no state row"))?;
+    assert!(state.initial_sync_complete, "done on the same row");
+    let checked = state.last_checked_ms.unwrap_or_default();
+    assert_eq!(
+        throttled(&state, checked + FIRST_SYNC_INTERVAL_MS)
+            .unwrap_or_default()
+            .get("stale"),
+        Some(&Value::Bool(false)),
+        "then every fifteen minutes, without the old error"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rejected_token_leaves_no_state_behind() -> anyhow::Result<()> {
+    let db = linked_db().await?;
+    db.execute(
+        r#"ALTER TABLE "user_settings" ADD COLUMN "simklUsername" varchar"#,
+        &[],
+    )
+    .await?;
+    sync_routed(&db, |_| (401, json!({}))).await?;
+    assert!(
+        load_previous(&db, USER).await?.is_none(),
+        "a new link syncs at once"
     );
     Ok(())
 }

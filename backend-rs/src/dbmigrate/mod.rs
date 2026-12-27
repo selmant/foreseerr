@@ -17,6 +17,8 @@ mod postgres;
 mod sqlite;
 mod synchronize;
 
+pub use postgres::ADVANCE_USER_IDS;
+
 use std::collections::HashSet;
 
 use anyhow::{bail, Context, Result};

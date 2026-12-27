@@ -1031,18 +1031,18 @@ async fn quick_user(
 }
 
 /// The Jellyfin half of `POST /auth/logout` (outside plugin mode): the
-/// user's device is deleted with the server's API key. Failures are only
-/// logged, as in Node.
+/// user's device is deleted with the server's API key, and with it the token
+/// that Jellyfin just revoked. Failures are only logged, as in Node.
 ///
 /// # Errors
 ///
-/// Fails when the user can't be read.
+/// Fails when the user can't be read or written.
 pub(super) async fn forget_device(ctx: &Ready<'_>, user_id: i64) -> Result<(), String> {
     let rows = ctx
         .state
         .db
         .rows(
-            r#"SELECT "jellyfinUserId", "jellyfinDeviceId" FROM "user" WHERE "id" = ?1"#,
+            r#"SELECT "jellyfinUserId", "jellyfinDeviceId", "jellyfinAuthToken" FROM "user" WHERE "id" = ?1"#,
             &[Bind::Int(user_id)],
         )
         .await
@@ -1074,7 +1074,19 @@ pub(super) async fn forget_device(ctx: &Ready<'_>, user_id: i64) -> Result<(), S
     )
     .await;
     match sent {
-        Ok(res) if res.status().is_success() => {}
+        Ok(res) if res.status().is_success() => {
+            // Unless the user signed in again meanwhile.
+            if let Some(token) = text("jellyfinAuthToken") {
+                ctx.state
+                    .db
+                    .execute(
+                        r#"UPDATE "user" SET "jellyfinAuthToken" = NULL WHERE "id" = ?1 AND "jellyfinAuthToken" = ?2"#,
+                        &[Bind::Int(user_id), Bind::Text(token.to_owned())],
+                    )
+                    .await
+                    .map_err(|e| format!("database: {e:#}"))?;
+            }
+        }
         Ok(res) => tracing::error!("Failed to delete Jellyfin device: {}", res.status()),
         Err(e) => tracing::error!("Failed to delete Jellyfin device: {e:#}"),
     }

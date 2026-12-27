@@ -11,6 +11,16 @@ use super::Migration;
 /// `CREATE TABLE "migrations"` as `TypeORM` writes it.
 pub(super) const MIGRATIONS_TABLE: &str = "CREATE TABLE \"migrations\" (\"id\" SERIAL NOT NULL, \"timestamp\" bigint NOT NULL, \"name\" character varying NOT NULL, CONSTRAINT \"PK_8c82d7f526340ab734260ea46be\" PRIMARY KEY (\"id\"))";
 
+/// Move the `user` id sequence past the stored ids.
+///
+/// An insert that names its id leaves the sequence behind, and the next one
+/// without an id then takes an id in use. The sequence never moves back, so
+/// the ids of removed users stay unused.
+pub const ADVANCE_USER_IDS: &str = r#"SELECT setval(s.seq, m.id)
+FROM (SELECT CAST(pg_get_serial_sequence('"user"', 'id') AS regclass) AS seq) s,
+     (SELECT MAX("id") AS id FROM "user") m
+WHERE m.id >= COALESCE(pg_sequence_last_value(s.seq), 0)"#;
+
 /// Every migration, oldest first.
 pub(super) const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -747,5 +757,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         timestamp: 1_794_666_034_616,
         name: "AddMediaPlexRatingKeys1794666034616",
         queries: &["ALTER TABLE \"media\" ADD \"plexRatingKeys\" text"],
+    },
+    // The first administrator is inserted as user 1.
+    Migration {
+        timestamp: 1_798_200_000_000,
+        name: "AdvanceUserIdSequence1798200000000",
+        queries: &[ADVANCE_USER_IDS],
     },
 ];

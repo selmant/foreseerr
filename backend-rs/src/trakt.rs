@@ -266,6 +266,9 @@ struct Tokens {
 pub struct UserRefresh {
     /// The user whose tokens these are.
     pub user_id: i64,
+    /// The Trakt account they are for (`traktUserId`), when it is known: a
+    /// refresh fails once the user has linked another one.
+    pub account: Option<String>,
 }
 
 /// Where a user's client gets fresh tokens (its `refreshTokens` callback).
@@ -561,6 +564,10 @@ impl TraktClient {
         let mut body = Map::new();
         body.insert(String::from("userId"), Value::from(refresher.user_id));
         body.insert(String::from("tokens"), Value::Object(tokens));
+        body.insert(
+            String::from("account"),
+            refresher.account.clone().map_or(Value::Null, Value::from),
+        );
         let answer = crate::routes::procstate::trakt_refresh(&Value::Object(body))
             .await
             .into_result("/trakt/refresh")

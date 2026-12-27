@@ -320,6 +320,12 @@ impl NewUser {
             r#"INSERT INTO "user" ({id_column}{INSERT_COLUMNS}) VALUES ({id_value}{values}) RETURNING CAST("id" AS BIGINT)"#
         );
         let id = db.scalar(&sql, &binds).await?;
+        if self.id.is_some() && db.is_postgres() {
+            // The user exists either way, so a failure isn't the sign-in's.
+            if let Err(e) = db.execute(crate::dbmigrate::ADVANCE_USER_IDS, &[]).await {
+                tracing::error!("advancing the user ids failed: {e:#}");
+            }
+        }
         let (created_at, updated_at) = dates(db, id).await?;
         let mut entity = Entity::default();
         entity.set("id", Value::from(id));
