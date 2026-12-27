@@ -413,6 +413,13 @@ fn edit<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             let Some(resolved) = resolved else {
                 return super::requestepisodes::selection_needed(ctx);
             };
+            // A watch-ahead starts where its requester is in the show.
+            if resolved.kind == "watchAhead" && before.request_user.0.id != request_user.0.id {
+                return ctx.error(
+                    409,
+                    "The request was given to another user meanwhile. Try again.",
+                );
+            }
             return super::requestepisodes::edit(ctx, &e, &body, &request_user, resolved).await;
         }
         let seasons = if tv {
@@ -855,6 +862,71 @@ mod tests {
         assert_eq!(row.status, PENDING, "not approved by the body");
         assert!(!row.ignore_quota, "no quota bypass from the body");
         assert!(!row.is_auto_request, "nor the auto-request flag");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_watch_ahead_is_not_saved_for_another_viewer() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("requestedit-viewer").await?;
+        let db = &scratch.db;
+        scratch::run(db, &PENDING_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (2, 'other@example.test', '', 32)"#,
+                r#"UPDATE "media" SET "tmdbId" = 9310002"#,
+            ],
+        )
+        .await?;
+        for language in ["en", "eng"] {
+            crate::tmdb::remember_title_for_tests(
+                "tv",
+                9_310_002,
+                language,
+                json!({
+                    "id": 9_310_002, "name": "T", "genres": [], "original_language": "en",
+                    "keywords": {"results": []}, "external_ids": {"tvdb_id": 9410},
+                }),
+            );
+        }
+        crate::tvdb::remember_for_tests(
+            "/series/9410/extended?meta=episodes&short=true",
+            json!({"data": {"seasons": [{"number": 1, "type": {"type": "official"}}]}}),
+        );
+        crate::tvdb::remember_for_tests(
+            "/series/9410/episodes/default/eng?page=0",
+            json!({"data": {"episodes": [
+                {"id": 9411, "seasonNumber": 1, "number": 1, "name": "One", "aired": "2020-01-01"},
+            ]}}),
+        );
+        let kit = Kit::new(
+            "requestedit-viewer",
+            db.clone(),
+            json!({
+                "main": {"partialRequestsEnabled": true},
+                "metadataSettings": {"tv": "tvdb", "anime": "tvdb"},
+            }),
+        )?;
+        let body = || {
+            json!({
+                "mediaType": "tv",
+                "episodeSelection": {"type": "watchAhead", "count": 1},
+            })
+        };
+        let held = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+        let transfer = async {
+            // The edit has looked the episodes up and waits for the lock.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            scratch::run(db, &[r#"UPDATE "media_request" SET "requestedById" = 2"#]).await?;
+            drop(held);
+            anyhow::Ok(())
+        };
+        let (answer, transferred) = tokio::join!(put(&kit, body()), transfer);
+        transferred?;
+        let (status, json) = answer?;
+        assert_eq!(status, 409, "the other viewer is elsewhere: {json}");
+        let (status, json) = put(&kit, body()).await?;
+        assert_eq!(status, 200, "asked again: {json}");
         Ok(())
     }
 

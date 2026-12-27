@@ -230,8 +230,12 @@ impl Lc {
     }
 
     /// The writes of a save ([`write_request`]); whether the request row
-    /// changed.
-    async fn write(&self, e: &mut Entity, with_row: bool) -> Result<bool> {
+    /// changed, for [`Self::after_update`].
+    ///
+    /// # Errors
+    ///
+    /// Fails on database errors.
+    pub async fn write(&self, e: &mut Entity, with_row: bool) -> Result<bool> {
         write_request(&self.state.db, e, with_row).await
     }
 
