@@ -1128,8 +1128,9 @@ mod tests {
                 &[],
             )
             .await?;
+        let list: super::super::Native = list;
         for (route, uri, viewer, full) in [
-            (list as super::super::Native, "/api/v1/request", USER, false),
+            (list, "/api/v1/request", USER, false),
             (of_user, "/api/v1/user/2/requests", USER, false),
             (list, "/api/v1/request", ADMIN, true),
             (of_user, "/api/v1/user/2/requests", ADMIN, true),
