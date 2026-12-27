@@ -3830,6 +3830,7 @@
   "i18n.usersettings": "User Settings",
   "i18n.versions": "{count, plural, one {Version} other {Versions}}: {versions}",
   "i18n.view": "View",
+  "i18n.waitingForDownload": "Waiting",
   "pages.errormessagewithcode": "{statusCode} - {error}",
   "pages.internalservererror": "Internal Server Error",
   "pages.oops": "Oops",

@@ -5,6 +5,7 @@ const globalMessages = defineMessages('i18n', {
   partiallyavailable: 'Partially Available',
   deleted: 'Deleted',
   processing: 'Processing',
+  waitingForDownload: 'Waiting',
   unavailable: 'Unavailable',
   notrequested: 'Not Requested',
   requested: 'Requested',

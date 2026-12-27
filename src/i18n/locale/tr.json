@@ -1235,6 +1235,7 @@
   "i18n.unavailable": "Kullanılamıyor",
   "i18n.usersettings": "Kullanıcı Ayarları",
   "i18n.view": "Görüntüle",
+  "i18n.waitingForDownload": "Bekliyor",
   "pages.errormessagewithcode": "{statusCode} - {error}",
   "pages.internalservererror": "Dahili Sunucu Hatası",
   "pages.oops": "Hata",
