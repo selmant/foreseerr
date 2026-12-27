@@ -6,6 +6,7 @@
 //! restart (see `restartFlag`).
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -84,6 +85,16 @@ pub fn failure_in(err: &anyhow::Error) -> Option<String> {
         .map(describe)
 }
 
+/// For calls to the metadata services (TMDB, TVDB, `AniList`), which answer
+/// in seconds. Requests wait for them under a lock, and nothing ends a
+/// handler early, not even its client leaving.
+pub const METADATA_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// The longest silence on any call. Only for a server that takes the
+/// connection and never answers: calls with a limit of their own have a
+/// shorter one, and a slow download keeps going while data arrives.
+const SILENCE_TIMEOUT: Duration = Duration::from_mins(10);
+
 /// Build the client.
 ///
 /// # Errors
@@ -95,6 +106,7 @@ pub fn client(
     extra_ca: Option<&Path>,
 ) -> Result<reqwest::Client> {
     builder(settings, version, extra_ca)?
+        .read_timeout(SILENCE_TIMEOUT)
         .build()
         .context("building the outgoing HTTP client")
 }

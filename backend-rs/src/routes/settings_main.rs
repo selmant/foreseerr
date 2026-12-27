@@ -464,10 +464,9 @@ async fn tautulli_check(ctx: &Ready<'_>, url: &str) -> bool {
         == Some(true)
 }
 
-/// `POST /settings/tautulli`. Node assigns the body into its in-memory
-/// settings before checking the connection and keeps it there unsaved
-/// when there is no hostname or the check fails; so does this handler
-/// (`mutate_unsaved`).
+/// `POST /settings/tautulli`: saved once the connection works, or without
+/// a check when there is no hostname (Tautulli removed). A failed check
+/// changes nothing.
 fn tautulli<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     Box::pin(async move {
         try_forward!(admin(ctx));
@@ -492,49 +491,30 @@ fn tautulli<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         else {
             return Outcome::forward(String::from("tautulli is not an object"));
         };
-        let before = current.clone();
         let assign = |t: &mut Map<String, Value>| {
             for (k, v) in &body {
                 t.insert(k.clone(), v.clone());
             }
         };
         assign(&mut current);
-        // Node's in-memory copy only differs from the file when the body
-        // changed something.
-        let unchanged = current == before;
-        // `Object.assign(settings.tautulli, req.body)` lands in Node's
-        // shared settings before anything else; requests in between see it.
-        if !unchanged {
-            let kept = ctx
-                .state
-                .settings
-                .mutate_unsaved(|doc| {
-                    if let Some(t) = doc.get_mut("tautulli").and_then(Value::as_object_mut) {
-                        assign(t);
-                    }
-                })
-                .await;
-            if let Err(e) = kept {
-                return Outcome::forward(format!("reading the settings failed: {e:#}"));
+        if truthy(current.get("hostname")) {
+            let url = match tautulli_url(&current) {
+                Some(url) => Some(url),
+                // `new URL` throws on the port, so axios never sends anything.
+                None if port_breaks_url(&current) => None,
+                None => {
+                    return Outcome::forward(String::from(
+                        "a Tautulli URL axios would build oddly",
+                    ));
+                }
+            };
+            let passed = match url {
+                Some(url) => tautulli_check(ctx, &url).await,
+                None => false,
+            };
+            if !passed {
+                return ctx.error(500, "Unable to connect to Tautulli.");
             }
-        }
-        if !truthy(current.get("hostname")) {
-            return ctx.json(&Value::Object(current));
-        }
-        let url = match tautulli_url(&current) {
-            Some(url) => Some(url),
-            // `new URL` throws on the port, so axios never sends anything.
-            None if port_breaks_url(&current) => None,
-            None => {
-                return Outcome::forward(String::from("a Tautulli URL axios would build oddly"));
-            }
-        };
-        let passed = match url {
-            Some(url) => tautulli_check(ctx, &url).await,
-            None => false,
-        };
-        if !passed {
-            return ctx.error(500, "Unable to connect to Tautulli.");
         }
         let saved = try_saved!(
             change_settings(ctx, |doc| {
@@ -919,5 +899,68 @@ mod tests {
             slider_in(&json!({"type": 1.5, "enabled": true, "title": "t", "data": "x"})).is_none(),
             "integer type"
         );
+    }
+
+    #[tokio::test]
+    async fn tautulli_is_removed_for_good_and_a_failed_check_changes_nothing() -> anyhow::Result<()>
+    {
+        let scratch = crate::dbtx::scratch::sqlite("tautulli-save").await?;
+        let working = json!({"hostname": "tautulli.local", "port": 8181, "apiKey": "key"});
+        let kit = crate::routes::testkit::Kit::new(
+            "tautulli-save",
+            scratch.db.clone(),
+            json!({"tautulli": working}),
+        )?;
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(doc) = doc.as_object_mut() {
+                    doc.insert(String::from("tautulli"), working.clone());
+                }
+            })
+            .await?;
+        let post = |body: Value| async {
+            let (parts, ()) = axum::http::Request::post("/api/v1/settings/tautulli")
+                .header("content-type", "application/json")
+                .header("content-length", body.to_string().len())
+                .body(())?
+                .into_parts();
+            let ready = Ready {
+                state: &kit.state,
+                shared: std::sync::Arc::clone(&kit.state),
+                settings: std::sync::Arc::clone(&kit.settings),
+                user: Some(crate::auth::CurrentUser {
+                    id: 1,
+                    permissions: ADMIN,
+                    webpush_enabled: false,
+                    locale: None,
+                    show_adult: false,
+                }),
+                req: &parts,
+                body: Some(body),
+            };
+            match tautulli(&ready).await {
+                Outcome::Done(response) => Ok(response.status().as_u16()),
+                Outcome::Forward(_) => anyhow::bail!("not answered"),
+            }
+        };
+
+        // A port that was just closed refuses the connection.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let refused = closed.local_addr()?.port();
+        drop(closed);
+        let status =
+            post(json!({"hostname": "127.0.0.1", "port": refused, "apiKey": "wrong"})).await?;
+        assert_eq!(status, 500);
+        let current = kit.state.settings.current().await?;
+        assert_eq!(current.get("/tautulli"), Some(&working), "still in use");
+
+        let status = post(json!({"hostname": "", "port": 0, "apiKey": ""})).await?;
+        assert_eq!(status, 200);
+        let file = std::fs::read(kit.state.env.config_dir.join("settings.json"))?;
+        let saved: Value = serde_json::from_slice(&file)?;
+        assert_eq!(saved.pointer("/tautulli/hostname"), Some(&json!("")));
+        assert_eq!(saved.pointer("/tautulli/apiKey"), Some(&json!("")));
+        Ok(())
     }
 }

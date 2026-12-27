@@ -23,6 +23,8 @@ const RT_APP_ID: &str = "79FRDP12PN";
 const IMDB_BASE: &str = "https://api.radarr.video/v1";
 /// `ExternalAPI`'s default TTL, which the RT and `IMDb` calls use.
 const DEFAULT_TTL: Duration = Duration::from_mins(5);
+/// The longest a title page waits for Rotten Tomatoes or the `IMDb` proxy.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// `MDBList` ratings TTLs by the title's age.
 const MDBLIST_HOT: Duration = Duration::from_hours(24);
 const MDBLIST_WARM: Duration = Duration::from_hours(168);
@@ -68,9 +70,8 @@ impl Ratings {
     ///
     /// # Errors
     ///
-    /// Fails when Rotten Tomatoes or the `IMDb` proxy can't be reached, which
-    /// makes Node's route fail too; `MDBList` failures are swallowed as in
-    /// Node.
+    /// Fails when Rotten Tomatoes or the `IMDb` proxy can't be reached and
+    /// the other has no rating; `MDBList` failures are swallowed.
     pub async fn combined(&self, settings: &Settings, title: &Title<'_>) -> Result<Option<Value>> {
         let mdblist_key = settings.str("/mdblist/apiKey").trim().to_owned();
         if !mdblist_key.is_empty() {
@@ -80,15 +81,32 @@ impl Ratings {
             let mapped = map_mdblist(&parsed, title.title, title.year);
             return Ok(has_any_rating(&mapped).then_some(mapped));
         }
-        let rt = if title.media_type == "movie" {
-            self.rt_movie(settings, title.title, title.year.unwrap_or(0))
-                .await?
-        } else {
-            self.rt_tv(settings, title.title, title.year).await?
+        let rt = async {
+            if title.media_type == "movie" {
+                self.rt_movie(settings, title.title, title.year.unwrap_or(0))
+                    .await
+            } else {
+                self.rt_tv(settings, title.title, title.year).await
+            }
         };
-        let imdb = match (title.media_type, title.imdb_id) {
-            ("movie", Some(imdb_id)) if !imdb_id.is_empty() => self.imdb(imdb_id).await?,
-            _ => None,
+        let imdb = async {
+            match (title.media_type, title.imdb_id) {
+                ("movie", Some(imdb_id)) if !imdb_id.is_empty() => self.imdb(imdb_id).await,
+                _ => Ok(None),
+            }
+        };
+        let (rt, imdb) = match tokio::join!(rt, imdb) {
+            (Ok(rt), Ok(imdb)) => (rt, imdb),
+            // One source's rating is worth showing while the other is down.
+            (Ok(Some(rt)), Err(e)) => {
+                tracing::warn!("{e:#}");
+                (Some(rt), None)
+            }
+            (Err(e), Ok(Some(imdb))) => {
+                tracing::warn!("{e:#}");
+                (None, Some(imdb))
+            }
+            (Err(e), Ok(None) | Err(_)) | (Ok(None), Err(e)) => return Err(e),
         };
         if rt.is_none() && imdb.is_none() {
             return Ok(None);
@@ -214,6 +232,7 @@ impl Ratings {
             let data: Value = self
                 .client
                 .post(&url)
+                .timeout(LOOKUP_TIMEOUT)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .header("x-algolia-usertoken", settings.str("/clientId"))
@@ -258,6 +277,7 @@ impl Ratings {
             let data: Value = self
                 .client
                 .get(&url)
+                .timeout(LOOKUP_TIMEOUT)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .send()

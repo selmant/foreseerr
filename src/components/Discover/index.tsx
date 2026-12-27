@@ -426,8 +426,8 @@ const Discover = () => {
                 sliderKey={`custom-slider-${slider.id}`}
                 title={slider.title ?? ''}
                 url="/api/v1/search"
-                extraParams={`query=${slider.data}`}
-                linkUrl={`/search?query=${slider.data}`}
+                extraParams={`query=${encodeURIExtraParams(slider.data ?? '')}`}
+                linkUrl={`/search?query=${encodeURIExtraParams(slider.data ?? '')}`}
               />
             );
             break;

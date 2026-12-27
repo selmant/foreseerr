@@ -143,6 +143,7 @@ async fn login(client: &reqwest::Client) -> Result<()> {
     TVDB.pace.wait().await;
     let body: Value = client
         .post(format!("{BASE_URL}/login"))
+        .timeout(crate::outbound::METADATA_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(json!({ "apiKey": API_KEY }).to_string())
@@ -191,6 +192,7 @@ pub async fn get_ttl(client: &reqwest::Client, path: &str, ttl: Duration) -> Res
     TVDB.pace.wait().await;
     let value: Value = client
         .get(&url)
+        .timeout(crate::outbound::METADATA_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))

@@ -163,3 +163,27 @@ async fn removal_before_dispatch_rejects_a_queued_stale_connection() -> Result<(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn the_connection_test_asks_for_json_like_a_real_request() -> Result<()> {
+    for (content, passes) in [("```json\n{\"reply\": \"OK\"}\n```", true), ("OK", false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || async move {
+                axum::Json(json!({"choices": [{"message": {"content": content}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_scratch, state, conn, dir) = setup(Owner::Server, &url).await?;
+        let result = super::test(&state, &conn, Some("test")).await;
+        server.abort();
+        assert_eq!(result.is_ok(), passes, "{content}");
+        if let Ok(out) = result {
+            assert_eq!(out.get("reply"), Some(&json!("OK")));
+        }
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}

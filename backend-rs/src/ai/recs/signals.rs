@@ -166,7 +166,7 @@ async fn simkl_watched(db: &Db, user_id: i64) -> Result<Vec<(Key, Option<String>
         .rows(
             &format!(
                 r#"SELECT "simklType", "animeType", CAST("tmdbId" AS BIGINT) AS "tmdbId", {} AS "at" FROM "simkl_sync_item" WHERE "userId" = ?1 AND "tmdbId" IS NOT NULL AND "lastWatchedAt" IS NOT NULL"#,
-                db.iso_sql(r#""lastWatchedAt""#)
+                crate::naivetime::select(db, r#""lastWatchedAt""#)
             ),
             &[Bind::Int(user_id)],
         )
@@ -175,7 +175,10 @@ async fn simkl_watched(db: &Db, user_id: i64) -> Result<Vec<(Key, Option<String>
         .iter()
         .filter_map(|row| {
             let id = row.get("tmdbId").and_then(Value::as_i64)?;
-            let at = row.get("at").and_then(Value::as_str).map(str::to_owned);
+            let at = row
+                .get("at")
+                .and_then(Value::as_str)
+                .and_then(|at| crate::naivetime::read(db, at));
             Some(((simkl_kind(row), id), at))
         })
         .collect())

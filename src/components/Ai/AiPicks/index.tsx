@@ -1,5 +1,3 @@
-import { visibleAiPicks } from '@shared/lib/aiVisibility';
-import { Permission } from '@shared/lib/permissions';
 import AiPickCard from '@app/components/Ai/AiPickCard';
 import RecentRequests from '@app/components/Ai/AiPicks/RecentRequests';
 import WeeklyPicks from '@app/components/Ai/AiPicks/WeeklyPicks';
@@ -11,10 +9,10 @@ import {
 } from '@app/components/Ai/useAiRun';
 import Alert from '@app/components/Common/Alert';
 import Button from '@app/components/Common/Button';
-import TitleCard from '@app/components/TitleCard';
 import PageTitle from '@app/components/Common/PageTitle';
 import type { SegmentedOption } from '@app/components/Common/SegmentedControl';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
+import TitleCard from '@app/components/TitleCard';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
@@ -26,9 +24,9 @@ import {
   ArrowRightIcon,
   CheckIcon,
   GlobeAltIcon,
+  LightBulbIcon,
   MagnifyingGlassIcon,
   PlusIcon,
-  LightBulbIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { DiscoverSliderType } from '@shared/constants/discover';
@@ -45,6 +43,8 @@ import type {
   AiTaste,
   AiVerdict,
 } from '@shared/interfaces/api/aiInterfaces';
+import { visibleAiPicks } from '@shared/lib/aiVisibility';
+import { Permission } from '@shared/lib/permissions';
 import axios from 'axios';
 import { useEffect, useRef, useState } from 'react';
 import { useIntl } from 'react-intl';
@@ -279,6 +279,14 @@ const AiPicks = () => {
 
   const working = starting || isWorking(run);
   const saveFeedback = useAiFeedback(run, mutateRun);
+  const picks = visibleAiPicks(
+    run?.result?.picks ?? [],
+    settings.currentSettings,
+    hasPermission([Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST], {
+      type: 'or',
+    }),
+    run?.request.availability
+  );
 
   const start = async (request: AiRecommendRequest) => {
     setStarting(true);
@@ -678,7 +686,7 @@ const AiPicks = () => {
               <p className="mt-1 flex flex-wrap items-center gap-x-3 text-xs text-gray-500">
                 <span>
                   {intl.formatMessage(messages.pickedFrom, {
-                    picks: run.result.picks.length,
+                    picks: picks.length,
                     candidates: run.result.candidates,
                   })}
                 </span>
@@ -734,15 +742,7 @@ const AiPicks = () => {
             {intl.formatMessage(messages.feedbackHint)}
           </p>
           <ul className="cards-vertical">
-            {visibleAiPicks(
-              run.result.picks,
-              settings.currentSettings,
-              hasPermission(
-                [Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST],
-                { type: 'or' }
-              ),
-              run.request.availability
-            ).map((pick) => (
+            {picks.map((pick) => (
               <li key={`${pick.mediaType}-${pick.tmdbId}`}>
                 <AiPickCard pick={pick} onFeedback={onFeedback} canExpand />
               </li>

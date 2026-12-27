@@ -140,7 +140,7 @@ struct NewIssue {
 }
 
 fn new_issue(ctx: &Ready<'_>) -> Result<NewIssue, super::Fallback> {
-    use super::params::body_int;
+    use super::params::{body_int, body_int_or_text};
     let body = body_object(ctx)?;
     let user_id = match body.get("userId") {
         None | Some(Value::Null) => None,
@@ -152,8 +152,8 @@ fn new_issue(ctx: &Ready<'_>) -> Result<NewIssue, super::Fallback> {
         message: opt_text(body, "message")?.ok_or_else(|| required("message"))?,
         media_id: body_int(body, "mediaId")?.ok_or_else(|| required("mediaId"))?,
         user_id,
-        problem_season: body_int(body, "problemSeason")?,
-        problem_episode: body_int(body, "problemEpisode")?,
+        problem_season: body_int_or_text(body, "problemSeason")?,
+        problem_episode: body_int_or_text(body, "problemEpisode")?,
     })
 }
 
