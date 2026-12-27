@@ -227,6 +227,15 @@ fn same_instance(a: &Value, b: &Value) -> bool {
     same_address(a, b) || (!first.is_empty() && first == key(b))
 }
 
+// A reverse proxy may route paths differing only in case to different servers.
+fn base_path(server: &Value) -> &str {
+    server
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim_matches('/')
+}
+
 fn same_address(a: &Value, b: &Value) -> bool {
     let text = |server: &Value, key: &str| {
         server
@@ -476,6 +485,7 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         };
         if button_label(slot).is_some()
             && (!same_address(slot, &updated)
+                || base_path(slot) != base_path(&updated)
                 || truthy(slot.get("useSsl")) != truthy(updated.get("useSsl")))
         {
             return Err(Box::new(ctx.error(
@@ -509,26 +519,42 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     // marked failed.
     let _server = serviceslot::write_guard(kind.media_type(), id).await;
     let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
-    // Retire before removing the settings entry. On a database error
-    // the entire transaction rolls back and DELETE can be retried.
+    // The settings write removes the routing destination and records the
+    // unfinished commit together. An interrupted DELETE can be repeated by ID.
+    let marker = serviceslot::retirement_key(kind.media_type(), id);
     let settings = match ctx.state.settings.current().await {
         Ok(settings) => settings,
         Err(err) => return Outcome::forward(format!("reading servers: {err:#}")),
     };
     let servers = serviceslot::servers_in(settings.data(), serviceslot::section(kind.media_type()));
-    if serviceslot::labelled(servers, id).is_some() {
-        if let Err(err) = serviceslot::retire(&ctx.state.db, kind.media_type(), id).await {
-            tracing::error!("Retiring {} server {id} failed: {err:#}", kind.name());
-            return ctx.error(500, "Unable to retire the server. Retry deletion.");
+    let retry = settings.data().get(&marker) == Some(&Value::Bool(true))
+        && find_index(servers, id).is_none();
+    let retirement = if retry || serviceslot::labelled(servers, id).is_some() {
+        match serviceslot::stage_retirement(&ctx.state.db, kind.media_type(), id).await {
+            Ok(tx) => Some(tx),
+            Err(err) => {
+                tracing::error!("Retiring {} server {id} failed: {err:#}", kind.name());
+                return ctx.error(500, "Unable to retire the server. Retry deletion.");
+            }
         }
-    }
+    } else {
+        None
+    };
     let removed = mutate(ctx, |doc| {
+        if retry {
+            return Ok(Value::Null);
+        }
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
             return Err(Box::new(not_found(ctx)));
         };
         let removed = list.remove(index);
         requesttargets::forget_default(doc, kind.media_type(), id);
+        if retirement.is_some() {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(marker.clone(), Value::Bool(true));
+            }
+        }
         Ok(removed)
     })
     .await;
@@ -536,6 +562,30 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(removed) => removed,
         Err(outcome) => return outcome,
     };
+    if let Some(tx) = retirement {
+        if let Err(err) = tx.commit().await {
+            tracing::error!(
+                "Committing retirement of {} server {id}: {err:#}",
+                kind.name()
+            );
+            return ctx.error(
+                500,
+                "Server disabled. Retry deletion by ID to finish cleanup.",
+            );
+        }
+        if let Err(err) = ctx
+            .state
+            .settings
+            .update(|doc| {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.remove(&marker);
+                }
+            })
+            .await
+        {
+            tracing::warn!("Cleanup committed but retirement marker remains: {err:#}");
+        }
+    }
     forget_releases(ctx, kind, id).await;
     ctx.json(&removed)
 }
@@ -1136,6 +1186,18 @@ mod tests {
             [1, 4, 5, 1]
         );
         db.execute("DROP TRIGGER retirement_failure", &[]).await?;
+        let blocked = kit.state.env.config_dir.join("settings.json.tmp");
+        std::fs::create_dir(&blocked)?;
+        assert_eq!(drop_server(&kit, 4).await?, 500, "settings write fails");
+        std::fs::remove_dir(&blocked)?;
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
+            [1, 4, 5, 1]
+        );
+        assert_eq!(
+            ints(db, r#"SELECT "serviceId" FROM "media_service_status""#).await?,
+            [4]
+        );
         assert_eq!(drop_server(&kit, 4).await?, 200, "deleted");
         assert_eq!(
             ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
@@ -1159,6 +1221,53 @@ mod tests {
             (201, Some(6)),
             "nor does the next labelled one"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_after_settings_were_saved_finishes_retirement() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("arrsettings-resume").await?;
+        let db = &scratch.db;
+        scratch::run(db,&[
+            r#"INSERT INTO "media" ("id","mediaType","tmdbId") VALUES (1,'movie',603)"#,
+            r#"INSERT INTO "media_request" ("id","status","type","mediaId","isServiceRequest","serverId") VALUES (1,2,'movie',1,true,4)"#,
+        ]).await?;
+        let kit = Kit::new("arrsettings-resume", db.clone(), json!({}))?;
+        let key = serviceslot::retirement_key("movie", 4);
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(key.clone(), Value::Bool(true));
+                }
+            })
+            .await?;
+        assert_eq!(drop_server(&kit, 4).await?, 200);
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request""#).await?,
+            [3]
+        );
+        assert!(kit
+            .state
+            .settings
+            .current()
+            .await?
+            .data()
+            .get(&key)
+            .is_none());
+        assert_eq!(drop_server(&kit, 4).await?, 404);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_proxy_path_cannot_be_replaced_by_changing_case() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("arrsettings-case").await?;
+        let kit = Kit::new("arrsettings-case", scratch.db.clone(), json!({}))?;
+        let (status, Some(id)) = id_of(&add(&kit, dub(&json!({"baseUrl":"/Dub"}))).await?) else {
+            anyhow::bail!("no id")
+        };
+        assert_eq!(status, 201);
+        assert_eq!(put(&kit, id, dub(&json!({"baseUrl":"/dub"}))).await?.0, 400);
         Ok(())
     }
 

@@ -22,11 +22,26 @@ use crate::settings::Settings;
 
 // Serialize final scan writes, file removal and retirement per server.
 // Acquire this before REQUEST_LOCK. Never hold it during scan lookups.
-static SERVER_WRITES: std::sync::LazyLock<crate::routes::procstate::KeyLock<(String, i64)>> =
-    std::sync::LazyLock::new(Default::default);
+type ServerLock = std::sync::Arc<tokio::sync::RwLock<()>>;
+type ServerLocks = std::sync::Mutex<BTreeMap<(String, i64), ServerLock>>;
+static SERVER_WRITES: std::sync::LazyLock<ServerLocks> = std::sync::LazyLock::new(Default::default);
 
-pub(crate) async fn write_guard(kind: &str, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
-    SERVER_WRITES.acquire((kind.to_owned(), id)).await
+pub(crate) fn server_lock(kind: &str, id: i64) -> ServerLock {
+    std::sync::Arc::clone(
+        crate::sync::lock(&SERVER_WRITES)
+            .entry((kind.to_owned(), id))
+            .or_default(),
+    )
+}
+
+pub(crate) async fn write_guard(kind: &str, id: i64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    server_lock(kind, id).write_owned().await
+}
+
+/// The settings marker survives a crash between disabling the destination
+/// and committing the database changes.
+pub(crate) fn retirement_key(kind: &str, id: i64) -> String {
+    format!("pendingRetirement-{kind}-{id}")
 }
 
 /// `MediaStatus` values.
@@ -480,7 +495,16 @@ pub async fn highest_used_id(db: &Db, media_type: &str, for_labelled: bool) -> R
 /// # Errors
 ///
 /// Fails on database errors, with nothing changed.
+#[cfg(test)]
 pub async fn retire(db: &Db, media_type: &str, server_id: i64) -> Result<()> {
+    stage_retirement(db, media_type, server_id)
+        .await?
+        .commit()
+        .await
+}
+
+/// Keep all cleanup reversible until the settings file has been replaced.
+pub(crate) async fn stage_retirement(db: &Db, media_type: &str, server_id: i64) -> Result<Tx> {
     let open = format!(
         r#"SELECT r."id" FROM "media_request" r WHERE r."type" = ?1 AND r."status" IN ({PENDING}, {APPROVED}, {FAILED}) AND {}"#,
         Slot::Service(server_id).sql("r")
@@ -503,7 +527,7 @@ pub async fn retire(db: &Db, media_type: &str, server_id: i64) -> Result<()> {
             .context("retiring a labelled server")?;
     }
     crate::requesttargets::forget_server(&mut tx, media_type, server_id).await?;
-    tx.commit().await
+    Ok(tx)
 }
 
 #[cfg(test)]
