@@ -488,7 +488,6 @@ fn js_int(n: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
     use serde_json::json;
 
     #[test]
@@ -540,7 +539,8 @@ mod tests {
         let client = reqwest::Client::builder()
             .proxy(reqwest::Proxy::all(proxy)?)
             .build()?;
-        let state = std::sync::Arc::get_mut(&mut h.job.state).context("the only handle")?;
+        let state = std::sync::Arc::get_mut(&mut h.job.state)
+            .ok_or_else(|| anyhow::anyhow!("the only handle"))?;
         state.tmdb = crate::tmdb::TmdbClient::new(client);
         run(&h.job).await?;
         assert_eq!(
