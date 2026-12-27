@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::scanbase::{Scan, AVAILABLE, DELETED, PARTIAL, PROCESSING, UNKNOWN};
+use super::scanbase::{Scan, AVAILABLE, BLOCKLISTED, DELETED, PARTIAL, PROCESSING, UNKNOWN};
 use crate::clock::Utc;
 use crate::db::{Bind, Db, MediaRow, RequestRow, SeasonRow};
 use crate::lifecycle::{Lc, APPROVED, COMPLETED, DECLINED};
@@ -201,6 +201,10 @@ pub fn rollup_show_status(
     {
         return PARTIAL;
     }
+    // Only files lift a blocklist: they complete the show's requests.
+    if previous == Some(BLOCKLISTED) {
+        return BLOCKLISTED;
+    }
     if (scanned.is_empty() && previous != Some(DELETED))
         || seasons
             .iter()
@@ -325,8 +329,9 @@ pub fn apply_movie(existing: &MediaRow, o: &MovieOpts, defer: bool) -> (MediaRow
         } else if !o.processing && !o.has_file && previous == PROCESSING {
             UNKNOWN
         } else if o.processing {
-            if previous == DELETED {
-                DELETED
+            // Only a file lifts a blocklist: it completes the movie's requests.
+            if matches!(previous, DELETED | BLOCKLISTED) {
+                previous
             } else {
                 PROCESSING
             }
@@ -1479,6 +1484,51 @@ mod tests {
             Some((PROCESSING, Some(0), Some(5))),
             "created processing"
         );
+    }
+
+    #[test]
+    fn only_files_lift_a_blocklist() {
+        let blocked = movie(BLOCKLISTED);
+        let (m, changed) = apply_movie(&blocked, &radarr(true, false), true);
+        assert_eq!(m.status, BLOCKLISTED, "a wanted movie");
+        assert!(changed, "its ids are still saved");
+        assert_eq!((m.service_id, m.external_service_id), (Some(0), Some(5)));
+        let (m, _) = apply_movie(&blocked, &radarr(false, false), true);
+        assert_eq!(m.status, BLOCKLISTED, "an unmonitored movie");
+        let (m, _) = apply_movie(&blocked, &radarr(false, true), true);
+        assert_eq!(m.status, AVAILABLE, "a downloaded movie");
+
+        let blocked = MediaRow {
+            status4k: BLOCKLISTED,
+            ..show(vec![season(1, UNKNOWN, UNKNOWN)], BLOCKLISTED)
+        };
+        let o = ShowOpts {
+            service_id: Some(3),
+            rating_key: Some(String::from("rk")),
+            ..ShowOpts::default()
+        };
+        let statuses = |m: &MediaRow| (m.status, m.status4k);
+        let wanted = ProcessableSeason {
+            processing: true,
+            ..scanned(1, 10, 0)
+        };
+        let after = apply_show(&blocked, &[wanted], &o, false, 0, true).after;
+        assert_eq!(statuses(&after), (BLOCKLISTED, BLOCKLISTED), "wanted");
+        assert_eq!(
+            after.seasons.first().map(|s| s.status),
+            Some(PROCESSING),
+            "the season is still recorded"
+        );
+        assert_eq!(after.service_id, Some(3), "and the server");
+        assert_eq!(after.plex_rating_keys(), ["rk"], "and the rating key");
+        for idle in [vec![], vec![scanned(1, 10, 0)]] {
+            let after = apply_show(&blocked, &idle, &o, false, 0, false).after;
+            assert_eq!(statuses(&after), (BLOCKLISTED, BLOCKLISTED), "no files");
+        }
+        let after = apply_show(&blocked, &[scanned(1, 10, 4)], &o, false, 0, false).after;
+        assert_eq!(statuses(&after), (PARTIAL, BLOCKLISTED), "some files");
+        let after = apply_show(&blocked, &[scanned(1, 10, 10)], &o, false, 0, false).after;
+        assert_eq!(statuses(&after), (AVAILABLE, BLOCKLISTED), "all files");
     }
 
     // radarr.test.ts / sonarr.test.ts: resets settled at the end of a run.

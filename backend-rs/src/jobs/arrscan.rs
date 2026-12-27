@@ -216,18 +216,18 @@ impl ArrRun<'_> {
         query: &[(&str, String)],
     ) -> Result<Vec<Value>> {
         let job = self.scan.job;
+        let call = job.state.servarr.call(
+            server,
+            reqwest::Method::GET,
+            path,
+            query,
+            None,
+            api_timeout(&job.settings),
+        );
         let answer = job
-            .state
-            .servarr
-            .call(
-                server,
-                reqwest::Method::GET,
-                path,
-                query,
-                None,
-                api_timeout(&job.settings),
-            )
-            .await?;
+            .unless_cancelled(call)
+            .await
+            .ok_or_else(|| anyhow!("Sync was aborted."))??;
         match answer {
             Value::Array(items) => Ok(items),
             Value::Null
@@ -298,6 +298,7 @@ impl ArrRun<'_> {
         }
         let flags = cleanup_flags(&self.servers, self.enable4k(), &results);
         self.recheck_resets(flags).await?;
+        scan.check()?;
         {
             let pursued = std::mem::take(&mut *lock(&self.pursued));
             scan.resolve_resets(&|tmdb_id, four_k, season| {
@@ -334,7 +335,11 @@ impl ArrRun<'_> {
                 seasons.extend(numbers.iter().copied().map(Some));
             }
         }
+        // The qualities with a server that stopped answering: waiting for its
+        // timeout once per title could take hours.
+        let mut silent = HashSet::new();
         for ((media_id, four_k), seasons) in candidates {
+            self.scan.check()?;
             let db = &self.scan.job.state.db;
             let Some(media) = db.media_by_ids(&[media_id], false).await?.pop() else {
                 continue;
@@ -358,15 +363,25 @@ impl ArrRun<'_> {
                         .collect(),
                 }
             };
+            if silent.contains(&four_k) {
+                lock(&self.pursued)
+                    .unconfirmed
+                    .insert((media.tmdb_id, four_k));
+                continue;
+            }
             for id in ids {
-                self.rescan(id, media.tmdb_id, four_k).await;
+                if !self.rescan(id, media.tmdb_id, four_k).await {
+                    silent.insert(four_k);
+                    break;
+                }
             }
         }
         Ok(())
     }
 
-    /// Process the title `id` again from every server of its quality.
-    async fn rescan(&mut self, id: i64, tmdb_id: i64, four_k: bool) {
+    /// Process the title `id` again from every server of its quality;
+    /// `false` once one of them doesn't answer at all.
+    async fn rescan(&mut self, id: i64, tmdb_id: i64, four_k: bool) -> bool {
         let (path, key, noun) = self.arr.lookup();
         for server in self.servers.clone() {
             if self.server_4k(&server) != four_k {
@@ -390,9 +405,21 @@ impl ArrRun<'_> {
                         self.arr.name(),
                         js_string(server.get("name"))
                     );
+                    // An error status is an answer: the next title may be fine.
+                    if e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.status().is_none())
+                    {
+                        self.scan.warn(&format!(
+                            "{} server {} stopped answering. Not resetting the titles left to check.",
+                            self.arr.name(),
+                            js_string(server.get("name"))
+                        ));
+                        return false;
+                    }
                 }
             }
         }
+        true
     }
 
     fn mark_scanned(&self, id: i64) {
@@ -641,6 +668,7 @@ impl ArrRun<'_> {
                 continue;
             }
             for media in self.processing_media(four_k).await? {
+                self.scan.check()?;
                 self.cleanup_one(media, four_k, title_kind).await?;
             }
         }
@@ -964,6 +992,99 @@ mod tests {
                 .await?,
             [APPROVED, 3, APPROVED],
             "and only its request declined"
+        );
+        Ok(())
+    }
+
+    const ABANDONED_MOVIES: &str = r#"[{"id":1,"tmdbId":7101,"monitored":false,"hasFile":false},{"id":2,"tmdbId":7102,"monitored":false,"hasFile":false},{"id":3,"tmdbId":7103,"monitored":false,"hasFile":false}]"#;
+
+    #[tokio::test]
+    async fn a_silent_server_is_not_asked_about_every_title() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // The others would be reset if they were asked about.
+        let port = serve(vec![
+            ("tmdbId=7101", 0, ""),
+            ("/api/v3/movie", 200, ABANDONED_MOVIES),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-silent-server",
+            json!({
+                "network": { "apiRequestTimeout": 2000 },
+                "radarr": [radarr(port, 0, "")],
+            }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        run_radarr(&h.job).await?;
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                &h.scratch.db,
+                r#"SELECT "status" FROM "media" ORDER BY "id""#
+            )
+            .await?,
+            [PROCESSING, PROCESSING, PROCESSING],
+            "the rest wait for the next scan"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_the_recheck() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        use std::time::Duration;
+        const STATUSES: &str = r#"SELECT "status" FROM "media" ORDER BY "id""#;
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // 7101 is confirmed as abandoned, 7102 was downloaded since, and the
+        // question about 7103 is never answered.
+        let port = serve(vec![
+            (
+                "tmdbId=7102",
+                200,
+                r#"[{"id":2,"tmdbId":7102,"monitored":true,"hasFile":true}]"#,
+            ),
+            ("tmdbId=7103", 0, ""),
+            ("/api/v3/movie", 200, ABANDONED_MOVIES),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-cancelled-recheck",
+            json!({
+                "network": { "apiRequestTimeout": 0 },
+                "radarr": [radarr(port, 0, "")],
+            }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        let db = &h.scratch.db;
+        let cancel = async {
+            while crate::dbtx::scratch::ints(db, STATUSES).await?.get(1) == Some(&PROCESSING) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            h.job.cancel();
+            anyhow::Ok(())
+        };
+        let both = async { tokio::join!(run_radarr(&h.job), cancel) };
+        let (ran, cancelled) = tokio::time::timeout(Duration::from_mins(1), both).await?;
+        ran.and(cancelled)?;
+        assert_eq!(
+            crate::dbtx::scratch::ints(db, STATUSES).await?,
+            [PROCESSING, 5, PROCESSING],
+            "nothing is reset after the cancel"
+        );
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                db,
+                r#"SELECT "status" FROM "media_request" WHERE "mediaId" <> 2 ORDER BY "id""#
+            )
+            .await?,
+            [APPROVED, APPROVED],
+            "and no request declined"
         );
         Ok(())
     }
