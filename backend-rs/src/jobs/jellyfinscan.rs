@@ -20,7 +20,7 @@ use super::scanmedia::{MovieOpts, ProcessableSeason, ShowOpts};
 use super::scantmdb::{resolve_imdb, seasons_of, show_by_tvdb, tv_show};
 use super::JobCtx;
 use crate::db::Bind;
-use crate::jellyfin::{axios_url, hostname, BROWSE_ITEM_FIELDS};
+use crate::jellyfin::{axios_url, hostname, BROWSE_ITEM_FIELDS, LIBRARY_LIST_TIMEOUT};
 use crate::libraryversions::NamedVersions;
 use crate::media::js_string;
 
@@ -33,10 +33,6 @@ pub static RECENT: Kind = Kind::library("jellyfin-recently-added-scan", "Jellyfi
 const JELLYFIN: i64 = 2;
 /// `MediaServerType.EMBY`.
 const EMBY: i64 = 3;
-
-/// Jellyfin lists a whole library in one answer, which takes a large one
-/// longer than any other call.
-const LIBRARY_LIST_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// `jellyfinFullScanner.run()` (job `jellyfin-full-scan`).
 ///

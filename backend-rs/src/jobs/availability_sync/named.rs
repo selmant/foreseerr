@@ -182,12 +182,14 @@ async fn list(
 ) -> Result<Vec<Item>, String> {
     let mut items = Vec::new();
     for library in libraries {
-        items.extend(
-            client
-                .library_titles(library, kind)
-                .await
-                .map_err(message)?,
-        );
+        let titles = client.library_titles(library, kind).await.map_err(message);
+        items.extend(titles.inspect_err(|e| {
+            tracing::warn!(
+                label = "AvailabilitySync",
+                error_message = %e,
+                "Jellyfin didn't list the enabled library {library}. Titles that are gone stay available until it does; sync the libraries in the Jellyfin settings if it was removed.",
+            );
+        })?);
     }
     Ok(items)
 }

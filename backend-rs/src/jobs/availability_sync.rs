@@ -1390,7 +1390,9 @@ impl Sync<'_> {
     /// `mediaExistsInJellyfin`.
     async fn exists_in_jellyfin(&mut self, media: &MediaRow, four_k: bool) -> InJellyfin {
         if self.named.concerns(media) {
-            return match self.beside_named(media, four_k).await {
+            let job = self.job.clone();
+            let found = job.unless_cancelled(self.beside_named(media, four_k)).await;
+            return match found.unwrap_or_else(|| Err(String::from("Job aborted"))) {
                 Ok(found) => InJellyfin {
                     exists: found.exists,
                     seasons: Some(found.seasons),

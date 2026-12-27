@@ -23,6 +23,9 @@ pub mod actions;
 
 /// `JELLYFIN_LIBRARY_TIMEOUT_MS`.
 pub const LIBRARY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Jellyfin lists a whole library in one answer, which takes a large one
+/// longer than any other call.
+pub const LIBRARY_LIST_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// `BROWSE_ITEM_FIELDS`.
 pub const BROWSE_ITEM_FIELDS: &str =
@@ -445,6 +448,7 @@ impl JellyfinClient {
         path: &str,
         params: &[(&str, String)],
         accept: &'static str,
+        limit: Duration,
     ) -> Result<reqwest::Response, JfError> {
         let url = axios_url(&self.base, path, params);
         let response = crate::outbound::send_within(
@@ -453,7 +457,7 @@ impl JellyfinClient {
                 .header(AUTHORIZATION, self.auth.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .header(ACCEPT, accept),
-            Some(LIBRARY_TIMEOUT),
+            Some(limit),
         )
         .await
         .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
@@ -465,7 +469,16 @@ impl JellyfinClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Map<String, Value>, JfError> {
-        let response = self.send(path, params, "application/json").await?;
+        self.get_within(path, params, LIBRARY_TIMEOUT).await
+    }
+
+    async fn get_within(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        limit: Duration,
+    ) -> Result<Map<String, Value>, JfError> {
+        let response = self.send(path, params, "application/json", limit).await?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
             return Err(failed(
@@ -473,7 +486,7 @@ impl JellyfinClient {
                 format!("Request failed with status code {status}"),
             ));
         }
-        let bytes = crate::outbound::body(response, Some(LIBRARY_TIMEOUT))
+        let bytes = crate::outbound::body(response, Some(limit))
             .await
             .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
         match serde_json::from_slice::<Value>(&bytes) {
@@ -647,7 +660,7 @@ impl JellyfinClient {
         media_type: &str,
     ) -> Result<Vec<Item>, JfError> {
         let body = self
-            .get(
+            .get_within(
                 "/Items",
                 &[
                     ("userId", self.user()),
@@ -662,6 +675,7 @@ impl JellyfinClient {
                     ("EnableUserData", String::from("false")),
                     ("EnableImages", String::from("false")),
                 ],
+                LIBRARY_LIST_TIMEOUT,
             )
             .await?;
         Ok(not_virtual(whole(&body)?))
@@ -1025,6 +1039,7 @@ impl JellyfinClient {
                     ("quality", String::from("90")),
                 ],
                 "image/*",
+                LIBRARY_TIMEOUT,
             )
             .await?;
         let status = response.status().as_u16();
