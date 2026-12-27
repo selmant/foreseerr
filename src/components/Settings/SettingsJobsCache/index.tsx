@@ -32,6 +32,7 @@ import { Fragment, useReducer, useState } from 'react';
 import type { MessageDescriptor } from 'react-intl';
 import { FormattedRelativeTime, useIntl } from 'react-intl';
 import useSWR from 'swr';
+import { hoursSchedule } from './schedule';
 
 const messages: { [messageName: string]: MessageDescriptor } = defineMessages(
   'components.Settings.SettingsJobsCache',
@@ -348,7 +349,7 @@ const SettingsJobs = () => {
     }, intl.formatMessage(messages.browsercacheflushed));
 
   const scheduleJob = async () => {
-    const jobScheduleCron = ['0', '0', '*', '*', '*', '*'];
+    let jobScheduleCron = ['0', '0', '*', '*', '*', '*'];
 
     try {
       if (jobModalState.job?.interval === 'seconds') {
@@ -356,7 +357,7 @@ const SettingsJobs = () => {
       } else if (jobModalState.job?.interval === 'minutes') {
         jobScheduleCron[1] = `*/${jobModalState.scheduleMinutes}`;
       } else if (jobModalState.job?.interval === 'hours') {
-        jobScheduleCron[2] = `*/${jobModalState.scheduleHours}`;
+        jobScheduleCron = hoursSchedule(jobModalState.scheduleHours).split(' ');
       } else if (jobModalState.job?.interval === 'days') {
         jobScheduleCron[2] = '1';
         jobScheduleCron[3] = `*/${jobModalState.scheduleDays}`;

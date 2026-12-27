@@ -6,7 +6,7 @@
 //! approved requests declined — only when every server of that quality was
 //! scanned and none came back empty.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -73,6 +73,15 @@ impl Arr {
             Self::Sonarr => "Sonarr",
         }
     }
+
+    /// How a title is asked for: the path, the id parameter (also the
+    /// answer's field), and what it is called.
+    const fn lookup(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Radarr => ("/movie", "tmdbId", "movie"),
+            Self::Sonarr => ("/series", "tvdbId", "series"),
+        }
+    }
 }
 
 async fn run(job: &JobCtx, arr: Arr) {
@@ -100,9 +109,10 @@ struct Cleanup {
 }
 
 /// `didScanStandard` / `didScan4k` after the servers loop: a quality is
-/// cleaned up when one of its servers was scanned, all of them have sync
-/// enabled, and none returned an empty list. `scanned` holds, per server,
-/// whether it was scanned and returned nothing.
+/// cleaned up when it has servers, all of them were scanned (none has sync
+/// disabled or failed to answer), and none returned an empty list.
+/// `results` holds, per server, whether it was scanned and whether it
+/// returned nothing.
 fn cleanup_flags(servers: &[Value], enable4k: bool, results: &[(bool, bool)]) -> Cleanup {
     let is_4k = |s: &Value| enable4k && js_truthy(s.get("is4k"));
     let mut flags = Cleanup::default();
@@ -119,15 +129,16 @@ fn cleanup_flags(servers: &[Value], enable4k: bool, results: &[(bool, bool)]) ->
             empty.standard |= was_empty;
         }
     }
-    let all_synced = |four_k: bool| {
+    let all_scanned = |four_k: bool| {
         servers
             .iter()
-            .filter(|s| is_4k(s) == four_k)
-            .all(|s| js_truthy(s.get("syncEnabled")))
+            .zip(results)
+            .filter(|(s, _)| is_4k(s) == four_k)
+            .all(|(_, (scanned, _))| *scanned)
     };
     Cleanup {
-        standard: flags.standard && all_synced(false) && !empty.standard,
-        uhd: flags.uhd && all_synced(true) && !empty.uhd,
+        standard: flags.standard && all_scanned(false) && !empty.standard,
+        uhd: flags.uhd && all_scanned(true) && !empty.uhd,
     }
 }
 
@@ -164,6 +175,8 @@ struct Pursued {
     /// The TMDB id each processed series resolved to, by TVDB id: a failure
     /// can come before its TMDB id is known.
     tmdb_by_tvdb: HashMap<i64, i64>,
+    /// Titles a server couldn't be asked about again: (TMDB id, 4K).
+    unconfirmed: HashSet<(i64, bool)>,
 }
 
 impl Pursued {
@@ -180,7 +193,7 @@ impl Pursued {
             || pursued.is_some(),
             |n| pursued.is_some_and(|seasons| seasons.contains(&n)),
         );
-        complete && !failed && !still
+        complete && !failed && !still && !self.unconfirmed.contains(&(tmdb_id, four_k))
     }
 }
 
@@ -203,18 +216,18 @@ impl ArrRun<'_> {
         query: &[(&str, String)],
     ) -> Result<Vec<Value>> {
         let job = self.scan.job;
+        let call = job.state.servarr.call(
+            server,
+            reqwest::Method::GET,
+            path,
+            query,
+            None,
+            api_timeout(&job.settings),
+        );
         let answer = job
-            .state
-            .servarr
-            .call(
-                server,
-                reqwest::Method::GET,
-                path,
-                query,
-                None,
-                api_timeout(&job.settings),
-            )
-            .await?;
+            .unless_cancelled(call)
+            .await
+            .ok_or_else(|| anyhow!("Sync was aborted."))??;
         match answer {
             Value::Array(items) => Ok(items),
             Value::Null
@@ -260,7 +273,14 @@ impl ArrRun<'_> {
                 Arr::Radarr => ("/movie", "[Radarr] Failed to retrieve movies"),
                 Arr::Sonarr => ("/series", "[Sonarr] Failed to retrieve series"),
             };
-            let items = self.call(&server, path, &[]).await.context(what)?;
+            let items = match self.call(&server, path, &[]).await.context(what) {
+                Ok(items) => items,
+                Err(e) => {
+                    scan.error(&format!("Skipping {name} server: {server_name}"), &e);
+                    results.push((false, false));
+                    continue;
+                }
+            };
             scan.set_total(i64::try_from(items.len()).unwrap_or(i64::MAX));
             results.push((true, items.is_empty()));
             if items.is_empty() {
@@ -272,14 +292,13 @@ impl ArrRun<'_> {
             }
             let this = &*self;
             scan.bundles(&items, BUNDLE, |item| async move {
-                match this.arr {
-                    Arr::Radarr => this.process_movie(&item).await,
-                    Arr::Sonarr => this.process_series(&item).await,
-                }
+                this.process_item(&item).await;
             })
             .await?;
         }
         let flags = cleanup_flags(&self.servers, self.enable4k(), &results);
+        self.recheck_resets(flags).await?;
+        scan.check()?;
         {
             let pursued = std::mem::take(&mut *lock(&self.pursued));
             scan.resolve_resets(&|tmdb_id, four_k, season| {
@@ -291,6 +310,116 @@ impl ArrRun<'_> {
         self.cleanup(flags).await?;
         scan.info(&format!("{name} scan complete"));
         Ok(())
+    }
+
+    async fn process_item(&self, item: &Value) {
+        match self.arr {
+            Arr::Radarr => self.process_movie(item).await,
+            Arr::Sonarr => self.process_series(item).await,
+        }
+    }
+
+    /// Scan the titles about to be reset once more, as their servers list
+    /// them now: a server's list is minutes old by the end of a run, and a
+    /// request approved since then had its title monitored again.
+    async fn recheck_resets(&mut self, flags: Cleanup) -> Result<()> {
+        // `None` is the title itself, as in `Pursued::abandoned`.
+        let mut candidates: BTreeMap<(i64, bool), BTreeSet<Option<i64>>> = BTreeMap::new();
+        {
+            let resets = lock(&self.scan.resets);
+            for key in &resets.media {
+                candidates.entry(*key).or_default().insert(None);
+            }
+            for (key, (numbers, _)) in &resets.seasons {
+                let seasons = candidates.entry(*key).or_default();
+                seasons.extend(numbers.iter().copied().map(Some));
+            }
+        }
+        // The qualities with a server that stopped answering: waiting for its
+        // timeout once per title could take hours.
+        let mut silent = HashSet::new();
+        for ((media_id, four_k), seasons) in candidates {
+            self.scan.check()?;
+            let db = &self.scan.job.state.db;
+            let Some(media) = db.media_by_ids(&[media_id], false).await?.pop() else {
+                continue;
+            };
+            let complete = if four_k { flags.uhd } else { flags.standard };
+            let ids: Vec<i64> = {
+                let pursued = lock(&self.pursued);
+                if !seasons
+                    .iter()
+                    .any(|s| pursued.abandoned(complete, media.tmdb_id, four_k, *s))
+                {
+                    continue;
+                }
+                match self.arr {
+                    Arr::Radarr => vec![media.tmdb_id],
+                    Arr::Sonarr => pursued
+                        .tmdb_by_tvdb
+                        .iter()
+                        .filter(|(_, tmdb)| **tmdb == media.tmdb_id)
+                        .map(|(tvdb, _)| *tvdb)
+                        .collect(),
+                }
+            };
+            if silent.contains(&four_k) {
+                lock(&self.pursued)
+                    .unconfirmed
+                    .insert((media.tmdb_id, four_k));
+                continue;
+            }
+            for id in ids {
+                if !self.rescan(id, media.tmdb_id, four_k).await {
+                    silent.insert(four_k);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Process the title `id` again from every server of its quality;
+    /// `false` once one of them doesn't answer at all.
+    async fn rescan(&mut self, id: i64, tmdb_id: i64, four_k: bool) -> bool {
+        let (path, key, noun) = self.arr.lookup();
+        for server in self.servers.clone() {
+            if self.server_4k(&server) != four_k {
+                continue;
+            }
+            match self.call(&server, path, &[(key, id.to_string())]).await {
+                Ok(items) => {
+                    self.current = server;
+                    for item in &items {
+                        if item.get(key).and_then(Value::as_i64) == Some(id) {
+                            self.process_item(item).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    lock(&self.pursued).unconfirmed.insert((tmdb_id, four_k));
+                    tracing::warn!(
+                        label = self.scan.kind.label,
+                        errorMessage = %format!("{e:#}"),
+                        "Could not confirm {noun} {id} against {} server {}. Not resetting it.",
+                        self.arr.name(),
+                        js_string(server.get("name"))
+                    );
+                    // An error status is an answer: the next title may be fine.
+                    if e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.status().is_none())
+                    {
+                        self.scan.warn(&format!(
+                            "{} server {} stopped answering. Not resetting the titles left to check.",
+                            self.arr.name(),
+                            js_string(server.get("name"))
+                        ));
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn mark_scanned(&self, id: i64) {
@@ -463,10 +592,7 @@ impl ArrRun<'_> {
 
     /// `existsInAnyServer(id, is4k)`.
     async fn exists_in_any_server(&self, id: i64, four_k: bool) -> bool {
-        let (path, key, noun) = match self.arr {
-            Arr::Radarr => ("/movie", "tmdbId", "movie"),
-            Arr::Sonarr => ("/series", "tvdbId", "series"),
-        };
+        let (path, key, noun) = self.arr.lookup();
         for server in self
             .servers
             .iter()
@@ -542,6 +668,7 @@ impl ArrRun<'_> {
                 continue;
             }
             for media in self.processing_media(four_k).await? {
+                self.scan.check()?;
                 self.cleanup_one(media, four_k, title_kind).await?;
             }
         }
@@ -773,6 +900,238 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_skips_a_quality_with_a_failed_server() {
+        let servers = [
+            json!({ "is4k": false, "syncEnabled": true }),
+            json!({ "is4k": false, "syncEnabled": true }),
+            json!({ "is4k": true, "syncEnabled": true }),
+        ];
+        assert_eq!(
+            cleanup_flags(
+                &servers,
+                true,
+                &[(false, false), (true, false), (true, false)]
+            ),
+            Cleanup {
+                standard: false,
+                uhd: true
+            },
+            "only the other quality is cleaned up"
+        );
+    }
+
+    /// Runs of one scanner share its status board and would abort each
+    /// other.
+    static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn radarr(port: u16, id: i64, base: &str) -> Value {
+        json!({
+            "id": id, "name": format!("Radarr {id}"), "hostname": "127.0.0.1", "port": port,
+            "apiKey": "key", "useSsl": false, "baseUrl": base, "is4k": false, "syncEnabled": true,
+        })
+    }
+
+    const REQUESTED_MOVIES: [&str; 2] = [
+        r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 7101, 3), (2, 'movie', 7102, 3), (3, 'movie', 7103, 3)"#,
+        r#"INSERT INTO "media_request" ("id", "status", "type", "is4k", "mediaId", "requestedById") VALUES (1, 2, 'movie', 0, 1, 1), (2, 2, 'movie', 0, 2, 1), (3, 2, 'movie', 0, 3, 1)"#,
+    ];
+
+    fn remember_movies() {
+        for id in [7101, 7102, 7103] {
+            crate::tmdb::remember_title_for_tests(
+                "movie",
+                id,
+                "en",
+                json!({ "id": id, "title": "Movie", "release_date": "2011-04-17" }),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_asks_the_server_again() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // The list says all three are abandoned; since then 7101 was
+        // monitored again, and 7103 can't be asked about.
+        let port = serve(vec![
+            (
+                "tmdbId=7101",
+                200,
+                r#"[{"id":1,"tmdbId":7101,"monitored":true,"hasFile":false}]"#,
+            ),
+            (
+                "tmdbId=7102",
+                200,
+                r#"[{"id":2,"tmdbId":7102,"monitored":false,"hasFile":false}]"#,
+            ),
+            ("tmdbId=7103", 503, "{}"),
+            (
+                "/api/v3/movie",
+                200,
+                r#"[{"id":1,"tmdbId":7101,"monitored":false,"hasFile":false},{"id":2,"tmdbId":7102,"monitored":false,"hasFile":false},{"id":3,"tmdbId":7103,"monitored":false,"hasFile":false}]"#,
+            ),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-stale-list",
+            json!({ "radarr": [radarr(port, 0, "")] }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        run_radarr(&h.job).await?;
+        let db = &h.scratch.db;
+        assert_eq!(
+            crate::dbtx::scratch::ints(db, r#"SELECT "status" FROM "media" ORDER BY "id""#).await?,
+            [PROCESSING, UNKNOWN, PROCESSING],
+            "only the one still abandoned is reset"
+        );
+        assert_eq!(
+            crate::dbtx::scratch::ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#)
+                .await?,
+            [APPROVED, 3, APPROVED],
+            "and only its request declined"
+        );
+        Ok(())
+    }
+
+    const ABANDONED_MOVIES: &str = r#"[{"id":1,"tmdbId":7101,"monitored":false,"hasFile":false},{"id":2,"tmdbId":7102,"monitored":false,"hasFile":false},{"id":3,"tmdbId":7103,"monitored":false,"hasFile":false}]"#;
+
+    #[tokio::test]
+    async fn a_silent_server_is_not_asked_about_every_title() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // The others would be reset if they were asked about.
+        let port = serve(vec![
+            ("tmdbId=7101", 0, ""),
+            ("/api/v3/movie", 200, ABANDONED_MOVIES),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-silent-server",
+            json!({
+                "network": { "apiRequestTimeout": 2000 },
+                "radarr": [radarr(port, 0, "")],
+            }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        run_radarr(&h.job).await?;
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                &h.scratch.db,
+                r#"SELECT "status" FROM "media" ORDER BY "id""#
+            )
+            .await?,
+            [PROCESSING, PROCESSING, PROCESSING],
+            "the rest wait for the next scan"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_the_recheck() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        use std::time::Duration;
+        const STATUSES: &str = r#"SELECT "status" FROM "media" ORDER BY "id""#;
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // 7101 is confirmed as abandoned, 7102 was downloaded since, and the
+        // question about 7103 is never answered.
+        let port = serve(vec![
+            (
+                "tmdbId=7102",
+                200,
+                r#"[{"id":2,"tmdbId":7102,"monitored":true,"hasFile":true}]"#,
+            ),
+            ("tmdbId=7103", 0, ""),
+            ("/api/v3/movie", 200, ABANDONED_MOVIES),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-cancelled-recheck",
+            json!({
+                "network": { "apiRequestTimeout": 0 },
+                "radarr": [radarr(port, 0, "")],
+            }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        let db = &h.scratch.db;
+        let cancel = async {
+            while crate::dbtx::scratch::ints(db, STATUSES).await?.get(1) == Some(&PROCESSING) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            h.job.cancel();
+            anyhow::Ok(())
+        };
+        let both = async { tokio::join!(run_radarr(&h.job), cancel) };
+        let (ran, cancelled) = tokio::time::timeout(Duration::from_mins(1), both).await?;
+        ran.and(cancelled)?;
+        assert_eq!(
+            crate::dbtx::scratch::ints(db, STATUSES).await?,
+            [PROCESSING, 5, PROCESSING],
+            "nothing is reset after the cancel"
+        );
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                db,
+                r#"SELECT "status" FROM "media_request" WHERE "mediaId" <> 2 ORDER BY "id""#
+            )
+            .await?,
+            [APPROVED, APPROVED],
+            "and no request declined"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_does_not_stop_the_next() -> Result<()> {
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        let _run = ONE_RUN.lock().await;
+        remember_movies();
+        // 7101 is downloaded on the second server, 7102 is abandoned there
+        // and 7103 isn't on it: the first server might have both.
+        let port = serve(vec![
+            ("/down/api/v3/movie", 503, "{}"),
+            (
+                "/api/v3/movie",
+                200,
+                r#"[{"id":1,"tmdbId":7101,"monitored":true,"hasFile":true},{"id":2,"tmdbId":7102,"monitored":false,"hasFile":false}]"#,
+            ),
+        ])
+        .await?;
+        let [media, requests] = REQUESTED_MOVIES;
+        let h = harness(
+            "radarr-failed-server",
+            json!({ "radarr": [radarr(port, 0, "/down"), radarr(port, 1, "")] }),
+            &[ADMIN, media, requests],
+        )
+        .await?;
+        run_radarr(&h.job).await?;
+        let db = &h.scratch.db;
+        assert_eq!(
+            crate::dbtx::scratch::ints(db, r#"SELECT "status" FROM "media" ORDER BY "id""#).await?,
+            [5, PROCESSING, PROCESSING],
+            "the download is seen, nothing is reset"
+        );
+        assert_eq!(
+            crate::dbtx::scratch::ints(
+                db,
+                r#"SELECT "status" FROM "media_request" WHERE "mediaId" <> 1 ORDER BY "id""#
+            )
+            .await?,
+            [APPROVED, APPROVED],
+            "no request is declined"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_titles_no_server_pursues_are_abandoned() {
         let mut pursued = Pursued::default();
         pursued.processing.insert((10, false), HashSet::from([1]));
@@ -793,6 +1152,11 @@ mod tests {
         assert!(
             pursued.abandoned(true, 20, true, None),
             "in the other quality"
+        );
+        pursued.unconfirmed.insert((20, true));
+        assert!(
+            !pursued.abandoned(true, 20, true, None),
+            "a server couldn't be asked again"
         );
     }
 
