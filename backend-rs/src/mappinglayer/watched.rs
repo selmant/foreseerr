@@ -1,9 +1,13 @@
 //! `loadCombinedWatchedIdSets(userId)` (`lib/trakt/hideWatched.ts`): the
 //! TMDB ids the user watched on Trakt, Jellyfin and `AniList`.
 
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::Value;
 
-use super::synccache::{self, TraktSnapshot};
+use super::synccache::{self, AnilistSnapshot, TraktSnapshot};
 use super::{Ctx, MediaType};
 use crate::anilist::Anilist;
 use crate::db::Bind;
@@ -241,8 +245,12 @@ async fn anilist_client(
     Ok(Some((Anilist::new(&state.outbound, Some(token)), account)))
 }
 
-/// `loadAnilistWatchedIdSets(userId)`.
-async fn anilist_sets(state: &AppState, settings: &Settings, user: i64) -> WatchedSets {
+/// The user's `AniList` list, when they linked it and it can be read.
+pub async fn anilist_list(
+    state: &AppState,
+    settings: &Settings,
+    user: i64,
+) -> Option<Arc<AnilistSnapshot>> {
     let ctx = Ctx::with_settings(state, settings);
     let loaded = match anilist_client(state, settings, user).await {
         Ok(Some((client, account))) => {
@@ -254,26 +262,31 @@ async fn anilist_sets(state: &AppState, settings: &Settings, user: i64) -> Watch
         Ok(None) => Ok(None),
         Err(e) => Err(e),
     };
-    let mut sets = WatchedSets::default();
     match loaded {
-        Ok(Some(snapshot)) => {
-            for entry in &snapshot.entries {
-                if !synccache::is_anilist_watched_status(entry.status.as_deref()) {
-                    continue;
-                }
-                let id = crate::jsnum::from_i64(entry.tmdb_id);
-                match entry.media_type {
-                    MediaType::Movie => sets.add_movie(id),
-                    MediaType::Tv => sets.add_tv(id),
-                }
-            }
-        }
-        Ok(None) | Err(AnilistLoad::Unavailable) => {}
+        Ok(snapshot) => snapshot,
+        Err(AnilistLoad::Unavailable) => None,
         Err(AnilistLoad::Failed(message)) => {
             tracing::debug!(
                 label = "API",
                 "Skipping AniList watched-title filtering: {message}"
             );
+            None
+        }
+    }
+}
+
+/// `loadAnilistWatchedIdSets(userId)`.
+async fn anilist_sets(state: &AppState, settings: &Settings, user: i64) -> WatchedSets {
+    let mut sets = WatchedSets::default();
+    let list = anilist_list(state, settings, user).await;
+    for entry in list.iter().flat_map(|l| &l.entries) {
+        if !synccache::is_anilist_watched_status(entry.status.as_deref()) {
+            continue;
+        }
+        let id = crate::jsnum::from_i64(entry.tmdb_id);
+        match entry.media_type {
+            MediaType::Movie => sets.add_movie(id),
+            MediaType::Tv => sets.add_tv(id),
         }
     }
     sets
@@ -298,6 +311,42 @@ pub async fn load_combined(
     );
     let sets: [WatchedSets; 3] = (trakt, jellyfin, anilist).into();
     Ok(WatchedSets::union(sets))
+}
+
+/// [`load_combined`] for work that can't wait for a slow service: a source
+/// that takes longer than `limit` is left out, like one that fails.
+pub async fn load_within(
+    state: &AppState,
+    settings: &Settings,
+    user: i64,
+    limit: Duration,
+) -> WatchedSets {
+    let sets: [WatchedSets; 3] = tokio::join!(
+        within(limit, "Trakt", Box::pin(trakt_sets(state, settings, user))),
+        within(
+            limit,
+            "Jellyfin",
+            Box::pin(jellyfin_sets(state, settings, user))
+        ),
+        within(
+            limit,
+            "AniList",
+            Box::pin(anilist_sets(state, settings, user))
+        )
+    )
+    .into();
+    WatchedSets::union(sets)
+}
+
+async fn within(
+    limit: Duration,
+    source: &str,
+    load: impl Future<Output = WatchedSets> + Send,
+) -> WatchedSets {
+    tokio::time::timeout(limit, load).await.unwrap_or_else(|_| {
+        tracing::info!("{source} took too long; continuing without its watched titles");
+        WatchedSets::default()
+    })
 }
 
 #[cfg(test)]
@@ -330,5 +379,45 @@ mod tests {
             r#"{"movie":[10,11],"tv":[20]}"#,
             "union in insertion order"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hanging_source_does_not_lose_the_others() -> anyhow::Result<()> {
+        const USER: i64 = 955_201;
+        let scratch = crate::dbtx::scratch::sqlite("watched-within").await?;
+        // Accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        scratch.db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar", "jellyfinUserId", "jellyfinAuthToken", "jellyfinDeviceId") VALUES (?1, 'slow@example.test', 0, 3, '', 'jf', 'token', 'device')"#, &[Bind::Int(USER)]).await?;
+        scratch.db.execute(r#"INSERT INTO "user_settings" ("userId", "anilistAccessToken", "anilistUserId") VALUES (?1, 'token', 7)"#, &[Bind::Int(USER)]).await?;
+        synccache::seed_anilist(
+            USER,
+            AnilistSnapshot {
+                entries: vec![synccache::AnilistEntry {
+                    anilist_id: 1,
+                    list_entry_id: None,
+                    tmdb_id: 42,
+                    media_type: MediaType::Tv,
+                    status: Some(String::from("COMPLETED")),
+                    rating: None,
+                    progress: None,
+                    episode_count: None,
+                }],
+                fetched_at: crate::jsnum::now() / 1000.0,
+            },
+        );
+        let state = AppState::for_tests(scratch.db.clone(), &std::env::temp_dir())?;
+        let settings = Settings::from_file_value(
+            json!({
+                "main": {"mediaServerType": 2},
+                "jellyfin": {"ip": "127.0.0.1", "port": port, "urlBase": ""},
+                "anilist": {"clientId": "id", "clientSecret": "secret"},
+            }),
+            None,
+        )?;
+        let sets = load_within(&state, &settings, USER, Duration::from_millis(500)).await;
+        assert_eq!(sets.tv, vec![42.0], "AniList still counts");
+        drop(listener);
+        Ok(())
     }
 }
