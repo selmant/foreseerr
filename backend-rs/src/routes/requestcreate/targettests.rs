@@ -180,7 +180,7 @@ async fn each_copy_gets_the_seasons_it_lacks() -> anyhow::Result<()> {
         let db = &scratch.db;
         let before = default_rows(db).await?;
         // `is4k` left out: that skips the checks of the standard copy alone.
-        let ask = json!({"mediaType": "tv", "mediaId": SHOW, "seasons": [1, 2, 3]});
+        let ask = json!({"mediaType": "tv", "mediaId": SHOW, "seasons": [1, 2, 3, 1, 3]});
         let (status, answer) = post(&kit, user, ask.clone()).await?;
         assert_eq!(status, 201, "user {}: {answer}", user.0);
         assert_eq!(made(db).await?, expected, "user {}", user.0);

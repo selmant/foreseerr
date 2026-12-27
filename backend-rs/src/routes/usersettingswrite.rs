@@ -192,6 +192,27 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             SKIPPED_THRESHOLD
         ));
         let watch_ahead = try_forward!(ranged(body, "watchAheadEpisodeCount", WATCH_AHEAD));
+        // The two target lists share one column. Serialize the read, merge
+        // and save with other target edits and server retirement.
+        let targets_guard = if body.contains_key("requestTargets") {
+            Some(super::requestcreate::REQUEST_LOCK.lock().await)
+        } else {
+            None
+        };
+        let latest;
+        let ctx = if targets_guard.is_some() {
+            let settings = match ctx.state.settings.current().await {
+                Ok(settings) => settings,
+                Err(err) => return Outcome::forward(format!("reading servers: {err:#}")),
+            };
+            latest = Ready {
+                settings,
+                ..ctx.clone()
+            };
+            &latest
+        } else {
+            ctx
+        };
         let (user, settings) = match try_forward!(load_user(ctx, id).await) {
             Ok(loaded) => loaded,
             Err(outcome) => return outcome,
@@ -288,6 +309,7 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 out.insert(String::from("requestTargets"), targets);
             }
         }
+        drop(targets_guard);
         ctx.json(&Value::Object(out))
     })
 }
@@ -1101,6 +1123,11 @@ mod tests {
             db.clone(),
             json!({"radarr": servers, "main": {"defaultRequestTargets": {"movie": [1], "tv": ["standard"]}}}),
         )?;
+        labelled
+            .state
+            .settings
+            .update(|doc| *doc = labelled.settings.data().clone())
+            .await?;
         let uri = "/api/v1/user/3/settings/main";
         let save = |kit, viewer, body: Value| {
             let kit: &Kit = kit;
@@ -1175,6 +1202,29 @@ mod tests {
         assert_eq!(key(&saved, "requestTargets"), default, "the default again");
         let stored = r#"SELECT COUNT(*) FROM "user" WHERE "requestTargets" IS NOT NULL"#;
         assert_eq!(scratch::ints(db, stored).await?, [0], "nothing is stored");
+
+        let (movie, tv) = tokio::join!(
+            save(&labelled, manager, sent(json!({"movie":[1]}))),
+            save(&labelled, manager, sent(json!({"tv":["standard"]})))
+        );
+        assert_eq!((movie?.0, tv?.0), (200, 200));
+        assert_eq!(
+            key(&read(&labelled, manager).await?, "requestTargets"),
+            Some(json!({"movie":[1],"tv":["standard"]}))
+        );
+        labelled
+            .state
+            .settings
+            .update(|doc| crate::settings::merge(doc, json!({"radarr":[]})))
+            .await?;
+        assert_eq!(
+            save(&labelled, manager, sent(json!({"movie":[1]})))
+                .await?
+                .0,
+            400,
+            "cannot restore a retired server"
+        );
+        save(&labelled, manager, sent(json!({"movie":null,"tv":null}))).await?;
 
         // Without a labelled server nothing about it is answered.
         let plain = Kit::new(

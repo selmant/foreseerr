@@ -474,6 +474,25 @@ async fn an_unsure_list_changes_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_delivery_pending_before_the_scan_survives_cleanup() -> Result<()> {
+    let kit = Kit::new("labelled-delivery").await?;
+    kit.request(1, 1, true, APPROVED, &[]).await?;
+    kit.row(1, 3, None).await?;
+    kit.dub
+        .set_titles(vec![movie(22, OTHER_FILM, false, false)]);
+    let job = kit.job()?;
+    let delivery = job.state.sends.delivery(1);
+    let _alone = ARR_SCANS.lock().await;
+    run_radarr(&job).await?;
+    assert_eq!(kit.state().await?.0, [APPROVED]);
+    drop(delivery);
+    assert!(!job.state.sends.delivering(1));
+    run_radarr(&kit.job()?).await?;
+    assert_eq!(kit.state().await?.0, [DECLINED]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_approval_during_the_scan_is_left_alone() -> Result<()> {
     let kit = Kit::new("labelled-during").await?;
     let db = &kit.scratch.db;
@@ -1118,6 +1137,11 @@ fn what_is_given_up_and_what_still_waits() {
     let show = [request("tv", &[(1, APPROVED), (2, APPROVED), (3, FAILED)])];
     let waiting = stored(&[(1, PROCESSING), (2, PROCESSING), (3, PROCESSING)]);
     let mut now = copy(&[(1, UNKNOWN), (2, UNKNOWN), (3, UNKNOWN)], &[1, 3]);
+    let partial = stored(&[(1, PARTIAL), (2, PROCESSING), (3, PROCESSING)]);
+    assert_eq!(
+        given_up(Some(&partial), &now, &show),
+        Some(BTreeSet::from([1]))
+    );
     let seasons = given_up(Some(&waiting), &now, &show);
     assert_eq!(
         seasons,

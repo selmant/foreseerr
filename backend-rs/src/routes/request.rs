@@ -105,7 +105,7 @@ pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(related) => related,
             Err(why) => return Outcome::forward(why),
         };
-        let groups = match groups_of(ctx, &requests).await {
+        let groups = match groups_of(ctx, &requests, (!sees_all).then_some(user.id)).await {
             Ok(groups) => groups,
             Err(why) => return Outcome::forward(why),
         };
@@ -137,13 +137,21 @@ pub(super) fn list<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 }
 
 /// Every request of the groups these are entries for.
-async fn groups_of(ctx: &Ready<'_>, entries: &[RequestRow]) -> Result<Vec<RequestRow>, String> {
+async fn groups_of(
+    ctx: &Ready<'_>,
+    entries: &[RequestRow],
+    owner: Option<i64>,
+) -> Result<Vec<RequestRow>, String> {
     let groups: Vec<String> = entries
         .iter()
         .filter_map(|r| r.request_group.clone())
         .collect();
     let rows = ctx.state.db.requests_in_groups(&groups).await;
-    rows.map_err(|e| format!("loading the request groups failed: {e:#}"))
+    let mut rows = rows.map_err(|e| format!("loading the request groups failed: {e:#}"))?;
+    if let Some(id) = owner {
+        rows.retain(|r| r.requested_by_id == Some(id));
+    }
+    Ok(rows)
 }
 
 /// An entry of a list with the `versions` it stands for, when it is a group
@@ -297,7 +305,13 @@ pub(super) fn of_user<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             Ok(related) => related,
             Err(why) => return Outcome::forward(why),
         };
-        let groups = match groups_of(ctx, &requests).await {
+        let groups = match groups_of(
+            ctx,
+            &requests,
+            (!viewer.has_permission(MANAGE_REQUESTS | REQUEST_VIEW)).then_some(viewer.id),
+        )
+        .await
+        {
             Ok(groups) => groups,
             Err(why) => return Outcome::forward(why),
         };
@@ -1099,6 +1113,40 @@ mod tests {
                 ids(&kit, of_user, &uri, USER).await?,
                 (expected, Some(2)),
                 "{uri}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_versions_respect_reassignment() -> anyhow::Result<()> {
+        let (scratch, kit) = list_kit("group-reassigned").await?;
+        scratch
+            .db
+            .execute(
+                r#"UPDATE "media_request" SET "requestedById" = 1 WHERE "id" = 5"#,
+                &[],
+            )
+            .await?;
+        for (route, uri, viewer, full) in [
+            (list as super::super::Native, "/api/v1/request", USER, false),
+            (of_user, "/api/v1/user/2/requests", USER, false),
+            (list, "/api/v1/request", ADMIN, true),
+            (of_user, "/api/v1/user/2/requests", ADMIN, true),
+        ] {
+            let (status, page) = kit
+                .call(route, (axum::http::Method::GET, uri), Some(viewer), None)
+                .await?;
+            assert_eq!(status, 200);
+            let entry = page
+                .get("results")
+                .and_then(Value::as_array)
+                .and_then(|rows| rows.iter().find(|r| r.get("id") == Some(&json!(4))))
+                .ok_or_else(|| anyhow::anyhow!("missing own request"))?;
+            assert_eq!(entry.pointer("/versions/0/requestId"), Some(&json!(4)));
+            assert_eq!(
+                entry.pointer("/versions/1/requestId"),
+                full.then(|| json!(5)).as_ref()
             );
         }
         Ok(())
