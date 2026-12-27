@@ -20,6 +20,15 @@ use crate::lifecycle::{APPROVED, DECLINED, FAILED, PENDING};
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 
+// Serialize final scan writes, file removal and retirement per server.
+// Acquire this before REQUEST_LOCK. Never hold it during scan lookups.
+static SERVER_WRITES: std::sync::LazyLock<crate::routes::procstate::KeyLock<(String, i64)>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) async fn write_guard(kind: &str, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    SERVER_WRITES.acquire((kind.to_owned(), id)).await
+}
+
 /// `MediaStatus` values.
 const M_UNKNOWN: i64 = 1;
 const M_PENDING: i64 = 2;
@@ -400,7 +409,7 @@ pub fn release(
             // Only over the status it was worked out from: a scan may have
             // written a newer one.
             String::from(
-                r#"UPDATE "media_service_status" SET "status" = ?1, "seasonStatuses" = ?2, "updatedAt" = CURRENT_TIMESTAMP WHERE "mediaId" = ?3 AND "serviceId" = ?4 AND "status" = ?5"#,
+                r#"UPDATE "media_service_status" SET "status" = ?1, "seasonStatuses" = ?2, "updatedAt" = CURRENT_TIMESTAMP WHERE "mediaId" = ?3 AND "serviceId" = ?4 AND "status" = ?5 AND COALESCE("seasonStatuses", '') = COALESCE(?6, '')"#,
             ),
             vec![
                 Bind::Int(after.status),
@@ -408,6 +417,7 @@ pub fn release(
                 Bind::Int(media_id),
                 Bind::Int(row.service_id),
                 Bind::Int(row.status),
+                Bind::OptText(store_seasons(&row.season_statuses)),
             ],
         )
     })
@@ -753,6 +763,14 @@ mod tests {
             season_statuses: BTreeMap::from([(1, 3)]),
         };
         upsert(exec, 1, &row).await?;
+        let (sql, binds) = release(1, &row, Some(&[1])).context("release")?;
+        row.season_statuses.insert(2, M_PROCESSING);
+        upsert(exec, 1, &row).await?;
+        assert_eq!(
+            exec.execute(&sql, &binds).await?,
+            0,
+            "new season survives stale release"
+        );
         row.status = M_PARTIAL;
         row.season_statuses = BTreeMap::from([(1, 5), (2, 3)]);
         upsert(exec, 1, &row).await?;

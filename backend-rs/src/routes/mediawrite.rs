@@ -346,7 +346,6 @@ fn name_of(server: &Value) -> &str {
 /// A title on the Radarr or Sonarr servers, about to be removed from one.
 struct Removal<'a> {
     ctx: &'a Ready<'a>,
-    media: &'a MediaRow,
     movie: bool,
     /// The TMDB id of a movie, the TVDB id of a series.
     title_id: i64,
@@ -362,7 +361,6 @@ impl<'a> Removal<'a> {
         };
         Ok(Self {
             ctx,
-            media,
             movie,
             title_id,
         })
@@ -451,21 +449,6 @@ impl<'a> Removal<'a> {
         }))
     }
 
-    /// Whether `server` has to answer before anything is deleted: the
-    /// default servers and those `media` names hold the copies it describes,
-    /// and a labelled one may be known to have the title.
-    fn matters(&self, server: &Value) -> bool {
-        let id = server.get("id").and_then(Value::as_i64);
-        truthy(server.get("isDefault"))
-            || id.is_some_and(|id| {
-                [self.media.service_id, self.media.service_id4k].contains(&Some(id))
-                    || self
-                        .media
-                        .service(id)
-                        .is_some_and(|copy| !matches!(copy.status, M_UNKNOWN | M_DELETED))
-            })
-    }
-
     /// Why the `title` of `server` can't be deleted beside the copies the
     /// `others` have; otherwise whether all of them said they have none.
     ///
@@ -485,20 +468,12 @@ impl<'a> Removal<'a> {
             let copy = match self.on(other).await {
                 Ok(Some(copy)) => copy,
                 Ok(None) => continue,
-                Err(why) if self.matters(other) => {
+                Err(why) => {
                     tracing::error!(
                         "Asking {other_name} for its files of {} failed: {why}",
                         self.title_id
                     );
                     return Err(unanswered(other_name));
-                }
-                Err(why) => {
-                    alone = false;
-                    tracing::warn!(
-                        "Removing {} from {name} without asking {other_name}: {why}",
-                        self.title_id
-                    );
-                    continue;
                 }
             };
             alone = false;
@@ -532,6 +507,7 @@ fn unanswered(name: &str) -> String {
 /// Its files are deleted one by one, never its folder: another server may
 /// keep files in there too.
 async fn delete_labelled(ctx: &Ready<'_>, media: MediaRow, id: i64) -> Outcome {
+    let _server = serviceslot::write_guard(&media.media_type, id).await;
     let api_name = if media.media_type == "movie" {
         "Radarr"
     } else {
@@ -1556,7 +1532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_server_that_matters_has_to_answer() -> anyhow::Result<()> {
+    async fn all_servers_must_answer_before_deleting_files() -> anyhow::Result<()> {
         let (scratch, original, dub, mut kit) = two_copies("mediawrite-down").await?;
         let db = &scratch.db;
         let down = FakeArr::start(Vec::new()).await?;
@@ -1613,16 +1589,9 @@ mod tests {
             ],
         )?;
         for query in ["?serviceId=1", ""] {
-            for media in [1, 2] {
-                assert_eq!(
-                    delete_files(&kit, media, query).await?,
-                    204,
-                    "nothing says the others have it: {query}, media {media}"
-                );
-            }
+            refused(&kit, query, "Other dub").await?;
         }
-        assert!(dub.files().is_empty(), "the dubs are gone");
-        assert!(original.files().is_empty(), "and then the originals");
+        assert!(dub.writes().is_empty() && original.writes().is_empty());
         Ok(())
     }
 
@@ -1656,7 +1625,7 @@ mod tests {
             )
             .await
         };
-        for there in [3, 4, 5] {
+        for there in [1, 3, 4, 5, 7] {
             status(there).await?;
             for query in ["", "?serviceId=1"] {
                 for media in [1, 2] {
@@ -1669,23 +1638,6 @@ mod tests {
         for server in [&original, &dub] {
             assert!(server.writes().is_empty(), "nothing was deleted");
         }
-        for (gone, query) in [(1, "?serviceId=1"), (7, "")] {
-            status(gone).await?;
-            for media in [1, 2] {
-                assert_eq!(
-                    delete_files(&kit, media, query).await?,
-                    204,
-                    "it has nothing: {gone}, media {media}"
-                );
-            }
-        }
-        assert!(
-            original
-                .writes()
-                .iter()
-                .all(|w| !w.contains("deleteFiles=true")),
-            "still not the folder, as nobody could ask"
-        );
         Ok(())
     }
 

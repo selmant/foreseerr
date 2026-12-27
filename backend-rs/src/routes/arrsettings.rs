@@ -217,6 +217,18 @@ fn settle_label(body: &mut Map<String, Value>, stored: Option<&Value>) -> Result
 /// however it is written, or the same API key (each instance makes its
 /// own), which also catches one server under two names.
 fn same_instance(a: &Value, b: &Value) -> bool {
+    let key = |s: &Value| {
+        s.get("apiKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    let first = key(a);
+    same_address(a, b) || (!first.is_empty() && first == key(b))
+}
+
+fn same_address(a: &Value, b: &Value) -> bool {
     let text = |server: &Value, key: &str| {
         server
             .get(key)
@@ -233,8 +245,7 @@ fn same_instance(a: &Value, b: &Value) -> bool {
             text(server, "baseUrl").trim_matches('/').to_lowercase(),
         )
     };
-    let key = text(a, "apiKey");
-    address(a) == address(b) || (!key.is_empty() && key == text(b, "apiKey"))
+    address(a) == address(b)
 }
 
 /// Refuse a server that shares its instance with another entry when either
@@ -497,6 +508,7 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(id) => id,
         Err(why) => return Outcome::forward(why),
     };
+    let _server = serviceslot::write_guard(kind.media_type(), id).await;
     let _labels = match label_guard(ctx).await {
         Ok(guard) => guard,
         Err(outcome) => return outcome,
@@ -519,6 +531,15 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
                 "the server vanished",
             ))));
         };
+        if button_label(slot).is_some()
+            && (!same_address(slot, &updated)
+                || truthy(slot.get("useSsl")) != truthy(updated.get("useSsl")))
+        {
+            return Err(Box::new(ctx.error(
+                400,
+                "To replace a named server, remove it and add the new instance separately.",
+            )));
+        }
         *slot = updated.clone();
         if let Some(change) = old
             .zip(button_label(&updated).map(str::to_owned))
@@ -555,11 +576,25 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     // A request being made for it is written first, so it is retired too. One
     // still being sent finds itself closed before the add and before it is
     // marked failed.
+    let _server = serviceslot::write_guard(kind.media_type(), id).await;
     let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
     let _labels = match label_guard(ctx).await {
         Ok(guard) => guard,
         Err(outcome) => return outcome,
     };
+    // Retire before removing the settings entry. On a database error
+    // the entire transaction rolls back and DELETE can be retried.
+    let settings = match ctx.state.settings.current().await {
+        Ok(settings) => settings,
+        Err(err) => return Outcome::forward(format!("reading servers: {err:#}")),
+    };
+    let servers = serviceslot::servers_in(settings.data(), serviceslot::section(kind.media_type()));
+    if serviceslot::labelled(servers, id).is_some() {
+        if let Err(err) = serviceslot::retire(&ctx.state.db, kind.media_type(), id).await {
+            tracing::error!("Retiring {} server {id} failed: {err:#}", kind.name());
+            return ctx.error(500, "Unable to retire the server. Retry deletion.");
+        }
+    }
     let removed = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
@@ -580,17 +615,6 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Err(outcome) => return outcome,
     };
     forget_releases(ctx, kind, id).await;
-    if button_label(&removed).is_some() {
-        // The server is gone either way; its id is never used again, so
-        // what a failure leaves behind can't reach another server.
-        if let Err(e) = serviceslot::retire(&ctx.state.db, kind.media_type(), id).await {
-            let name = removed.get("name").and_then(Value::as_str).unwrap_or("");
-            tracing::error!(
-                "Closing the requests of the deleted {} server \"{name}\" failed: {e:#}",
-                kind.name()
-            );
-        }
-    }
     if let Err(outcome) = finish_change(ctx).await {
         return outcome;
     }
@@ -1186,6 +1210,13 @@ mod tests {
             ],
         )
         .await?;
+        db.execute(r#"CREATE TRIGGER retirement_failure BEFORE DELETE ON "media_service_status" BEGIN SELECT RAISE(ABORT,'busy'); END"#,&[]).await?;
+        assert_eq!(drop_server(&kit, 4).await?, 500);
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
+            [1, 4, 5, 1]
+        );
+        db.execute("DROP TRIGGER retirement_failure", &[]).await?;
         assert_eq!(drop_server(&kit, 4).await?, 200, "deleted");
         assert_eq!(
             ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
@@ -1242,6 +1273,12 @@ mod tests {
         assert_eq!(put(&kit, 1, dub(&twin)).await?.0, 400, "the dub moved");
         assert_eq!(put(&kit, 0, server(&json!({}))).await?.0, 200, "as it was");
 
+        let replacement = dub(&json!({"hostname":"other.test","apiKey":"unrelated"}));
+        assert_eq!(
+            put(&kit, 1, replacement).await?.0,
+            400,
+            "a different instance needs a fresh slot"
+        );
         let renamed = put(&kit, 1, dub(&json!({"buttonLabel": "Italian"}))).await?;
         assert_eq!(renamed.0, 200, "renamed");
         let removed = put(&kit, 1, dub(&json!({"buttonLabel": ""}))).await?;

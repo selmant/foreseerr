@@ -460,6 +460,7 @@ const RadarrModal = ({ onClose, radarr, onSave }: RadarrModalProps) => {
                       <Field
                         id="hostname"
                         name="hostname"
+                        disabled={isLabelled}
                         type="text"
                         inputMode="url"
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
@@ -485,6 +486,7 @@ const RadarrModal = ({ onClose, radarr, onSave }: RadarrModalProps) => {
                     <Field
                       id="port"
                       name="port"
+                      disabled={isLabelled}
                       type="text"
                       inputMode="numeric"
                       className="short"
@@ -509,6 +511,7 @@ const RadarrModal = ({ onClose, radarr, onSave }: RadarrModalProps) => {
                       type="checkbox"
                       id="ssl"
                       name="ssl"
+                      disabled={isLabelled}
                       onChange={() => {
                         invalidateValidation();
                         setFieldValue('ssl', !values.ssl);
@@ -555,6 +558,7 @@ const RadarrModal = ({ onClose, radarr, onSave }: RadarrModalProps) => {
                       <Field
                         id="baseUrl"
                         name="baseUrl"
+                        disabled={isLabelled}
                         type="text"
                         inputMode="url"
                         onChange={(e: React.ChangeEvent<HTMLInputElement>) => {

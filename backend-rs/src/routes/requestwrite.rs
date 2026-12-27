@@ -110,6 +110,7 @@ pub(super) fn status<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             entity.row.modified_by_id = Some(viewer);
             entity.modified_by = Some(viewer_record.clone());
         }
+        let _deliveries = lc.state.sends.deliveries(&decided);
         let changed = lc.write_all(&mut decided).await;
         // The hooks ask other servers: nobody else may wait for those.
         drop(guard);

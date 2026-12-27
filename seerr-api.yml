@@ -11819,7 +11819,7 @@ paths:
 
         If the user has the `ADMIN` or `AUTO_APPROVE` permissions, their request will be auomatically approved.
 
-        Without `serverId` and `is4k`, one request is made for each of the user's request targets that still needs the title, all of them or none. The response is the standard version's request when there is one, else the first; `requestGroup` is set when there are several. Episode selections are for the standard version alone.
+        When no valid server override applies and `is4k` is false or omitted, one request is made for each of the user's request targets that still needs the title, all of them or none. The response is the standard version's request when there is one, else the first; `requestGroup` is set when there are several. Episode selections are for the standard version alone.
       tags:
         - request
       requestBody:

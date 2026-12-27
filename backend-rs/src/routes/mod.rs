@@ -579,6 +579,7 @@ impl From<&String> for Fallback {
 /// A request plus everything Node's `/api/v1` middleware would have
 /// prepared for it. Only the head of the request is borrowed: the body
 /// isn't `Sync`, and holding it across awaits would make handlers `!Send`.
+#[derive(Clone)]
 pub(super) struct Ready<'a> {
     pub(super) state: &'a AppState,
     /// The same state, for work that outlives the request.

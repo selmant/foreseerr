@@ -883,6 +883,8 @@ fn remove<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         let user = forward_on_err!(ctx.authenticated(0));
         let id = forward_on_err!(super::params::path_int(ctx, 0));
         let lc = lc(ctx);
+        // Serialize the release snapshot and transaction with approvals.
+        let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
         let e = match lc.load(id).await {
             Ok(Some(e)) => e,
             Ok(None) => return ctx.error(404, "Request not found."),
