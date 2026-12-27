@@ -268,11 +268,12 @@ async fn migrate_api_tokens(
 /// `JellyfinAPI.createApiToken('Foreseerr')`.
 async fn create_api_token(http: &reqwest::Client, base: &str, auth: &str) -> Result<Value> {
     let send = |request: reqwest::RequestBuilder| {
-        request
-            .header("Authorization", auth)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .send()
+        crate::outbound::send(
+            request
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json"),
+        )
     };
     send(http.post(format!("{base}/Auth/Keys?App=Foreseerr")))
         .await?

@@ -652,16 +652,12 @@ impl Ready<'_> {
     /// `X-API-Key` header has to be present, valid or not. Routes without
     /// `isAuthenticated` run for any request that passes it.
     pub(super) fn credential_present(&self) -> Result<(), Fallback> {
-        let has_cookie = self
-            .req
-            .headers
-            .get_all(axum::http::header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|h| h.split(';'))
-            .any(|pair| {
-                pair.split_once('=')
-                    .is_some_and(|(k, _)| k.trim() == "connect.sid")
+        let has_cookie = crate::openapi::request::node_header(&self.req.headers, "cookie")
+            .is_some_and(|cookies| {
+                cookies.split(';').any(|pair| {
+                    pair.split_once('=')
+                        .is_some_and(|(k, _)| k.trim() == "connect.sid")
+                })
             });
         if has_cookie || self.req.headers.contains_key("x-api-key") {
             Ok(())
@@ -1284,6 +1280,10 @@ pub(super) mod testkit {
             let (parts, ()) = axum::http::Request::builder()
                 .method(method)
                 .uri(uri)
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [192, 0, 2, 7],
+                    40_000,
+                ))))
                 .body(())?
                 .into_parts();
             let ready = Ready {

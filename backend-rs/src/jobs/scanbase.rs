@@ -401,9 +401,7 @@ pub async fn server_json(
     timeout: Duration,
 ) -> Result<Value> {
     let call = async {
-        request
-            .timeout(timeout)
-            .send()
+        crate::outbound::send(request.timeout(timeout))
             .await?
             .error_for_status()?
             .json()

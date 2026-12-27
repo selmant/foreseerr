@@ -421,16 +421,16 @@ impl JellyfinClient {
         accept: &'static str,
     ) -> Result<reqwest::Response, JfError> {
         let url = axios_url(&self.base, path, params);
-        let response = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.auth.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, accept)
-            .timeout(LIBRARY_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| failed(None, crate::outbound::describe(&e)))?;
+        let response = crate::outbound::send_within(
+            self.http
+                .get(&url)
+                .header(AUTHORIZATION, self.auth.clone())
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, accept),
+            Some(LIBRARY_TIMEOUT),
+        )
+        .await
+        .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
         Ok(response)
     }
 
@@ -447,10 +447,9 @@ impl JellyfinClient {
                 format!("Request failed with status code {status}"),
             ));
         }
-        let bytes = response
-            .bytes()
+        let bytes = crate::outbound::body(response, Some(LIBRARY_TIMEOUT))
             .await
-            .map_err(|e| failed(None, crate::outbound::describe(&e)))?;
+            .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(body)) => Ok(body),
             Ok(_) | Err(_) => Err(JfError::unsure("an answer that isn't a JSON object")),
@@ -940,11 +939,10 @@ impl JellyfinClient {
                 .map_err(|_| JfError::unsure("an image content type that isn't plain ASCII"))?
                 .to_owned(),
         };
-        let bytes = response
-            .bytes()
+        let bytes = crate::outbound::body(response, Some(LIBRARY_TIMEOUT))
             .await
-            .map_err(|e| failed(None, crate::outbound::describe(&e)))?;
-        Ok(Some((bytes, content_type)))
+            .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
+        Ok(Some((bytes.into(), content_type)))
     }
 }
 

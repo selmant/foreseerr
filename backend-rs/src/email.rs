@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use lettre::address::AddressError;
 use lettre::message::{header::ContentType, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde_json::Value;
@@ -547,10 +547,16 @@ pub async fn send(
     let port = crate::jsval::to_i64(port_number)
         .and_then(|p| u16::try_from(p).ok())
         .ok_or_else(|| anyhow!("Port should be >= 0 and < 65536"))?;
-    let params = TlsParameters::builder(host.clone())
-        .dangerous_accept_invalid_certs(truthy(opt("allowSelfSigned")))
-        .build_rustls()
-        .context("TLS settings")?;
+    let mut params = TlsParameters::builder(host.clone())
+        .dangerous_accept_invalid_certs(truthy(opt("allowSelfSigned")));
+    if let Some(extra) = crate::env::extra_ca_file().and_then(|p| crate::tls::ExtraCa::load(&p)) {
+        for certificate in extra.certificates {
+            params = params.add_root_certificate(
+                Certificate::from_der(certificate.to_vec()).context("the extra CA certificates")?,
+            );
+        }
+    }
+    let params = params.build_rustls().context("TLS settings")?;
     let tls = if truthy(opt("secure")) {
         Tls::Wrapper(params)
     } else if truthy(opt("ignoreTls")) {

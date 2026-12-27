@@ -406,9 +406,7 @@ impl ArrRun<'_> {
                         js_string(server.get("name"))
                     );
                     // An error status is an answer: the next title may be fine.
-                    if e.downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.status().is_none())
-                    {
+                    if crate::outbound::no_answer(&e) {
                         self.scan.warn(&format!(
                             "{} server {} stopped answering. Not resetting the titles left to check.",
                             self.arr.name(),

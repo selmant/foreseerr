@@ -61,11 +61,15 @@ pub(super) fn local<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         // `email.toLowerCase()`: the same Unicode case mapping (final
         // sigma included) as Rust's.
         let account = try_db!(ctx.state.db.login_account(&email.to_lowercase()).await);
+        let refused = || {
+            super::authcommon::log_refused_sign_in(ctx, "using invalid Foreseerr password", email);
+            ctx.error(403, "Access denied.")
+        };
         let Some(account) = account else {
-            return ctx.error(403, "Access denied.");
+            return refused();
         };
         let Some(hash) = account.password.as_deref().filter(|h| !h.is_empty()) else {
-            return ctx.error(403, "Access denied.");
+            return refused();
         };
         if !hash.starts_with("$2") {
             return Outcome::forward(String::from("a password hash that isn't bcrypt"));
@@ -75,7 +79,7 @@ pub(super) fn local<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             return Outcome::forward(String::from("the stored hash couldn't be checked"));
         };
         if !matched {
-            return ctx.error(403, "Access denied.");
+            return refused();
         }
         // The session store may have been written: answer here.
         let cookie = match start_session(ctx, account.id).await {
@@ -175,4 +179,69 @@ pub(super) fn logout<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 fn logout_failed(ctx: &Ready<'_>, why: &str) -> Outcome {
     tracing::error!("logout: {why}");
     ctx.error(500, "Error during logout process.")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+    use serde_json::json;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+    use crate::routes::testkit::Kit;
+
+    #[tokio::test]
+    async fn refused_sign_ins_match_the_fail2ban_filter() -> anyhow::Result<()> {
+        // `failregex` from docs/extending-seerr/fail2ban.mdx.
+        let filter = regex::Regex::new(
+            r#".*\[warn\]\[(API|Auth)\]\: Failed sign-in attempt.*"ip":"(?P<host>[0-9a-f.:]+)""#,
+        )?;
+        let scratch = crate::dbtx::scratch::sqlite("fail2ban").await?;
+        crate::dbtx::scratch::run(
+            &scratch.db,
+            &[r#"INSERT INTO "user" ("email", "permissions", "avatar") VALUES ('plex@example.com', 2, '')"#],
+        )
+        .await?;
+        let hash = crate::typeorm::hash_password(String::from("right"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        scratch
+            .db
+            .execute(
+                r#"INSERT INTO "user" ("email", "permissions", "avatar", "password") VALUES ('local@example.com', 2, '', ?1)"#,
+                &[Bind::Text(hash)],
+            )
+            .await?;
+        let kit = Kit::new(
+            "fail2ban",
+            scratch.db.clone(),
+            json!({"main": {"localLogin": true}}),
+        )?;
+        let (layer, written) = crate::logfile::capture();
+        let _capturing =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        for email in [
+            "local@example.com",
+            "plex@example.com",
+            "nobody@example.com",
+        ] {
+            let (status, _) = kit
+                .call(
+                    local,
+                    (Method::POST, "/api/v1/auth/local"),
+                    None,
+                    Some(json!({"email": email, "password": "wrong"})),
+                )
+                .await?;
+            assert_eq!(status, 403, "{email} is refused");
+            let hosts: Vec<String> = written
+                .try_iter()
+                .filter_map(|(_, line, _)| {
+                    Some(filter.captures(&line)?.name("host")?.as_str().to_owned())
+                })
+                .collect();
+            assert_eq!(hosts, ["192.0.2.7"], "{email}: one line with the address");
+        }
+        Ok(())
+    }
 }

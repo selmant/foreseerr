@@ -92,6 +92,10 @@ DB_SSL_CERT= # (optional) Certificate chain in pem format for the private key, p
 DB_SSL_CERT_FILE= # (optional) Path to certificate chain in pem format for the private key. The default is "".
 ```
 
+### Connecting through PgBouncer
+
+Foreseerr uses prepared statements. In session pooling mode they work with any PgBouncer version; transaction pooling needs PgBouncer 1.21 or newer with `max_prepared_statements` above 0.
+
 ---
 
 ### Migrating from SQLite to PostgreSQL

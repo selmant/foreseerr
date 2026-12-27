@@ -63,18 +63,18 @@ async fn plugin_state(ctx: &Ready<'_>, user: &JellyfinLink) -> &'static str {
         ctx.state.version.version.clone()
     };
     let url = format!("{}/Trakt/me", crate::jellyfin::hostname(&ctx.settings));
-    let sent = ctx
-        .state
-        .outbound
-        .get(&url)
-        .header(
-            "Authorization",
-            crate::jellyfin::authorization(token, device, &version),
-        )
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await;
+    let sent = crate::outbound::send(
+        ctx.state
+            .outbound
+            .get(&url)
+            .header(
+                "Authorization",
+                crate::jellyfin::authorization(token, device, &version),
+            )
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(5)),
+    )
+    .await;
     let response = match sent {
         Ok(response) => response,
         Err(e) => {

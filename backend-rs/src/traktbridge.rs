@@ -117,14 +117,14 @@ impl Bridge {
     /// `TraktJellyfinProviderError` with the message Node gives each case.
     pub async fn token(&self) -> Result<BridgeToken, TraktError> {
         let url = format!("{}/Trakt/me/Token", self.hostname);
-        let sent = self
-            .http
-            .get(&url)
-            .header("Authorization", &self.authorization)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await;
+        let sent = crate::outbound::send(
+            self.http
+                .get(&url)
+                .header("Authorization", &self.authorization)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(10)),
+        )
+        .await;
         let response = match sent {
             Ok(response) => response,
             Err(e) => {
