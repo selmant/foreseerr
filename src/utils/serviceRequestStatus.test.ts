@@ -434,6 +434,24 @@ describe('requestedCopy', () => {
     assert.deepEqual(slotDownloads(title, OTHER), []);
   });
 
+  it('keeps a removed series deleted until a new request is pending', () => {
+    const removed = media({
+      serviceStatuses: [
+        { serviceId: DUB, status: MediaStatus.DELETED, seasonStatuses: null },
+      ],
+    });
+    const statusFor = (status: MediaRequestStatus) =>
+      requestedCopy(
+        request(
+          { type: 'tv' as MediaRequest['type'], media: removed, status },
+          [1]
+        )
+      ).status;
+    assert.equal(statusFor(MediaRequestStatus.COMPLETED), MediaStatus.DELETED);
+    assert.equal(statusFor(MediaRequestStatus.PENDING), MediaStatus.PENDING);
+    assert.equal(statusFor(MediaRequestStatus.FAILED), 'failed');
+  });
+
   it('stays completed when the status of its server is gone', () => {
     const copy = (overrides: Partial<MediaRequest>) =>
       requestedCopy(request({ media: media(), ...overrides })).status;

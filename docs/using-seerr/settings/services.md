@@ -113,8 +113,9 @@ example a dubbed one next to the original:
 - With a named server configured, removing a standard or 4K copy keeps its
   folder even if the named server has yet to import the title. Removal stops
   if a required server cannot confirm which files it manages.
-- It takes whole seasons only. Single episodes and Watch Ahead always use the
-  default server.
+- Named servers accept whole seasons only. Users need the Standard target to
+  request individual episodes or use Watch Ahead. Both options are hidden
+  for users assigned only named versions.
 
 A server with a version name:
 
