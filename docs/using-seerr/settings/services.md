@@ -110,10 +110,9 @@ example a dubbed one next to the original:
   everybody else. Until you change it, all requests go to the standard version.
 - The version has its own status badge, download progress, and **Remove from
   Dub** action under **Manage**. None of them change the standard version.
-- While it has a title, removing the standard version deletes only that
-  version's own files. Its folder can stay behind, because the other version may
-  keep files in it. Removal stops if another server cannot confirm which files
-  it manages, even before its first scan.
+- With a named server configured, removing a standard or 4K copy keeps its
+  folder even if the named server has yet to import the title. Removal stops
+  if a required server cannot confirm which files it manages.
 - It takes whole seasons only. Single episodes and Watch Ahead always use the
   default server.
 
