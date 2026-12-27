@@ -91,6 +91,17 @@ pub fn failure_in(err: &anyhow::Error) -> Option<String> {
     })
 }
 
+/// Whether a failed call got no answer at all: it timed out or could not
+/// connect. An error status is an answer.
+#[must_use]
+pub fn no_answer(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.is::<TimedOut>()
+            || e.downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.status().is_none())
+    })
+}
+
 /// [`failure_in`], or the whole chain for any other error.
 #[must_use]
 pub fn describe_any(err: &anyhow::Error) -> String {
