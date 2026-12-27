@@ -65,7 +65,7 @@ const M_DELETED: i64 = 7;
 /// Held from reading the quotas and the title's requests to the commit, so
 /// two of them can't both claim the same title, season or quota. Never held
 /// while another server is asked: that would make everyone wait for it.
-pub(super) static REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// This module's routes.
 pub(super) const ROUTES: &Table = &[("/api/v1/request", Method::POST, create)];
@@ -1140,7 +1140,8 @@ async fn create_request(ctx: &Ready<'_>, user: &CurrentUser, body: &Body) -> Out
     let episode_rows = entity.row.episodes.clone();
     // The request is committed, so the next one counts it. The hooks may
     // wait for Radarr or Sonarr, and make no claim of their own: they move
-    // on the statuses of this request and its title.
+    // on the statuses of this request, unless it is replaced meanwhile, and
+    // of its title.
     drop(guard);
     lc.after_insert(&mut entity).await;
     let mut draft = Draft::default();
@@ -1241,6 +1242,10 @@ async fn replace_request(
     if let Err(e) = written {
         tracing::error!("replacing request {} failed: {e:#}", old.id);
         return ctx.error(500, &crate::db::failure_message(&e));
+    }
+    if !sets.is_empty() {
+        // The update hooks below send the new selection.
+        ctx.shared.sends.supersede(old.id);
     }
     let media_id = old.media_id.unwrap_or_default();
     let media_now = fail_on_err!(ctx, media_row(ctx, media_id).await);
@@ -1704,8 +1709,14 @@ async fn write(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
     use super::*;
+    use anyhow::Context;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     use crate::dbtx::scratch;
     use crate::routes::testkit::Kit;
@@ -2084,6 +2095,176 @@ mod tests {
             [2],
             "one request each"
         );
+        Ok(())
+    }
+
+    /// A Sonarr that knows series 7 and holds the first request for
+    /// `hangs` back: its port, that request's connection, the paths asked
+    /// for and whether it answers everything with a 500.
+    async fn slow_sonarr(hangs: &'static str) -> anyhow::Result<SlowSonarr> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let (hand_over, held) = tokio::sync::oneshot::channel();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let broken = Arc::new(AtomicBool::new(false));
+        let (log, is_broken) = (Arc::clone(&asked), Arc::clone(&broken));
+        tokio::spawn(async move {
+            let mut hand_over = Some(hand_over);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                let target = request.split(' ').nth(1).unwrap_or_default();
+                let path = target.split('?').next().unwrap_or_default();
+                let path = path.trim_start_matches("/api/v3").to_owned();
+                crate::sync::lock(&log).push(path.clone());
+                if path == hangs {
+                    if let Some(hand_over) = hand_over.take() {
+                        hand_over.send(stream).ok();
+                        continue;
+                    }
+                }
+                let body = match path.as_str() {
+                    "/api" => json!({"current": "v3"}),
+                    "/tag" => json!([{"id": 9, "label": "2-two"}]),
+                    "/series/lookup" => json!([{"id": 7, "tvdbId": 9400}]),
+                    "/episode" => json!([
+                        {"id": 1, "tvdbId": 9401, "seasonNumber": 1, "monitored": true},
+                        {"id": 2, "tvdbId": 9402, "seasonNumber": 1, "monitored": true},
+                    ]),
+                    _ => json!({"id": 7, "tvdbId": 9400, "titleSlug": "t", "seasons": []}),
+                };
+                let status = if is_broken.load(Ordering::SeqCst) {
+                    500
+                } else {
+                    200
+                };
+                reply(&mut stream, status, &body).await;
+            }
+        });
+        Ok(SlowSonarr {
+            port,
+            held,
+            asked,
+            broken,
+        })
+    }
+
+    struct SlowSonarr {
+        port: u16,
+        held: tokio::sync::oneshot::Receiver<TcpStream>,
+        asked: Arc<Mutex<Vec<String>>>,
+        broken: Arc<AtomicBool>,
+    }
+
+    async fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
+        let body = body.to_string();
+        let answer = format!(
+            "HTTP/1.1 {status} S\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(answer.as_bytes()).await.ok();
+    }
+
+    /// Waits until the only value `sql` reads is `wanted`.
+    async fn becomes(db: &crate::db::Db, sql: &str, wanted: i64) -> anyhow::Result<()> {
+        let reached = async {
+            while scratch::ints(db, sql).await? != [wanted] {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(PATIENCE, reached)
+            .await
+            .with_context(|| format!("{sql} never gave {wanted}"))?
+    }
+
+    #[tokio::test]
+    async fn a_slow_send_leaves_the_newer_selection_alone() -> anyhow::Result<()> {
+        const STATUS: &str = r#"SELECT "status" FROM "media_request""#;
+        const SENT: &str = r#"SELECT COALESCE("externalServiceId", 0) FROM "media""#;
+        for language in ["en", "eng"] {
+            crate::tmdb::remember_title_for_tests(
+                "tv",
+                9_300_051,
+                language,
+                json!({
+                    "id": 9_300_051, "name": "T", "genres": [], "original_language": "en",
+                    "keywords": {"results": []}, "external_ids": {"tvdb_id": 9400},
+                }),
+            );
+        }
+        crate::tvdb::remember_for_tests(
+            "/series/9400/extended?meta=episodes&short=true",
+            json!({"data": {"seasons": [{"number": 1, "type": {"type": "official"}}]}}),
+        );
+        crate::tvdb::remember_for_tests(
+            "/series/9400/episodes/default/eng?page=0",
+            json!({"data": {"episodes": [
+                {"id": 9401, "seasonNumber": 1, "number": 1, "name": "One", "aired": "2020-01-01"},
+                {"id": 9402, "seasonNumber": 1, "number": 2, "name": "Two", "aired": "2020-01-08"},
+            ]}}),
+        );
+        let after = |id: i64| {
+            json!({
+                "mediaType": "tv", "mediaId": 9_300_051,
+                "episodeSelection": {"type": "after", "startEpisodeTvdbId": id},
+            })
+        };
+        // Before the add, in it, and before it with a late answer.
+        for (hangs, late) in [("/tag", 500), ("/series/lookup", 500), ("/tag", 200)] {
+            let sonarr = slow_sonarr(hangs).await?;
+            let (scratch, kit) = kit(
+                "create-superseded",
+                json!({
+                    "main": {"partialRequestsEnabled": true},
+                    "metadataSettings": {"tv": "tvdb", "anime": "tvdb"},
+                    "sonarr": [{
+                        "id": 0, "name": "Sonarr", "hostname": "127.0.0.1", "port": sonarr.port,
+                        "apiKey": "k", "isDefault": true, "is4k": false, "tagRequests": true,
+                        "preventSearch": true,
+                    }],
+                }),
+            )
+            .await?;
+            let db = &scratch.db;
+            let kit = Arc::new(kit);
+            let older = tokio::spawn({
+                let (kit, body) = (Arc::clone(&kit), after(9401));
+                async move { post(&kit, AUTO_APPROVED, body).await }
+            });
+            let mut held = tokio::time::timeout(PATIENCE, sonarr.held).await??;
+            let newer = post(&kit, AUTO_APPROVED, after(9402));
+            let (status, answer) = tokio::time::timeout(PATIENCE, newer).await??;
+            assert_eq!(status, 201, "replaced: {answer}");
+            if hangs == "/tag" {
+                becomes(db, SENT, 7).await?;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(scratch::ints(db, SENT).await?, [0], "it waits its turn");
+            }
+            reply(&mut held, late, &json!([{"id": 9, "label": "2-two"}])).await;
+            drop(held);
+            assert_eq!(older.await??.0, 201, "the older one is answered");
+            becomes(db, SENT, 7).await?;
+            // Time for a wrong send or status to show.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(
+                scratch::ints(db, STATUS).await?,
+                [APPROVED],
+                "{hangs} answering {late} says nothing about the newer one"
+            );
+            let lookups = crate::sync::lock(&sonarr.asked)
+                .iter()
+                .filter(|path| *path == "/series/lookup")
+                .count();
+            let wanted = if hangs == "/tag" { 1 } else { 2 };
+            assert_eq!(lookups, wanted, "the older one isn't sent after the newer");
+
+            sonarr.broken.store(true, Ordering::SeqCst);
+            assert_eq!(post(&kit, AUTO_APPROVED, after(9401)).await?.0, 201);
+            becomes(db, STATUS, crate::lifecycle::FAILED).await?;
+        }
         Ok(())
     }
 }

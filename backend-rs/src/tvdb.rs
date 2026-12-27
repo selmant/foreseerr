@@ -213,6 +213,19 @@ fn cache_key(path: &str, token: &str) -> String {
     format!("{BASE_URL}{path} {token}")
 }
 
+/// Put an answer in the `tvdb` cache as a request would, and a token that
+/// needs no login, for tests that must not reach TVDB.
+#[cfg(test)]
+pub fn remember_for_tests(path: &str, value: Value) {
+    // {"exp":4102444800}: the year 2100.
+    const TOKEN: &str = "test.eyJleHAiOjQxMDI0NDQ4MDB9.test";
+    *lock(&TVDB.state) = State {
+        created: true,
+        token: Some(TOKEN.to_owned()),
+    };
+    memcache::set(CacheId::Tvdb, cache_key(path, TOKEN), value, CACHE_TTL);
+}
+
 /// `Buffer.from(s, 'base64')`: standard and URL-safe alphabets, anything
 /// else skipped, decoding stops at the first `=`.
 fn lenient_base64(text: &str) -> Vec<u8> {
