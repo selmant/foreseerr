@@ -227,7 +227,8 @@ pub(super) fn request_json(
     }
     if can_remove {
         let media = request.media_id.and_then(|id| related.media.get(&id));
-        let configured = removable(servers, request, media);
+        let configured = (!request.is_service_request || ctx.authenticated(super::ADMIN).is_ok())
+            && removable(servers, request, media);
         out.insert(String::from("canRemove"), Value::Bool(configured));
     }
     Ok(Value::Object(out))

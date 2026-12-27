@@ -194,6 +194,17 @@ fn plan_closing(
     plan
 }
 
+// The cleanup itself can trim seasons and close requests. Only additional
+// work invalidates the decision that the server has stopped pursuing a copy.
+fn added_work(current: &[RequestRow], known: &[RequestRow], newer: &[RequestRow]) -> bool {
+    current.iter().any(|r| {
+        !known
+            .iter()
+            .chain(newer)
+            .any(|before| before.id == r.id && r.seasons.iter().all(|s| before.seasons.contains(s)))
+    })
+}
+
 /// Keep `copy` waiting for the seasons (or the movie) `requests` wait for
 /// that it knows nothing of, all but the `given_up` ones.
 fn keep_waiting(
@@ -532,6 +543,8 @@ impl<'p> Pass<'p> {
         if fresh.as_ref().and_then(|m| m.service(self.id)) != stored {
             return Ok(());
         }
+        // Approval need not change a copy already marked PROCESSING.
+        let approved = self.approved_for(media.id).await?;
         let (known, newer): (Vec<_>, Vec<_>) = approved.into_iter().partition(|r| self.knew(r));
         let mut gone = given_up(stored, &copy, &known);
         if gone.is_some() && !newer.is_empty() {
@@ -563,6 +576,13 @@ impl<'p> Pass<'p> {
             .await?;
         }
         if stored != Some(&copy.row) && !(stored.is_none() && copy.row.status == UNKNOWN) {
+            let _guard = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+            // Closing abandoned requests runs hooks outside the request lock.
+            // Leave the row alone if more work arrived in that interval.
+            let current = self.approved_for(media.id).await?;
+            if added_work(&current, &known, &newer) {
+                return Ok(());
+            }
             serviceslot::upsert(&mut Exec::Db(db), media.id, &copy.row).await?;
             self.run.scan.debug(&format!(
                 "Updated {} on {}",
@@ -667,7 +687,13 @@ impl<'p> Pass<'p> {
         )
         .await?;
         let db = &self.run.scan.job.state.db;
-        serviceslot::mark_gone(&mut Exec::Db(db), media.id, self.id).await?;
+        {
+            let _guard = crate::routes::requestcreate::REQUEST_LOCK.lock().await;
+            if added_work(&self.approved_for(media.id).await?, &approved, &[]) {
+                return Ok(());
+            }
+            serviceslot::mark_gone(&mut Exec::Db(db), media.id, self.id).await?;
+        }
         // Those left with what came in and what had failed.
         let gone = ServiceStatusRow {
             service_id: self.id,

@@ -570,6 +570,7 @@ async fn complete_related(
 ///
 /// Database errors.
 pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -> Result<()> {
+    let guard = super::requestcreate::REQUEST_LOCK.lock().await;
     // The scan holds the server write guard through this save. Use the
     // persisted copy, never a pre-removal snapshot.
     let current = lc.state.db.media_by_ids(&[media.id], false).await?.pop();
@@ -586,6 +587,7 @@ pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -
         vec![Bind::Int(PENDING), Bind::Int(APPROVED), Bind::Int(FAILED)],
     )
     .await?;
+    let mut updates = Vec::new();
     for mut entity in open {
         let (ready, touched) = if media.media_type == "movie" {
             (row.status == M_AVAILABLE, false)
@@ -613,7 +615,13 @@ pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -
         } else if !(touched && entity.row.status == APPROVED) {
             continue;
         }
-        lc.save(&mut entity).await?;
+        updates.push(entity);
+    }
+    if !updates.is_empty() {
+        let changed = lc.write_all(&mut updates).await?;
+        // Parent status hooks acquire REQUEST_LOCK themselves.
+        drop(guard);
+        lc.after_updates(&mut updates, &changed).await;
     }
     Ok(())
 }
@@ -626,7 +634,8 @@ pub async fn settle_service(lc: &Lc, media: &MediaRow, row: &ServiceStatusRow) -
 ///
 /// Database errors.
 pub(super) async fn complete_removed(lc: &Lc, media_id: i64, server_id: i64) -> Result<()> {
-    let entities = load_requests(
+    let guard = super::requestcreate::REQUEST_LOCK.lock().await;
+    let mut entities = load_requests(
         lc,
         media_id,
         &format!(
@@ -636,12 +645,16 @@ pub(super) async fn complete_removed(lc: &Lc, media_id: i64, server_id: i64) -> 
         vec![Bind::Int(APPROVED), Bind::Int(FAILED)],
     )
     .await?;
-    for mut entity in entities {
+    for entity in &mut entities {
         entity.row.status = COMPLETED;
         for season in &mut entity.row.seasons {
             season.status = COMPLETED;
         }
-        lc.save(&mut entity).await?;
+    }
+    if !entities.is_empty() {
+        let changed = lc.write_all(&mut entities).await?;
+        drop(guard);
+        lc.after_updates(&mut entities, &changed).await;
     }
     Ok(())
 }

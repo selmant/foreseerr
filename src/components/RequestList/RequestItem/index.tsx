@@ -709,15 +709,16 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
                       : undefined,
                     onDelete: () => removeRequests([item]),
                     // `canRemove` is about the request the entry holds.
-                    onRemove: (
-                      item.id === request.id
+                    onRemove:
+                      (!item.isServiceRequest ||
+                        hasPermission(Permission.ADMIN)) &&
+                      (item.id === request.id
                         ? request.canRemove
                         : labelledServices.some(
                             (server) => server.id === item.serverId
-                          )
-                    )
-                      ? () => deleteMediaFile(item)
-                      : undefined,
+                          ))
+                        ? () => deleteMediaFile(item)
+                        : undefined,
                   }))}
               />
             )}

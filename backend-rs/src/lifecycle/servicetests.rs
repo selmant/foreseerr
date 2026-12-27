@@ -902,3 +902,26 @@ async fn a_dub_closed_before_its_turn_isnt_sent() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_deferred_movie_send_cannot_restore_a_removed_copy() -> Result<()> {
+    let kit = Kit::new("lifecycle-removed-movie").await?;
+    let db = &kit.scratch.db;
+    kit.request(1, 1, true, &[]).await?;
+    let guard = serviceslot::write_guard("movie", 1).await;
+    kit.decide(1, APPROVED).await?;
+    assert!(kit.lc.state.sends.delivering(1));
+    db.execute(
+        r#"UPDATE "media_request" SET "status" = 5 WHERE "id" = 1"#,
+        &[],
+    )
+    .await?;
+    drop(guard);
+    eventually("send stopped", || async {
+        Ok(!kit.lc.state.sends.delivering(1))
+    })
+    .await?;
+    assert!(kit.dub.writes().is_empty());
+    assert_eq!(ints(db, REQUESTS).await?, [COMPLETED]);
+    Ok(())
+}

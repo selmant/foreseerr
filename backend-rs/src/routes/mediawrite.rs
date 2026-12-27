@@ -508,6 +508,15 @@ fn unanswered(name: &str) -> String {
 /// keep files in there too.
 async fn delete_labelled(ctx: &Ready<'_>, media: MediaRow, id: i64) -> Outcome {
     let _server = serviceslot::write_guard(&media.media_type, id).await;
+    let settings = match ctx.state.settings.current().await {
+        Ok(s) => s,
+        Err(err) => return Outcome::forward(format!("reading settings: {err:#}")),
+    };
+    let fresh = Ready {
+        settings,
+        ..ctx.clone()
+    };
+    let ctx = &fresh;
     let api_name = if media.media_type == "movie" {
         "Radarr"
     } else {
@@ -643,6 +652,9 @@ fn delete_file<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         try_forward!(ctx.authenticated(MANAGE_REQUESTS));
         let query = ctx.req.uri.query();
         let service = try_forward!(service_query(query));
+        if service.is_some() {
+            try_forward!(ctx.authenticated(ADMIN));
+        }
         let is4k = service.is_none() && try_forward!(is4k_query(query));
         let id = try_forward!(ctx.path_id(1));
         let Some(media) = try_forward!(load_media(ctx, id).await) else {
@@ -1146,6 +1158,10 @@ mod tests {
             db.clone(),
             json!({ "radarr": servers, "sonarr": servers }),
         )?;
+        kit.state
+            .settings
+            .update(|doc| *doc = kit.settings.data().clone())
+            .await?;
         Ok((scratch, original, dub, kit))
     }
 
@@ -1169,11 +1185,15 @@ mod tests {
     }
 
     /// Set the Radarr and Sonarr servers to these.
-    fn serve(kit: &mut crate::routes::testkit::Kit, servers: &[Value]) -> anyhow::Result<()> {
+    async fn serve(kit: &mut crate::routes::testkit::Kit, servers: &[Value]) -> anyhow::Result<()> {
         kit.settings = std::sync::Arc::new(crate::settings::Settings::from_file_value(
             json!({ "radarr": servers, "sonarr": servers }),
             None,
         )?);
+        kit.state
+            .settings
+            .update(|doc| *doc = kit.settings.data().clone())
+            .await?;
         Ok(())
     }
 
@@ -1184,7 +1204,7 @@ mod tests {
         query: &str,
     ) -> anyhow::Result<(u16, String)> {
         let uri = format!("/api/v1/media/{media}/file{query}");
-        let user = Some((1, MANAGE_REQUESTS));
+        let user = Some((1, ADMIN));
         let (status, body) = kit
             .call(delete_file, (Method::DELETE, &uri), user, None)
             .await?;
@@ -1201,6 +1221,32 @@ mod tests {
     }
 
     const REQUESTS: &str = r#"SELECT "status" FROM "media_request" ORDER BY "id""#;
+
+    #[tokio::test]
+    async fn only_admins_can_remove_currently_configured_named_copies() -> anyhow::Result<()> {
+        let (_scratch, _, dub, kit) = two_copies("mediawrite-stale").await?;
+        let uri = "/api/v1/media/1/file?serviceId=1";
+        let (status, _) = kit
+            .call(
+                delete_file,
+                (Method::DELETE, uri),
+                Some((1, MANAGE_REQUESTS)),
+                None,
+            )
+            .await?;
+        assert_eq!(status, 403);
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(list) = doc.get_mut("radarr").and_then(Value::as_array_mut) {
+                    list.truncate(1);
+                }
+            })
+            .await?;
+        assert_eq!(delete_files(&kit, 1, "?serviceId=1").await?, 409);
+        assert!(dub.writes().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_dub_is_removed_from_its_server_alone() -> anyhow::Result<()> {
@@ -1324,7 +1370,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_labelled_server_a_removal_is_as_ever() -> anyhow::Result<()> {
         let (_scratch, original, dub, mut kit) = two_copies("mediawrite-plain").await?;
-        serve(&mut kit, &[original.entry(0, None), dub.entry(1, None)])?;
+        serve(&mut kit, &[original.entry(0, None), dub.entry(1, None)]).await?;
         assert_eq!(delete_files(&kit, 1, "?is4k=false").await?, 204, "removed");
         let calls: Vec<String> = original
             .calls()
@@ -1365,7 +1411,8 @@ mod tests {
             serve(
                 &mut kit,
                 &[original.entry(0, None), dub.entry(1, Some("Dub")), entry],
-            )?;
+            )
+            .await?;
             third.set_files(shared(31));
             for (media, file) in [(1, "Film.dub.mkv"), (2, "S01E02.dub.mkv")] {
                 let (status, message) = removal(&kit, media, "?serviceId=1").await?;
@@ -1520,7 +1567,7 @@ mod tests {
         // The 4K copy is no different.
         let uhd = with(original.entry(3, None), "is4k", true);
         let uhd = with(uhd, "isDefault", true);
-        serve(&mut kit, &[uhd, dub.entry(1, Some("Dub"))])?;
+        serve(&mut kit, &[uhd, dub.entry(1, Some("Dub"))]).await?;
         assert_eq!(delete_files(&kit, 1, "?is4k=true").await?, 409, "in 4K");
 
         // A name that only starts the same is another folder.
@@ -1549,7 +1596,7 @@ mod tests {
             }
             Ok(())
         };
-        serve(&mut kit, &[down.entry(0, None), dub.entry(1, Some("Dub"))])?;
+        serve(&mut kit, &[down.entry(0, None), dub.entry(1, Some("Dub"))]).await?;
         refused(&kit, "?serviceId=1", "Server 0").await?;
         refused(&kit, "", "Server 0").await?;
         serve(
@@ -1559,7 +1606,8 @@ mod tests {
                 dub.entry(1, Some("Dub")),
                 down.entry(2, None),
             ],
-        )?;
+        )
+        .await?;
         for column in ["serviceId", "serviceId4k"] {
             db.execute(&format!(r#"UPDATE "media" SET "{column}" = 2"#), &[])
                 .await?;
@@ -1587,7 +1635,8 @@ mod tests {
                 down.entry(2, Some("Other dub")),
                 with(down.entry(3, None), "syncEnabled", false),
             ],
-        )?;
+        )
+        .await?;
         for query in ["?serviceId=1", ""] {
             refused(&kit, query, "Other dub").await?;
         }
@@ -1610,7 +1659,8 @@ mod tests {
                 dub.entry(1, Some("Dub")),
                 down.entry(2, Some("Other dub")),
             ],
-        )?;
+        )
+        .await?;
         scratch::run(
             db,
             &[r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 2, 5), (2, 2, 5)"#],
