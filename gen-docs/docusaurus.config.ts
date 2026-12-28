@@ -167,6 +167,14 @@ const config: Config = {
               to: '/blog',
             },
             {
+              label: 'Discord',
+              href: 'https://discord.gg/rtdrm3kj9q',
+            },
+            {
+              label: 'Report a bug',
+              href: 'https://github.com/selmant/foreseerr/issues/new?template=bug.yml',
+            },
+            {
               label: 'GitHub',
               href: 'https://github.com/selmant/foreseerr',
             },

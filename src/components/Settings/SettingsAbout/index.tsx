@@ -15,8 +15,9 @@ import type {
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
 
-// Set to an invite URL to show a Discord link under Getting Support.
-const DISCORD_URL: string | undefined = undefined;
+const DISCORD_URL = 'https://discord.gg/rtdrm3kj9q';
+const BUG_REPORT_URL =
+  'https://github.com/selmant/foreseerr/issues/new?template=bug.yml';
 
 const messages = defineMessages('components.Settings.SettingsAbout', {
   about: 'About',
@@ -25,6 +26,7 @@ const messages = defineMessages('components.Settings.SettingsAbout', {
   totalmedia: 'Total Media',
   totalrequests: 'Total Requests',
   gettingsupport: 'Getting Support',
+  reportbug: 'Report a bug',
   githubdiscussions: 'GitHub Discussions',
   timezone: 'Time Zone',
   appDataPath: 'Data Directory',
@@ -184,18 +186,26 @@ const SettingsAbout = () => {
               https://github.com/selmant/foreseerr/discussions
             </a>
           </List.Item>
-          {DISCORD_URL && (
-            <List.Item title="Discord">
-              <a
-                href={DISCORD_URL}
-                target="_blank"
-                rel="noreferrer"
-                className="text-indigo-500 transition duration-300 hover:underline"
-              >
-                {DISCORD_URL}
-              </a>
-            </List.Item>
-          )}
+          <List.Item title="Discord">
+            <a
+              href={DISCORD_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="text-indigo-500 transition duration-300 hover:underline"
+            >
+              {DISCORD_URL}
+            </a>
+          </List.Item>
+          <List.Item title={intl.formatMessage(messages.reportbug)}>
+            <a
+              href={BUG_REPORT_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="text-indigo-500 transition duration-300 hover:underline"
+            >
+              GitHub Issues
+            </a>
+          </List.Item>
         </List>
       </div>
       <div className="section">

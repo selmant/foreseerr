@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for taking the time to fill out this bug report!
 
-        Please note that we use GitHub issues exclusively for bug reports and feature requests. For support requests, please use our other support channels to get help.
+        We use GitHub issues for bug reports and feature requests. For setup help or troubleshooting, ask in [#support on Discord](https://discord.gg/rtdrm3kj9q).
   - type: textarea
     id: description
     attributes:

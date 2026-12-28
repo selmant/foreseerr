@@ -2343,6 +2343,7 @@
   "components.Settings.SettingsAbout.gettingsupport": "Getting Support",
   "components.Settings.SettingsAbout.githubdiscussions": "GitHub Discussions",
   "components.Settings.SettingsAbout.outofdate": "Out of Date",
+  "components.Settings.SettingsAbout.reportbug": "Report a bug",
   "components.Settings.SettingsAbout.runningDevelop": "You are running the <code>develop</code> branch of Foreseerr, which is only recommended for those contributing to development or assisting with bleeding-edge testing.",
   "components.Settings.SettingsAbout.runningPlugin": "Foreseerr runs inside Jellyfin as a plugin. Updates are installed from the Jellyfin dashboard, under Plugins.",
   "components.Settings.SettingsAbout.timezone": "Time Zone",
