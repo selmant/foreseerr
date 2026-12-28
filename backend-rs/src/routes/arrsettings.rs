@@ -392,66 +392,59 @@ fn server_list(doc: &mut Value, kind: Kind) -> Result<&mut Vec<Value>, Box<Outco
         })
 }
 
-/// Where settings.json keeps, per kind, the highest id a labelled server
-/// ever had. Written with the first of them.
-const LAST_LABELLED: &str = "lastLabelledServerIds";
+/// Keep the existing settings key so upgrades preserve previously retired IDs.
+/// It now tracks every server, independently for Radarr and Sonarr.
+const LAST_SERVER: &str = "lastLabelledServerIds";
 
-/// `body` appended to `settings.<kind>` with the next id
-/// (`lastItem ? lastItem.id + 1 : 0`): the server as saved.
-///
-/// Requests and statuses name a labelled server by its id alone, so its id
-/// is never used twice: it is above every id in the list and `floor` (the
-/// highest one the database still uses), and no later server gets it.
+fn last_server(doc: &Value, kind: Kind) -> i64 {
+    doc.get(LAST_SERVER)
+        .and_then(|ids| ids.get(kind.key()))
+        .and_then(Value::as_i64)
+        .unwrap_or(-1)
+}
+
+fn remember_server(doc: &mut Value, kind: Kind, id: i64) -> anyhow::Result<()> {
+    if id > last_server(doc, kind) {
+        let ids = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid settings"))?
+            .entry(LAST_SERVER)
+            .or_insert_with(|| Value::Object(Map::new()));
+        ids.as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("invalid server counters"))?
+            .insert(kind.key().to_owned(), Value::from(id));
+    }
+    Ok(())
+}
+
+/// Never give a server an ID that could still identify another copy.
 fn append_server(
     doc: &mut Value,
     kind: Kind,
     mut body: Map<String, Value>,
     floor: i64,
 ) -> Result<Value, Box<Outcome>> {
-    let labelled = body.contains_key("buttonLabel");
-    let retired = doc
-        .get(LAST_LABELLED)
-        .and_then(|ids| ids.get(kind.key()))
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
+    let retired = last_server(doc, kind);
     let list = server_list(doc, kind)?;
-    let next = match list.last() {
-        None => 0,
-        Some(final_server) => match final_server.get("id").and_then(Value::as_i64) {
-            Some(id) => id + 1,
-            None => {
-                return Err(Box::new(Outcome::forward(String::from(
-                    "the last server's id isn't an integer",
-                ))))
-            }
-        },
-    };
     let listed = list
         .iter()
-        .filter(|_| labelled)
-        .filter_map(|server| server.get("id").and_then(Value::as_i64))
+        .filter_map(|server| server.get("id")?.as_i64())
         .max()
         .unwrap_or(-1);
-    let id = next.max(floor.max(retired).max(listed).saturating_add(1));
+    let id = floor
+        .max(retired)
+        .max(listed)
+        .checked_add(1)
+        .ok_or_else(|| Box::new(Outcome::forward(String::from("server IDs exhausted"))))?;
     body.insert(String::from("id"), Value::from(id));
     clear_defaults(list, &body);
     let created = Value::Object(body);
     list.push(created.clone());
-    if let (true, Some(doc)) = (labelled, doc.as_object_mut()) {
-        let ids = doc
-            .entry(LAST_LABELLED)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(ids) = ids.as_object_mut() {
-            ids.insert(kind.key().to_owned(), Value::from(id));
-        }
-    }
+    remember_server(doc, kind, id).map_err(|e| Box::new(Outcome::forward(e.to_string())))?;
     Ok(created)
 }
 
-/// Clear the release calendar of the server that has or had this id. Ids
-/// are reused, and the next server's releases would count as changed dates
-/// of the last one's. The settings are saved by now, so a failure is only
-/// logged.
+/// Clear any old release calendar entries. Settings have already been saved.
 async fn forget_releases(ctx: &Ready<'_>, kind: Kind, id: i64) {
     if let Err(e) =
         crate::jobs::release_calendar::forget_server(&ctx.state.db, kind.key(), id).await
@@ -478,9 +471,7 @@ async fn create(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Ok(guard) => guard,
         Err(outcome) => return outcome,
     };
-    let labelled = body.contains_key("buttonLabel");
-    let floor = match serviceslot::highest_used_id(&ctx.state.db, kind.media_type(), labelled).await
-    {
+    let floor = match serviceslot::highest_used_id(&ctx.state.db, kind.media_type()).await {
         Ok(floor) => floor,
         Err(e) => {
             tracing::error!("adding a {} server failed: {e:#}", kind.name());
@@ -622,6 +613,8 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
             return Err(Box::new(not_found(ctx)));
         };
         let removed = list.remove(index);
+        // Older installations did not record ordinary IDs when adding them.
+        remember_server(doc, kind, id).map_err(|e| Box::new(Outcome::forward(e.to_string())))?;
         requesttargets::forget_default(doc, kind.media_type(), id);
         if let Some(old) = button_label(&removed).filter(|old| !names_a_server(doc, old)) {
             if let Some(obj) = doc.as_object_mut() {
@@ -1155,9 +1148,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_servers_are_numbered_and_saved_as_before() -> anyhow::Result<()> {
+    async fn ordinary_servers_skip_historical_and_retired_ids() -> anyhow::Result<()> {
         let scratch = scratch::sqlite("arrsettings-plain").await?;
-        // Titles remember servers that are long gone; that never mattered.
+        // An old media row still points at a removed server.
         scratch::run(
             &scratch.db,
             &[
@@ -1169,22 +1162,29 @@ mod tests {
         let kit = Kit::new("arrsettings-plain", scratch.db.clone(), json!({}))?;
         let first = add(&kit, server(&json!({}))).await?;
         let mut expected = server(&json!({}));
-        crate::settings::merge(&mut expected, json!({"id": 0}));
+        crate::settings::merge(&mut expected, json!({"id": 9}));
         assert_eq!(first, (201, expected), "the body and its id");
         // The same instance twice is allowed without a label.
-        assert_eq!(id_of(&add(&kit, server(&json!({}))).await?), (201, Some(1)));
-        assert_eq!(drop_server(&kit, 1).await?, 200, "deleted");
         assert_eq!(
             id_of(&add(&kit, server(&json!({}))).await?),
-            (201, Some(1)),
-            "the last id is used again"
+            (201, Some(10))
         );
-        assert_eq!(put(&kit, 1, server(&json!({}))).await?.0, 200, "updated");
-        assert_eq!(drop_server(&kit, 1).await?, 200, "deleted");
+        assert_eq!(drop_server(&kit, 10).await?, 200, "deleted");
+        assert_eq!(
+            id_of(&add(&kit, server(&json!({}))).await?),
+            (201, Some(11)),
+            "the retired ID stays reserved"
+        );
+        assert_eq!(put(&kit, 11, server(&json!({}))).await?.0, 200, "updated");
+        assert_eq!(drop_server(&kit, 11).await?, 200, "deleted");
         let requests = r#"SELECT "status" FROM "media_request""#;
         assert_eq!(ints(&scratch.db, requests).await?, [1], "its request stays");
         let settings = kit.state.settings.current().await?;
-        assert_eq!(settings.get("/lastLabelledServerIds"), None, "no trace");
+        assert_eq!(
+            settings.get("/lastLabelledServerIds/radarr"),
+            Some(&json!(11)),
+            "retained after deletion"
+        );
         Ok(())
     }
 
@@ -1237,6 +1237,8 @@ mod tests {
     async fn a_labelled_servers_id_is_never_used_twice() -> anyhow::Result<()> {
         let scratch = scratch::sqlite("arrsettings-ids").await?;
         let db = &scratch.db;
+        let kit = Kit::new("arrsettings-ids", db.clone(), json!({}))?;
+        assert_eq!(id_of(&add(&kit, server(&json!({}))).await?), (201, Some(0)));
         scratch::run(
             db,
             &[
@@ -1244,8 +1246,6 @@ mod tests {
             ],
         )
         .await?;
-        let kit = Kit::new("arrsettings-ids", db.clone(), json!({}))?;
-        assert_eq!(id_of(&add(&kit, server(&json!({}))).await?), (201, Some(0)));
         assert_eq!(
             id_of(&add(&kit, dub(&json!({}))).await?),
             (201, Some(4)),

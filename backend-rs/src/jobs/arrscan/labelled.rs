@@ -66,6 +66,8 @@ struct Copy {
     /// The seasons the server lists, for a series; by TMDB's numbers, as
     /// all seasons here.
     listed: HashSet<i64>,
+    /// A monitored series with no Sonarr season list yet.
+    awaiting_listing: bool,
     /// The seasons TMDB says are still to air.
     unaired: HashSet<i64>,
 }
@@ -88,6 +90,11 @@ fn given_up(
     if approved.iter().all(|r| r.request_type == "movie") {
         let waited = stored.is_none_or(|row| row.status == PROCESSING);
         return (waited && copy.row.status == UNKNOWN).then(BTreeSet::new);
+    }
+    // Before the first listing even an undated season with an episode
+    // count can be missing. Keep only the seasons already awaited.
+    if copy.awaiting_listing {
+        return None;
     }
     let seasons: BTreeSet<i64> = awaited_seasons(stored, approved)
         .into_iter()
@@ -408,7 +415,7 @@ impl<'p> Pass<'p> {
         let server = self.server;
         // Never as 4K, whatever the server says: its one copy has one
         // status, and the standard columns are where it comes back.
-        let (media, tmdb_id, tvdb, listed, unaired) = match self.run.arr {
+        let (media, tmdb_id, tvdb, listed, unaired, awaiting_listing) = match self.run.arr {
             Arr::Radarr => {
                 let tmdb_id = item
                     .get("tmdbId")
@@ -417,7 +424,7 @@ impl<'p> Pass<'p> {
                 lock(&self.seen).tmdb.insert(tmdb_id);
                 let opts = ArrRun::movie_opts(server, item, false);
                 let media = new_movie(tmdb_id, &opts, false);
-                (media, tmdb_id, None, HashSet::new(), HashSet::new())
+                (media, tmdb_id, None, HashSet::new(), HashSet::new(), false)
             }
             Arr::Sonarr => {
                 let tvdb = item
@@ -428,7 +435,12 @@ impl<'p> Pass<'p> {
                 crate::episodeorder::track_order(server, item);
                 let (tmdb_id, show) = self.run.show_of(item, tvdb).await?;
                 lock(&self.seen).tmdb.insert(tmdb_id);
-                let unaired = unaired_seasons(&show, crate::clock::now_millis());
+                let monitored = item.get("monitored").and_then(Value::as_bool);
+                let unaired = if monitored == Some(false) {
+                    HashSet::new()
+                } else {
+                    unaired_seasons(&show, crate::clock::now_millis())
+                };
                 let (seasons, of_server) = self
                     .run
                     .series_seasons(server, item, tvdb, (tmdb_id, show), self.slot())
@@ -436,7 +448,14 @@ impl<'p> Pass<'p> {
                 let (seasons, listed) = self.renumbered(tmdb_id, seasons, &of_server).await?;
                 let opts = ArrRun::show_opts(server, item, false);
                 let media = new_show(tmdb_id, Some(tvdb), &seasons, &opts, false);
-                (Some(media), tmdb_id, Some(tvdb), listed, unaired)
+                (
+                    Some(media),
+                    tmdb_id,
+                    Some(tvdb),
+                    listed,
+                    unaired,
+                    monitored == Some(true) && of_server.is_empty(),
+                )
             }
         };
         let (_, external_service_id, external_service_slug) = ArrRun::service_opts(server, item);
@@ -456,6 +475,7 @@ impl<'p> Pass<'p> {
                     .collect(),
             },
             listed,
+            awaiting_listing,
             unaired,
         })
     }

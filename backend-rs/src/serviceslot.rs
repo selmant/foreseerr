@@ -461,30 +461,26 @@ pub async fn mark_gone(exec: &mut Exec<'_>, media_id: i64, server_id: i64) -> Re
 /// `mediaType`, -1 for none. A new server must not get an id up to it: old
 /// rows would count as its own.
 ///
-/// Only the ids of labelled servers matter to an ordinary server
-/// (`for_labelled` false), which otherwise reuses ids as it always has. A
-/// labelled one stays clear of every id, override rules included.
-///
 /// # Errors
 ///
 /// Fails on database errors.
-pub async fn highest_used_id(db: &Db, media_type: &str, for_labelled: bool) -> Result<i64> {
-    let mut sources = vec![
-        r#"SELECT MAX(r."serverId") AS "id" FROM "media_request" r WHERE r."isServiceRequest" = true AND r."type" = ?1"#,
+pub async fn highest_used_id(db: &Db, media_type: &str) -> Result<i64> {
+    let sources = [
+        r#"SELECT MAX(r."serverId") AS "id" FROM "media_request" r WHERE r."type" = ?1"#,
         r#"SELECT MAX(s."serviceId") FROM "media_service_status" s INNER JOIN "media" m ON m."id" = s."mediaId" WHERE m."mediaType" = ?1"#,
+        r#"SELECT MAX(m."serviceId") FROM "media" m WHERE m."mediaType" = ?1"#,
+        r#"SELECT MAX(m."serviceId4k") FROM "media" m WHERE m."mediaType" = ?1"#,
+        if media_type == "movie" {
+            r#"SELECT MAX("radarrServiceId") FROM "override_rule""#
+        } else {
+            r#"SELECT MAX("sonarrServiceId") FROM "override_rule""#
+        },
+        if media_type == "movie" {
+            r#"SELECT MAX("serviceId") FROM "servarr_intervention" WHERE "serviceType" = 'radarr'"#
+        } else {
+            r#"SELECT MAX("serviceId") FROM "servarr_intervention" WHERE "serviceType" = 'sonarr'"#
+        },
     ];
-    if for_labelled {
-        sources.extend([
-            r#"SELECT MAX(r."serverId") FROM "media_request" r WHERE r."type" = ?1"#,
-            r#"SELECT MAX(m."serviceId") FROM "media" m WHERE m."mediaType" = ?1"#,
-            r#"SELECT MAX(m."serviceId4k") FROM "media" m WHERE m."mediaType" = ?1"#,
-            if media_type == "movie" {
-                r#"SELECT MAX("radarrServiceId") FROM "override_rule""#
-            } else {
-                r#"SELECT MAX("sonarrServiceId") FROM "override_rule""#
-            },
-        ]);
-    }
     let sql = format!(
         r#"SELECT CAST(COALESCE(MAX(u."id"), -1) AS BIGINT) FROM ({}) u"#,
         sources.join(" UNION ALL ")
@@ -634,43 +630,36 @@ mod tests {
     async fn ids_in_use_are_found_by_media_type() -> Result<()> {
         let scratch = scratch::sqlite("serviceslot-ids").await?;
         let db = &scratch.db;
-        let highest = |kind: &'static str, labelled| highest_used_id(db, kind, labelled);
-        assert_eq!(highest("movie", true).await?, -1, "an empty database");
+        let highest = |kind: &'static str| highest_used_id(db, kind);
+        assert_eq!(highest("movie").await?, -1, "an empty database");
         // Each source on its own, so none can hide behind another.
         for (sql, expected) in [
             (
                 r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "serviceId") VALUES (1, 'movie', 603, 2)"#,
-                (2, -1),
+                2,
             ),
-            (r#"UPDATE "media" SET "serviceId4k" = 3"#, (3, -1)),
+            (r#"UPDATE "media" SET "serviceId4k" = 3"#, 3),
             (
                 r#"INSERT INTO "override_rule" ("radarrServiceId") VALUES (4)"#,
-                (4, -1),
+                4,
             ),
             (
                 r#"INSERT INTO "media_request" ("id", "status", "type", "mediaId", "serverId") VALUES (1, 5, 'movie', 1, 5)"#,
-                (5, -1),
+                5,
             ),
             (
                 r#"INSERT INTO "media_service_status" ("mediaId", "serviceId") VALUES (1, 6)"#,
-                (6, 6),
+                6,
             ),
             (
                 r#"UPDATE "media_request" SET "serverId" = 7, "isServiceRequest" = true"#,
-                (7, 7),
+                7,
             ),
         ] {
             scratch::run(db, &[sql]).await?;
-            assert_eq!(
-                (
-                    highest("movie", true).await?,
-                    highest("movie", false).await?
-                ),
-                expected,
-                "{sql}"
-            );
+            assert_eq!(highest("movie").await?, expected, "{sql}");
         }
-        assert_eq!(highest("tv", true).await?, -1, "none of it is Sonarr's");
+        assert_eq!(highest("tv").await?, -1, "none of it is Sonarr's");
         Ok(())
     }
 
