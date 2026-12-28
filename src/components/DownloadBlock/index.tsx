@@ -16,6 +16,8 @@ interface DownloadBlockProps {
   /** Every tracker item of the download (one per episode of a pack). */
   items?: DownloadingItem[];
   is4k?: boolean;
+  /** The labelled server the download belongs to. */
+  label?: string;
   title?: string;
 }
 
@@ -23,6 +25,7 @@ const DownloadBlock = ({
   downloadItem,
   items,
   is4k = false,
+  label,
   title,
 }: DownloadBlockProps) => {
   const intl = useIntl();
@@ -87,6 +90,7 @@ const DownloadBlock = ({
               4K
             </Badge>
           )}
+          {label && <Badge className="mr-2">{label}</Badge>}
           <Badge className="capitalize">{downloadItem.status}</Badge>
           {groupLabel && hasPermission(Permission.ADMIN) && (
             <Badge badgeType="primary" className="ml-2">

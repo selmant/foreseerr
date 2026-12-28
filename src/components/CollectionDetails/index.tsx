@@ -9,6 +9,7 @@ import RequestModal from '@app/components/RequestModal';
 import Slider from '@app/components/Slider';
 import StatusBadge from '@app/components/StatusBadge';
 import TitleCard from '@app/components/TitleCard';
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
@@ -18,15 +19,23 @@ import ErrorPage from '@app/pages/_error';
 import defineMessages from '@app/utils/defineMessages';
 import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
 import {
+  isMissing,
+  mainStatus,
+  mainTarget,
+  slotDownloads,
+  targetServer,
+} from '@app/utils/serviceRequestStatus';
+import {
   ArrowDownTrayIcon,
   EyeIcon,
   EyeSlashIcon,
 } from '@heroicons/react/24/outline';
 import { MediaStatus } from '@shared/constants/media';
+import type Media from '@shared/entity/Media';
 import type { Collection } from '@shared/models/Collection';
 import axios from 'axios';
 import { uniq } from 'lodash';
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useCallback, useMemo, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import useSWR from 'swr';
@@ -49,24 +58,37 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
   const routeQuery = useRouteQuery();
   const settings = useSettings();
   const { hasPermission } = useUser();
+  const targets = useRequestTargets('movie');
+  const mainServer = targetServer(mainTarget(targets));
   const [requestModal, setRequestModal] = useState(false);
   const [is4k, setIs4k] = useState(false);
   const [showBlocklistModal, setShowBlocklistModal] = useState(false);
   const [isBlocklistUpdating, setIsBlocklistUpdating] = useState(false);
   const { addToast } = useToasts();
 
-  const returnCollectionDownloadItems = (data: Collection | undefined) => {
-    const [downloadStatus, downloadStatus4k] = [
-      data?.parts.flatMap((item) =>
-        item.mediaInfo?.downloadStatus ? item.mediaInfo?.downloadStatus : []
-      ),
-      data?.parts.flatMap((item) =>
-        item.mediaInfo?.downloadStatus4k ? item.mediaInfo?.downloadStatus4k : []
-      ),
-    ];
+  const mainDownloads = useCallback(
+    (media?: Media) =>
+      (mainServer === undefined
+        ? media?.downloadStatus
+        : slotDownloads(media, mainServer)) ?? [],
+    [mainServer]
+  );
 
-    return { downloadStatus, downloadStatus4k };
-  };
+  const returnCollectionDownloadItems = useCallback(
+    (data: Collection | undefined) => {
+      const [downloadStatus, downloadStatus4k] = [
+        data?.parts.flatMap((item) => mainDownloads(item.mediaInfo)),
+        data?.parts.flatMap((item) =>
+          item.mediaInfo?.downloadStatus4k
+            ? item.mediaInfo?.downloadStatus4k
+            : []
+        ),
+      ];
+
+      return { downloadStatus, downloadStatus4k };
+    },
+    [mainDownloads]
+  );
 
   const {
     data,
@@ -144,18 +166,18 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
   const [downloadStatus, downloadStatus4k] = useMemo(() => {
     const downloadItems = returnCollectionDownloadItems(data);
     return [downloadItems.downloadStatus, downloadItems.downloadStatus4k];
-  }, [data]);
+  }, [data, returnCollectionDownloadItems]);
 
   const [titles, titles4k] = useMemo(() => {
     return [
       data?.parts
-        .filter((media) => (media.mediaInfo?.downloadStatus ?? []).length > 0)
+        .filter((media) => mainDownloads(media.mediaInfo).length > 0)
         .map((title) => title.title),
       data?.parts
         .filter((media) => (media.mediaInfo?.downloadStatus4k ?? []).length > 0)
         .map((title) => title.title),
     ];
-  }, [data?.parts]);
+  }, [data?.parts, mainDownloads]);
 
   if (!data && !error) {
     return <LoadingSpinner />;
@@ -181,15 +203,13 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
   } else if (
     data.parts.length > 0 &&
     data.parts.every(
-      (part) =>
-        part.mediaInfo && part.mediaInfo.status === MediaStatus.AVAILABLE
+      (part) => mainStatus(part.mediaInfo, targets) === MediaStatus.AVAILABLE
     )
   ) {
     collectionStatus = MediaStatus.AVAILABLE;
   } else if (
     data.parts.some(
-      (part) =>
-        part.mediaInfo && part.mediaInfo.status === MediaStatus.AVAILABLE
+      (part) => mainStatus(part.mediaInfo, targets) === MediaStatus.AVAILABLE
     )
   ) {
     collectionStatus = MediaStatus.PARTIALLY_AVAILABLE;
@@ -216,12 +236,11 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
     hasPermission([Permission.REQUEST, Permission.REQUEST_MOVIE], {
       type: 'or',
     }) &&
-    data.parts.filter(
+    data.parts.some(
       (part) =>
-        !part.mediaInfo ||
-        part.mediaInfo.status === MediaStatus.DELETED ||
-        part.mediaInfo.status === MediaStatus.UNKNOWN
-    ).length > 0;
+        part.mediaInfo?.status !== MediaStatus.BLOCKLISTED &&
+        targets.some((target) => isMissing(part.mediaInfo, target))
+    );
 
   const hasRequestable4k =
     settings.currentSettings.movie4kEnabled &&
@@ -352,7 +371,7 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
                   : undefined
               }
               inProgress={data.parts.some(
-                (part) => (part.mediaInfo?.downloadStatus ?? []).length > 0
+                (part) => mainDownloads(part.mediaInfo).length > 0
               )}
             />
             {settings.currentSettings.movie4kEnabled &&
@@ -500,6 +519,7 @@ const CollectionDetails = ({ collection }: CollectionDetailsProps) => {
               isAddedToWatchlist={title.mediaInfo?.watchlists?.length ?? 0}
               image={title.posterPath}
               status={title.mediaInfo?.status}
+              serviceStatuses={title.mediaInfo?.serviceStatuses}
               summary={title.overview}
               title={title.title}
               userScore={title.voteAverage}

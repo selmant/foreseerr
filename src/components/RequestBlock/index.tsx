@@ -8,12 +8,20 @@ import {
   RemovedEpisodesBadge,
   WatchAheadInactiveBadge,
 } from '@app/components/WatchAheadBadges';
+import {
+  useRequestServiceLabel,
+  useVersionName,
+} from '@app/hooks/useLabelledServices';
 import useRequestOverride from '@app/hooks/useRequestOverride';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
+import {
+  requestedSeasons,
+  requestTarget,
+} from '@app/utils/serviceRequestStatus';
 import {
   CalendarIcon,
   CheckIcon,
@@ -34,6 +42,7 @@ const messages = defineMessages('components.RequestBlock', {
   seasons: '{seasonCount, plural, one {Season} other {Seasons}}',
   episodes: '{episodeCount, plural, one {Episode} other {Episodes}}',
   requestoverrides: 'Request Overrides',
+  requestoverridesversion: '{version} Request Overrides',
   server: 'Destination Server',
   profilechanged: 'Quality Profile',
   rootfolder: 'Root Folder',
@@ -46,6 +55,7 @@ const messages = defineMessages('components.RequestBlock', {
   decline: 'Decline Request',
   edit: 'Edit Request',
   delete: 'Delete Request',
+  deleteversion: 'Delete {version} Request',
   deleteHint: 'Removing this request leaves downloaded files in place.',
   failedmodify: 'Could not update this request. Try again.',
   scope: 'Requested content',
@@ -56,19 +66,74 @@ const messages = defineMessages('components.RequestBlock', {
     'Keeps a buffer of {count} unwatched episodes requested as you watch in Jellyfin.',
 });
 
-interface RequestBlockProps {
+/** What was chosen differently from the defaults of the request's server. */
+const RequestOverrides = ({
+  request,
+  version,
+}: {
   request: MediaRequest;
+  /** Named when the entry has several versions. */
+  version?: string;
+}) => {
+  const intl = useIntl();
+  const { profile, rootFolder, server, languageProfile, metadataLanguage } =
+    useRequestOverride(request);
+  const overrides = [
+    { label: messages.server, value: server },
+    { label: messages.profilechanged, value: profile },
+    { label: messages.rootfolder, value: rootFolder },
+    { label: messages.languageprofile, value: languageProfile },
+    { label: messages.metadataLanguage, value: metadataLanguage },
+  ].filter((override) => override.value);
+
+  if (overrides.length === 0) {
+    return null;
+  }
+
+  return (
+    <div>
+      <h4 className="mb-2 text-sm font-medium text-gray-200">
+        {version
+          ? intl.formatMessage(messages.requestoverridesversion, { version })
+          : intl.formatMessage(messages.requestoverrides)}
+      </h4>
+      <dl className="divide-y divide-gray-700 rounded-lg bg-gray-900/30 px-3 text-xs">
+        {overrides.map(({ label, value }) => (
+          <div
+            key={label.id}
+            className="flex flex-wrap justify-between gap-x-3 gap-y-1 py-2"
+          >
+            <dt className="font-medium text-gray-400">
+              {intl.formatMessage(label)}
+            </dt>
+            <dd className="min-w-0 break-all text-gray-200">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+};
+
+interface RequestBlockProps {
+  /** One request, or the requests of a group. */
+  requests: MediaRequest[];
   onUpdate?: () => void;
 }
 
-const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
+const RequestBlock = ({ requests, onUpdate }: RequestBlockProps) => {
   const { user } = useUser();
   const intl = useIntl();
   const { addToast } = useToasts();
   const [isUpdating, setIsUpdating] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
-  const { profile, rootFolder, server, languageProfile, metadataLanguage } =
-    useRequestOverride(request);
+  const pending = requests.filter(
+    (item) => item.status === MediaRequestStatus.PENDING
+  );
+  const request = pending.at(0) ?? requests[0];
+  const isGroup = requests.length > 1;
+  const serviceLabel = useRequestServiceLabel(request);
+  const versionName = useVersionName(isGroup ? request.type : undefined);
+  const seasons = requestedSeasons(requests);
 
   const runAction = async (action: () => Promise<unknown>) => {
     setIsUpdating(true);
@@ -85,10 +150,11 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
       setIsUpdating(false);
     }
   };
+  // The server applies it to every pending request of the group.
   const updateRequest = (type: 'approve' | 'decline') =>
     runAction(() => axios.post(`/api/v1/request/${request.id}/${type}`));
-  const deleteRequest = () =>
-    runAction(() => axios.delete(`/api/v1/request/${request.id}`));
+  const deleteRequest = (requestId: number) =>
+    runAction(() => axios.delete(`/api/v1/request/${requestId}`));
   const episodes = [...(request.episodes ?? [])].sort(
     (a, b) =>
       a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber
@@ -115,15 +181,6 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
       badgeType: 'success',
     },
   } as const;
-  const currentStatus = status[request.status];
-  const overrides = [
-    { label: messages.server, value: server },
-    { label: messages.profilechanged, value: profile },
-    { label: messages.rootfolder, value: rootFolder },
-    { label: messages.languageprofile, value: languageProfile },
-    { label: messages.metadataLanguage, value: metadataLanguage },
-  ].filter((override) => override.value);
-
   return (
     <div className="block">
       <RequestModal
@@ -144,11 +201,24 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-2">
             {request.is4k && <Badge badgeType="warning">4K</Badge>}
-            {currentStatus && (
-              <Badge badgeType={currentStatus.badgeType}>
-                {intl.formatMessage(currentStatus.message)}
-              </Badge>
-            )}
+            {!isGroup && serviceLabel && <Badge>{serviceLabel}</Badge>}
+            {requests.map((item) => {
+              const currentStatus = status[item.status];
+              const text =
+                currentStatus && intl.formatMessage(currentStatus.message);
+              return (
+                currentStatus && (
+                  <Badge key={item.id} badgeType={currentStatus.badgeType}>
+                    {isGroup
+                      ? intl.formatMessage(globalMessages.labelledstatus, {
+                          label: versionName(requestTarget(item)),
+                          status: text,
+                        })
+                      : text}
+                  </Badge>
+                )
+              );
+            })}
             <WatchAheadInactiveBadge request={request} />
           </div>
           <Tooltip
@@ -207,26 +277,24 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
             )}
         </dl>
         {request.type === 'tv' &&
-          ((request.seasons ?? []).length > 0 ||
+          (seasons.length > 0 ||
             episodes.length > 0 ||
             request.episodeSelectionType === 'watchAhead') && (
             <div className="space-y-2 rounded-lg border border-gray-700 bg-gray-900/30 p-3 text-sm">
               <h4 className="font-medium text-gray-200">
                 {intl.formatMessage(messages.scope)}
               </h4>
-              {(request.seasons ?? []).length > 0 && (
+              {seasons.length > 0 && (
                 <div className="flex flex-wrap gap-2">
-                  {[...request.seasons]
-                    .sort((a, b) => a.seasonNumber - b.seasonNumber)
-                    .map((season) => (
-                      <Badge key={season.id}>
-                        {season.seasonNumber === 0
-                          ? intl.formatMessage(globalMessages.specials)
-                          : intl.formatMessage(messages.seasonNumber, {
-                              seasonNumber: season.seasonNumber,
-                            })}
-                      </Badge>
-                    ))}
+                  {seasons.map((season) => (
+                    <Badge key={season.id}>
+                      {season.seasonNumber === 0
+                        ? intl.formatMessage(globalMessages.specials)
+                        : intl.formatMessage(messages.seasonNumber, {
+                            seasonNumber: season.seasonNumber,
+                          })}
+                    </Badge>
+                  ))}
                 </div>
               )}
               {(episodes.length > 0 ||
@@ -287,27 +355,14 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
               )}
             </div>
           )}
-        {overrides.length > 0 && (
-          <div>
-            <h4 className="mb-2 text-sm font-medium text-gray-200">
-              {intl.formatMessage(messages.requestoverrides)}
-            </h4>
-            <dl className="divide-y divide-gray-700 rounded-lg bg-gray-900/30 px-3 text-xs">
-              {overrides.map(({ label, value }) => (
-                <div
-                  key={label.id}
-                  className="flex flex-wrap justify-between gap-x-3 gap-y-1 py-2"
-                >
-                  <dt className="font-medium text-gray-400">
-                    {intl.formatMessage(label)}
-                  </dt>
-                  <dd className="min-w-0 break-all text-gray-200">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        )}
-        {request.status === MediaRequestStatus.PENDING ? (
+        {requests.map((item) => (
+          <RequestOverrides
+            key={item.id}
+            request={item}
+            version={isGroup ? versionName(requestTarget(item)) : undefined}
+          />
+        ))}
+        {pending.length > 0 && (
           <div className="grid grid-cols-2 gap-2">
             <Button
               buttonType="success"
@@ -336,17 +391,31 @@ const RequestBlock = ({ request, onUpdate }: RequestBlockProps) => {
               <span>{intl.formatMessage(messages.edit)}</span>
             </Button>
           </div>
-        ) : (
+        )}
+        {pending.length < requests.length && (
           <div>
-            <ConfirmButton
-              className="min-h-11 w-full"
-              onClick={() => void deleteRequest()}
-              disabled={isUpdating}
-              confirmText={intl.formatMessage(globalMessages.areyousure)}
-            >
-              <TrashIcon />
-              <span>{intl.formatMessage(messages.delete)}</span>
-            </ConfirmButton>
+            <div className="space-y-2">
+              {requests
+                .filter((item) => item.status !== MediaRequestStatus.PENDING)
+                .map((item) => (
+                  <ConfirmButton
+                    key={item.id}
+                    className="min-h-11 w-full"
+                    onClick={() => void deleteRequest(item.id)}
+                    disabled={isUpdating}
+                    confirmText={intl.formatMessage(globalMessages.areyousure)}
+                  >
+                    <TrashIcon />
+                    <span>
+                      {isGroup
+                        ? intl.formatMessage(messages.deleteversion, {
+                            version: versionName(requestTarget(item)),
+                          })
+                        : intl.formatMessage(messages.delete)}
+                    </span>
+                  </ConfirmButton>
+                ))}
+            </div>
             <p className="mt-2 text-xs text-gray-400">
               {intl.formatMessage(messages.deleteHint)}
             </p>

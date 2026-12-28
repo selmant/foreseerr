@@ -9,6 +9,8 @@ export interface ServiceCommonServer {
   name: string;
   is4k: boolean;
   isDefault: boolean;
+  /** Set on a labelled server: the name of the version it keeps. */
+  buttonLabel?: string | null;
   activeProfileId: number;
   activeDirectory: string;
   activeLanguageProfileId?: number;

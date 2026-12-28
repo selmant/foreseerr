@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import {
   getRequestDownloadStatus,
   mediaRefreshInterval,
+  refreshIntervalHelper,
 } from './refreshIntervalHelper';
 
 const download = (
@@ -95,7 +96,81 @@ const createMedia = (overrides: Partial<Media> = {}): Media =>
     ...overrides,
   }) as unknown as Media;
 
+describe('refreshIntervalHelper', () => {
+  const idle = { downloadStatus: [], downloadStatus4k: undefined };
+
+  it('polls while only a labelled server downloads', () => {
+    assert.equal(
+      refreshIntervalHelper(
+        {
+          ...idle,
+          serviceStatuses: [
+            {
+              serviceId: 1,
+              status: MediaStatus.PROCESSING,
+              downloadStatus: [download('dub')],
+            },
+          ],
+        },
+        15000
+      ),
+      15000
+    );
+  });
+
+  it('does not poll without downloads', () => {
+    assert.equal(refreshIntervalHelper(idle, 15000), 0);
+    assert.equal(
+      refreshIntervalHelper(
+        {
+          ...idle,
+          serviceStatuses: [{ serviceId: 1, status: MediaStatus.PROCESSING }],
+        },
+        15000
+      ),
+      0
+    );
+  });
+});
+
 describe('mediaRefreshInterval', () => {
+  it('keeps polling until a labelled server finishes', () => {
+    const sawDownload = { current: false };
+    const media = (serviceStatuses: Media['serviceStatuses']) =>
+      createMedia({ status: MediaStatus.AVAILABLE, serviceStatuses });
+
+    for (const [entry, interval] of [
+      [{ status: MediaStatus.PROCESSING }, 0],
+      [
+        { status: MediaStatus.PROCESSING, downloadStatus: [download('dub')] },
+        15000,
+      ],
+      [{ status: MediaStatus.PROCESSING, downloadStatus: [] }, 15000],
+      [
+        {
+          status: MediaStatus.PARTIALLY_AVAILABLE,
+          seasonStatuses: { 1: MediaStatus.PROCESSING },
+        },
+        15000,
+      ],
+      [{ status: MediaStatus.AVAILABLE, seasonStatuses: null }, 0],
+    ] as const) {
+      assert.equal(
+        mediaRefreshInterval(
+          media([
+            {
+              serviceId: 1,
+              ...entry,
+            } as NonNullable<Media['serviceStatuses']>[number],
+          ]),
+          sawDownload,
+          15000
+        ),
+        interval
+      );
+    }
+  });
+
   it('keeps polling while the media is processing after its download leaves the queue', () => {
     const sawDownload = { current: false };
 

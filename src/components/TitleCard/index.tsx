@@ -14,6 +14,7 @@ import TvRequestMenu from '@app/components/TitleCard/TvRequestMenu';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
 import { useIsTouch } from '@app/hooks/useIsTouch';
 import { useMediaActionCapabilities } from '@app/hooks/useMediaActions';
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, UserType, useUser } from '@app/hooks/useUser';
@@ -23,6 +24,15 @@ import {
   quickRequestMovie,
   quickRequestTvSeasons,
 } from '@app/utils/quickRequest';
+import {
+  isMissing,
+  mainStatus,
+  mainTarget,
+  slotDownloads,
+  slotStatus,
+  targetServer,
+  type SlotStatus,
+} from '@app/utils/serviceRequestStatus';
 import { withProperties } from '@app/utils/typeHelpers';
 import {
   ArrowDownTrayIcon,
@@ -35,6 +45,8 @@ import {
 import { CogIcon, PlayIcon } from '@heroicons/react/24/solid';
 import type { RatingResponse } from '@shared/api/ratings';
 import { MediaStatus } from '@shared/constants/media';
+import type Media from '@shared/entity/Media';
+import type { MediaServiceStatus } from '@shared/entity/Media';
 import type { Watchlist } from '@shared/entity/Watchlist';
 import type { MediaType } from '@shared/models/Search';
 import axios from 'axios';
@@ -53,6 +65,10 @@ interface TitleCardProps {
   ratings?: RatingResponse | null;
   mediaType: MediaType;
   status?: MediaStatus;
+  /** The versions of the title on labelled servers. */
+  serviceStatuses?: MediaServiceStatus[];
+  requests?: Media['requests'];
+  awaitingRequests?: boolean;
   canExpand?: boolean;
   inProgress?: boolean;
   isAddedToWatchlist?: number | boolean;
@@ -101,6 +117,10 @@ const messages = defineMessages('components.TitleCard', {
   manage: 'Manage in {service}',
 });
 
+/** Whether a title with this status can be requested. */
+const isRequestable = (status?: SlotStatus) =>
+  !status || status === MediaStatus.UNKNOWN || status === MediaStatus.DELETED;
+
 const TitleCard = ({
   id,
   image,
@@ -110,6 +130,9 @@ const TitleCard = ({
   userScore,
   ratings,
   status,
+  serviceStatuses,
+  requests,
+  awaitingRequests,
   mediaType,
   isAddedToWatchlist = false,
   inProgress = false,
@@ -145,7 +168,25 @@ const TitleCard = ({
     (surfaceCapabilities?.watched || surfaceCapabilities?.rating) &&
     (mediaType === 'movie' || mediaType === 'tv')
   );
-  const [currentStatus, setCurrentStatus] = useState(status);
+  const targets = useRequestTargets(mediaType === 'tv' ? 'tv' : 'movie');
+  const media = { status, serviceStatuses, requests };
+  const targetState = JSON.stringify([
+    mediaType,
+    id,
+    targets.map((target) => [target, slotStatus(media, target)]),
+    requests?.map(({ id, status }) => [id, status]),
+  ]);
+  const titleStatus = awaitingRequests ? undefined : mainStatus(media, targets);
+  const mainServer = targetServer(mainTarget(targets));
+  const [currentStatus, setCurrentStatus] = useState(titleStatus);
+  const [isRequested, setIsRequested] = useState(false);
+  // The status is that of one version; the user's requests can be for others.
+  const canRequest =
+    !awaitingRequests &&
+    !isRequested &&
+    (isRequestable(currentStatus) ||
+      (currentStatus !== MediaStatus.BLOCKLISTED &&
+        targets.some((target) => isMissing(media, target))));
   const [showDetail, setShowDetail] = useState(false);
   const [showRequestModal, setShowRequestModal] = useState(false);
   const [initialSeasonSelection, setInitialSeasonSelection] = useState<
@@ -168,8 +209,9 @@ const TitleCard = ({
   // the click handler would make a first touch tap navigate.
   const openAtPress = useRef(false);
   useEffect(() => {
-    setCurrentStatus(status);
-  }, [status]);
+    setCurrentStatus(titleStatus);
+    setIsRequested(false);
+  }, [titleStatus, targetState]);
 
   useEffect(() => {
     onShowDetailChange?.(showDetail);
@@ -218,12 +260,28 @@ const TitleCard = ({
     return () => document.removeEventListener('pointerover', onPointerOver);
   }, [showDetail, keepDetailOpen]);
 
-  const requestComplete = useCallback((newStatus: MediaStatus) => {
-    setCurrentStatus(newStatus);
-    setShowRequestModal(false);
-    setInitialSeasonSelection('none');
-    setInitialRequestScope('seasons');
-  }, []);
+  const markRequested = useCallback(
+    (newStatus: MediaStatus) => {
+      setCurrentStatus((current) =>
+        isRequestable(current) ? newStatus : current
+      );
+      setIsRequested(true);
+      // SWR discards any older in-flight response when revalidating after a write.
+      if (mediaType === 'tv' || mediaType === 'movie')
+        void mutate(`/api/v1/${mediaType}/${id}`);
+    },
+    [mediaType, id]
+  );
+
+  const requestComplete = useCallback(
+    (newStatus: MediaStatus) => {
+      markRequested(newStatus);
+      setShowRequestModal(false);
+      setInitialSeasonSelection('none');
+      setInitialRequestScope('seasons');
+    },
+    [markRequested]
+  );
 
   const openTvRequestModal = (
     selection: 'none' | 'all' = 'none',
@@ -247,7 +305,7 @@ const TitleCard = ({
         appearance: 'success',
         autoDismiss: true,
       });
-      setCurrentStatus(MediaStatus.PENDING);
+      markRequested(MediaStatus.PENDING);
       mutateParent?.();
     } catch {
       addToast(intl.formatMessage(messages.season1Error), {
@@ -274,7 +332,7 @@ const TitleCard = ({
         appearance: 'success',
         autoDismiss: true,
       });
-      setCurrentStatus(MediaStatus.PENDING);
+      markRequested(MediaStatus.PENDING);
       mutateParent?.();
     } catch {
       addToast(intl.formatMessage(messages.requestAllError), {
@@ -300,7 +358,7 @@ const TitleCard = ({
         appearance: 'success',
         autoDismiss: true,
       });
-      setCurrentStatus(MediaStatus.PENDING);
+      markRequested(MediaStatus.PENDING);
       mutateParent?.();
     } catch {
       addToast(intl.formatMessage(messages.movieError), {
@@ -522,6 +580,14 @@ const TitleCard = ({
     setInitialSeasonSelection('none');
     setInitialRequestScope('seasons');
   }, []);
+
+  // Labelled servers take whole seasons only.
+  const canRequestEpisodes =
+    !awaitingRequests &&
+    !isRequested &&
+    Boolean(settings.currentSettings.episodeRequestsEnabled) &&
+    targets.includes('standard') &&
+    isRequestable(currentStatus);
 
   const showRequestButton =
     !libraryMode &&
@@ -837,10 +903,13 @@ const TitleCard = ({
                       </Tooltip>
                     ))}
                   {showHideButton &&
-                    currentStatus !== MediaStatus.PROCESSING &&
-                    currentStatus !== MediaStatus.AVAILABLE &&
-                    currentStatus !== MediaStatus.PARTIALLY_AVAILABLE &&
-                    currentStatus !== MediaStatus.PENDING && (
+                    ![currentStatus, status].some(
+                      (known) =>
+                        known === MediaStatus.PROCESSING ||
+                        known === MediaStatus.AVAILABLE ||
+                        known === MediaStatus.PARTIALLY_AVAILABLE ||
+                        known === MediaStatus.PENDING
+                    ) && (
                       <Tooltip
                         content={intl.formatMessage(
                           globalMessages.addToBlocklist
@@ -883,7 +952,11 @@ const TitleCard = ({
                 <div className="pointer-events-none z-40 flex">
                   <StatusBadgeMini
                     status={currentStatus}
-                    inProgress={inProgress}
+                    inProgress={
+                      mainServer === undefined
+                        ? inProgress
+                        : slotDownloads(media, mainServer).length > 0
+                    }
                     shrink
                   />
                 </div>
@@ -932,11 +1005,7 @@ const TitleCard = ({
                 >
                   <div
                     className={`flex min-h-0 flex-1 flex-col justify-end overflow-hidden px-2 text-white ${
-                      showLibraryPlay ||
-                      !showRequestButton ||
-                      (currentStatus &&
-                        currentStatus !== MediaStatus.UNKNOWN &&
-                        currentStatus !== MediaStatus.DELETED)
+                      showLibraryPlay || !showRequestButton || !canRequest
                         ? showLibraryPlay
                           ? 'pb-16'
                           : 'pb-2'
@@ -973,12 +1042,7 @@ const TitleCard = ({
                           className="whitespace-normal text-xs"
                           style={{
                             WebkitLineClamp:
-                              !showRequestButton ||
-                              (currentStatus &&
-                                currentStatus !== MediaStatus.UNKNOWN &&
-                                currentStatus !== MediaStatus.DELETED)
-                                ? 5
-                                : 3,
+                              !showRequestButton || !canRequest ? 5 : 3,
                             display: '-webkit-box',
                             overflow: 'hidden',
                             WebkitBoxOrient: 'vertical',
@@ -1025,9 +1089,7 @@ const TitleCard = ({
                   </Tooltip>
                 ) : null}
                 {showRequestButton &&
-                  (!currentStatus ||
-                    currentStatus === MediaStatus.UNKNOWN ||
-                    currentStatus === MediaStatus.DELETED) &&
+                  canRequest &&
                   (mediaType === 'tv' &&
                   settings.currentSettings.seriesInstantRequestEnabled ? (
                     <div className="relative z-40 flex w-full">
@@ -1055,9 +1117,7 @@ const TitleCard = ({
                       <TvRequestMenu
                         title={title}
                         disabled={isQuickRequesting}
-                        episodeRequestsEnabled={Boolean(
-                          settings.currentSettings.episodeRequestsEnabled
-                        )}
+                        episodeRequestsEnabled={canRequestEpisodes}
                         onOpenChange={setShowTvMenu}
                         onRequestAll={() => void requestAllSeasons()}
                         onChooseSeasons={() => {
@@ -1074,8 +1134,7 @@ const TitleCard = ({
                         }}
                       />
                     </div>
-                  ) : mediaType === 'tv' &&
-                    settings.currentSettings.episodeRequestsEnabled ? (
+                  ) : mediaType === 'tv' && canRequestEpisodes ? (
                     <div className="relative z-40 flex w-full overflow-hidden rounded-md border border-indigo-500 bg-indigo-600/80">
                       <button
                         type="button"

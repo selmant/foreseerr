@@ -19,6 +19,9 @@ import PersonCard from '@app/components/PersonCard';
 import RequestButton from '@app/components/RequestButton';
 import Slider from '@app/components/Slider';
 import StatusBadge from '@app/components/StatusBadge';
+import ServiceStatusBadges, {
+  useStandardLabel,
+} from '@app/components/StatusBadge/ServiceStatusBadges';
 import useDeepLinks from '@app/hooks/useDeepLinks';
 import useLocale from '@app/hooks/useLocale';
 import useMediaListActions from '@app/hooks/useMediaListActions';
@@ -185,6 +188,8 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
     iOSPlexUrl: data?.mediaInfo?.iOSPlexUrl,
     iOSPlexUrl4k: data?.mediaInfo?.iOSPlexUrl4k,
   });
+
+  const standardLabel = useStandardLabel('movie', data?.mediaInfo);
 
   if (!data && !error) {
     return <LoadingSpinner />;
@@ -432,8 +437,15 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
         </div>
         <div className="media-title">
           <div className="media-status">
+            <ServiceStatusBadges
+              media={data.mediaInfo}
+              mediaType="movie"
+              title={data.title}
+              main
+            />
             <StatusBadge
               status={data.mediaInfo?.status}
+              label={standardLabel}
               downloadItem={data.mediaInfo?.downloadStatus}
               title={data.title}
               inProgress={(data.mediaInfo?.downloadStatus ?? []).length > 0}
@@ -469,6 +481,11 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
                   serviceUrl={data.mediaInfo?.serviceUrl4k}
                 />
               )}
+            <ServiceStatusBadges
+              media={data.mediaInfo}
+              mediaType="movie"
+              title={data.title}
+            />
           </div>
           <h1 data-testid="media-title">
             {data.title}{' '}
@@ -618,7 +635,11 @@ const MovieDetails = ({ movie }: MovieDetailsProps) => {
             (data.mediaInfo.jellyfinMediaId ||
               data.mediaInfo.jellyfinMediaId4k ||
               data.mediaInfo.status !== MediaStatus.UNKNOWN ||
-              data.mediaInfo.status4k !== MediaStatus.UNKNOWN) && (
+              data.mediaInfo.status4k !== MediaStatus.UNKNOWN ||
+              (data.mediaInfo.serviceStatuses ?? []).length > 0 ||
+              data.mediaInfo.requests?.some(
+                (request) => request.isServiceRequest
+              )) && (
               <Tooltip content={intl.formatMessage(messages.managemovie)}>
                 <Button
                   buttonType="ghost"

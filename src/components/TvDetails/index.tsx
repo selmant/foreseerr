@@ -23,6 +23,10 @@ import RequestButton from '@app/components/RequestButton';
 import RequestModal from '@app/components/RequestModal';
 import Slider from '@app/components/Slider';
 import StatusBadge from '@app/components/StatusBadge';
+import ServiceStatusBadges, {
+  ServiceSeasonBadges,
+  useStandardLabel,
+} from '@app/components/StatusBadge/ServiceStatusBadges';
 import Season, {
   SeasonWatchProgress,
   type EpisodeRequestState,
@@ -32,6 +36,7 @@ import useDeepLinks from '@app/hooks/useDeepLinks';
 import useLocale from '@app/hooks/useLocale';
 import useMediaListActions from '@app/hooks/useMediaListActions';
 import useRouteQuery from '@app/hooks/useRouteQuery';
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import { Permission, UserType, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
@@ -39,6 +44,10 @@ import ErrorPage from '@app/pages/_error';
 import { sortCrewPriority } from '@app/utils/creditHelpers';
 import defineMessages from '@app/utils/defineMessages';
 import { mediaRefreshInterval } from '@app/utils/refreshIntervalHelper';
+import {
+  matchesSlot,
+  slotCoveredSeasons,
+} from '@app/utils/serviceRequestStatus';
 import {
   Disclosure,
   DisclosureButton,
@@ -63,7 +72,6 @@ import {
 } from '@shared/constants/media';
 import { MediaServerType } from '@shared/constants/server';
 import { isAnimeMedia } from '@shared/lib/anime/detect';
-import { isSeasonCoveredForFullRequest } from '@shared/lib/seasonRequests';
 import type { TvDetails as TvDetailsType } from '@shared/models/Tv';
 import type { Crew } from '@shared/models/common';
 import { countries } from 'country-flag-icons';
@@ -76,7 +84,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useIntl } from 'react-intl';
+import { type MessageDescriptor, useIntl } from 'react-intl';
 import { Link, useLocation, useNavigate } from 'react-router';
 import useSWR from 'swr';
 
@@ -195,6 +203,18 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     iOSPlexUrl: data?.mediaInfo?.iOSPlexUrl,
     iOSPlexUrl4k: data?.mediaInfo?.iOSPlexUrl4k,
   });
+
+  const targets = useRequestTargets('tv');
+  const standardLabel = useStandardLabel('tv', data?.mediaInfo);
+  const standardText = (message: MessageDescriptor) => {
+    const status = intl.formatMessage(message);
+    return standardLabel
+      ? intl.formatMessage(globalMessages.labelledstatus, {
+          label: standardLabel,
+          status,
+        })
+      : status;
+  };
 
   if (!data && !error) {
     return <LoadingSpinner />;
@@ -323,41 +343,6 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     );
   }
 
-  const getAllRequestedSeasons = (is4k: boolean): number[] => {
-    const activeRequests = (data?.mediaInfo?.requests ?? []).filter(
-      (request) =>
-        request.is4k === is4k &&
-        request.status !== MediaRequestStatus.DECLINED &&
-        request.status !== MediaRequestStatus.COMPLETED
-    );
-    const requestedSeasons = activeRequests.reduce(
-      (requestedSeasons, request) => {
-        return [
-          ...requestedSeasons,
-          ...request.seasons.map((sr) => sr.seasonNumber),
-        ];
-      },
-      [] as number[]
-    );
-    const episodeRequestedSeasons = new Set(
-      activeRequests.flatMap((request) =>
-        request.episodes.map((episode) => episode.seasonNumber)
-      )
-    );
-
-    const availableSeasons = (data?.mediaInfo?.seasons ?? [])
-      .filter(
-        (season) =>
-          isSeasonCoveredForFullRequest(
-            season[is4k ? 'status4k' : 'status'],
-            episodeRequestedSeasons.has(season.seasonNumber)
-          ) && !requestedSeasons.includes(season.seasonNumber)
-      )
-      .map((season) => season.seasonNumber);
-
-    return [...requestedSeasons, ...availableSeasons];
-  };
-
   const requestableSeasons = data.seasons
     .filter(
       (season) =>
@@ -368,7 +353,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
     .map((season) => season.seasonNumber);
 
   const isSeasonSetComplete = (is4k: boolean) => {
-    const requested = getAllRequestedSeasons(is4k);
+    const requested = slotCoveredSeasons(data.mediaInfo, is4k);
     return requestableSeasons.every((seasonNumber) =>
       requested.includes(seasonNumber)
     );
@@ -495,8 +480,15 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
         </div>
         <div className="media-title">
           <div className="media-status">
+            <ServiceStatusBadges
+              media={data.mediaInfo}
+              mediaType="tv"
+              title={data.name}
+              main
+            />
             <StatusBadge
               status={data.mediaInfo?.status}
+              label={standardLabel}
               downloadItem={data.mediaInfo?.downloadStatus}
               title={data.name}
               inProgress={(data.mediaInfo?.downloadStatus ?? []).length > 0}
@@ -532,6 +524,11 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                   serviceUrl={data.mediaInfo?.serviceUrl4k}
                 />
               )}
+            <ServiceStatusBadges
+              media={data.mediaInfo}
+              mediaType="tv"
+              title={data.name}
+            />
           </div>
           <h1 data-testid="media-title">
             {data.name}{' '}
@@ -650,6 +647,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
             media={data?.mediaInfo}
             isShowComplete={isComplete}
             is4kShowComplete={is4kComplete}
+            requestableSeasons={requestableSeasons}
             episodeRequestsEnabled={data.episodeRequestsEnabled}
           />
           {(data.mediaInfo?.status === MediaStatus.AVAILABLE ||
@@ -807,7 +805,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                     (r) =>
                       !!r.seasons.find(
                         (s) => s.seasonNumber === season.seasonNumber
-                      ) && !r.is4k
+                      ) && matchesSlot(r, false)
                   )
                   .sort(
                     (a, b) =>
@@ -819,7 +817,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                     (r) =>
                       !!r.seasons.find(
                         (s) => s.seasonNumber === season.seasonNumber
-                      ) && r.is4k
+                      ) && matchesSlot(r, true)
                   )
                   .sort(
                     (a, b) =>
@@ -829,7 +827,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                 const episodeRequestStates: EpisodeRequestState[] = (
                   data.mediaInfo?.requests ?? []
                 )
-                  .filter((mediaRequest) => !mediaRequest.is4k)
+                  .filter((mediaRequest) => matchesSlot(mediaRequest, false))
                   .flatMap((mediaRequest) =>
                     (mediaRequest.episodes ?? [])
                       .filter(
@@ -866,13 +864,13 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                       <>
                         <DisclosureButton
                           data-testid={`season-disclosure-${season.seasonNumber}`}
-                          className={`mt-2 flex w-full items-center justify-between space-x-2 border-gray-700 bg-gray-800 px-4 py-2 text-gray-200 ${
+                          className={`relative mt-2 flex w-full flex-wrap items-center justify-end gap-2 border-gray-700 bg-gray-800 py-2 pl-4 pr-12 text-gray-200 ${
                             open
                               ? 'rounded-t-md border-l border-r border-t'
                               : 'rounded-md border'
                           }`}
                         >
-                          <div className="flex flex-1 items-center space-x-2 text-lg">
+                          <div className="flex flex-auto items-center space-x-2 text-lg">
                             <span>
                               {season.seasonNumber === 0
                                 ? intl.formatMessage(globalMessages.specials)
@@ -891,6 +889,11 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                               episodeCount={season.episodeCount}
                             />
                           </div>
+                          <ServiceSeasonBadges
+                            media={data.mediaInfo}
+                            seasonNumber={season.seasonNumber}
+                            main
+                          />
                           {((!mSeason &&
                             request?.status === MediaRequestStatus.APPROVED) ||
                             mSeason?.status === MediaStatus.PROCESSING ||
@@ -899,12 +902,13 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                             <>
                               <div className="hidden md:flex">
                                 <Badge badgeType="primary">
-                                  {intl.formatMessage(globalMessages.requested)}
+                                  {standardText(globalMessages.requested)}
                                 </Badge>
                               </div>
                               <div className="flex md:hidden">
                                 <StatusBadgeMini
                                   status={MediaStatus.PROCESSING}
+                                  label={standardLabel}
                                 />
                               </div>
                             </>
@@ -915,11 +919,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                             <>
                               <div className="hidden md:flex">
                                 <Badge badgeType="warning">
-                                  {intl.formatMessage(globalMessages.pending)}
+                                  {standardText(globalMessages.pending)}
                                 </Badge>
                               </div>
                               <div className="flex md:hidden">
-                                <StatusBadgeMini status={MediaStatus.PENDING} />
+                                <StatusBadgeMini
+                                  status={MediaStatus.PENDING}
+                                  label={standardLabel}
+                                />
                               </div>
                             </>
                           )}
@@ -928,7 +935,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                             <>
                               <div className="hidden md:flex">
                                 <Badge badgeType="success">
-                                  {intl.formatMessage(
+                                  {standardText(
                                     globalMessages.partiallyavailable
                                   )}
                                 </Badge>
@@ -936,6 +943,7 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                               <div className="flex md:hidden">
                                 <StatusBadgeMini
                                   status={MediaStatus.PARTIALLY_AVAILABLE}
+                                  label={standardLabel}
                                 />
                               </div>
                             </>
@@ -944,12 +952,13 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                             <>
                               <div className="hidden md:flex">
                                 <Badge badgeType="success">
-                                  {intl.formatMessage(globalMessages.available)}
+                                  {standardText(globalMessages.available)}
                                 </Badge>
                               </div>
                               <div className="flex md:hidden">
                                 <StatusBadgeMini
                                   status={MediaStatus.AVAILABLE}
+                                  label={standardLabel}
                                 />
                               </div>
                             </>
@@ -959,12 +968,13 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                               <>
                                 <div className="hidden md:flex">
                                   <Badge badgeType="danger">
-                                    {intl.formatMessage(globalMessages.deleted)}
+                                    {standardText(globalMessages.deleted)}
                                   </Badge>
                                 </div>
                                 <div className="flex md:hidden">
                                   <StatusBadgeMini
                                     status={MediaStatus.DELETED}
+                                    label={standardLabel}
                                   />
                                 </div>
                               </>
@@ -1079,10 +1089,14 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                                 </div>
                               </>
                             )}
+                          <ServiceSeasonBadges
+                            media={data.mediaInfo}
+                            seasonNumber={season.seasonNumber}
+                          />
                           <ChevronDownIcon
                             className={`${
                               open ? 'rotate-180' : ''
-                            } h-6 w-6 text-gray-500`}
+                            } absolute right-4 h-6 w-6 text-gray-500`}
                           />
                         </DisclosureButton>
                         <Transition
@@ -1102,7 +1116,8 @@ const TvDetails = ({ tv }: TvDetailsProps) => {
                               tvId={data.id}
                               seasonNumber={season.seasonNumber}
                               episodeRequestsEnabled={
-                                data.episodeRequestsEnabled
+                                data.episodeRequestsEnabled &&
+                                targets.includes('standard')
                               }
                               episodeRequestStates={episodeRequestStates}
                               seasonRequestState={seasonRequestState}

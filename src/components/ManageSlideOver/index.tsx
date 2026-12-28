@@ -8,12 +8,15 @@ import DownloadBlock from '@app/components/DownloadBlock';
 import IssueBlock from '@app/components/IssueBlock';
 import ServarrManagement from '@app/components/ManageSlideOver/ServarrManagement';
 import RequestBlock from '@app/components/RequestBlock';
+import useLabelledServices from '@app/hooks/useLabelledServices';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
 import { groupDownloads } from '@app/utils/downloadGroups';
+import { refusalReason } from '@app/utils/refusalReason';
+import { groupRequests, slotDownloads } from '@app/utils/serviceRequestStatus';
 import { Bars4Icon, ServerIcon } from '@heroicons/react/24/outline';
 import {
   CheckCircleIcon,
@@ -45,6 +48,7 @@ const messages = defineMessages('components.ManageSlideOver', {
   manageModalRequests: 'Requests',
   manageModalMedia: 'Media',
   manageModalMedia4k: '4K Media',
+  manageModalServiceMedia: '{label} Media',
   manageModalAdvanced: 'Advanced',
   manageModalNoRequests: 'No requests.',
   manageModalClearMedia: 'Clear Data',
@@ -109,6 +113,7 @@ const ManageSlideOver = ({
   const intl = useIntl();
   const { addToast } = useToasts();
   const settings = useSettings();
+  const labelledServices = useLabelledServices(mediaType);
   const panelId = useId();
   const sectionId = (name: string) => `${panelId}-${name}`;
   const { data: watchData } = useSWR<MediaWatchDataResponse>(
@@ -140,17 +145,17 @@ const ManageSlideOver = ({
     }
   };
 
-  const deleteMediaFile = async (is4k = false) => {
+  const deleteMediaFile = async (query: string) => {
     if (data.mediaInfo) {
       try {
-        await axios.delete(
-          `/api/v1/media/${data.mediaInfo.id}/file?is4k=${is4k}`
-        );
+        await axios.delete(`/api/v1/media/${data.mediaInfo.id}/file?${query}`);
       } catch (e) {
         if (!axios.isAxiosError(e) || e.response?.status !== 404) {
-          addToast(intl.formatMessage(messages.removemediaerror), {
+          const reason =
+            labelledServices.length > 0 ? refusalReason(e) : undefined;
+          addToast(reason ?? intl.formatMessage(messages.removemediaerror), {
             appearance: 'error',
-            autoDismiss: true,
+            autoDismiss: !reason,
           });
           revalidate();
           return;
@@ -237,7 +242,15 @@ const ManageSlideOver = ({
         (data.mediaInfo.serviceId4k != null &&
           data.mediaInfo.externalServiceId4k != null))
     );
+  const serviceDownloads = labelledServices
+    .map(({ id, buttonLabel }) => ({
+      id,
+      label: buttonLabel,
+      downloads: slotDownloads(data.mediaInfo, id),
+    }))
+    .filter(({ downloads }) => downloads.length > 0);
   const hasDownloads =
+    serviceDownloads.length > 0 ||
     (data.mediaInfo?.downloadStatus?.length ?? 0) > 0 ||
     (data.mediaInfo?.downloadStatus4k?.length ?? 0) > 0;
   const hasIssues =
@@ -258,6 +271,20 @@ const ManageSlideOver = ({
       data.mediaInfo?.tautulliUrl4k ||
       watchData?.data4k
     );
+  const serviceMedia = hasPermission(Permission.ADMIN)
+    ? labelledServices.flatMap(({ id, buttonLabel }) => {
+        const entry = data.mediaInfo?.serviceStatuses?.find(
+          ({ serviceId }) => serviceId === id
+        );
+        const isPresent =
+          entry &&
+          entry.status !== MediaStatus.UNKNOWN &&
+          entry.status !== MediaStatus.DELETED;
+        return entry?.serviceUrl || isPresent
+          ? [{ id, label: buttonLabel, serviceUrl: entry?.serviceUrl }]
+          : [];
+      })
+    : [];
   const hasAdvanced =
     hasPermission(Permission.ADMIN) &&
     Boolean(
@@ -291,6 +318,12 @@ const ManageSlideOver = ({
       label: messages.manageModalMedia4k,
       visible: has4kMedia,
     },
+    ...serviceMedia.map(({ id, label }) => ({
+      name: `service-${id}`,
+      label: messages.manageModalServiceMedia,
+      values: { label },
+      visible: true,
+    })),
     {
       name: 'advanced',
       label: messages.manageModalAdvanced,
@@ -341,7 +374,10 @@ const ManageSlideOver = ({
                   heading?.focus({ preventScroll: true });
                 }}
               >
-                {intl.formatMessage(section.label)}
+                {intl.formatMessage(
+                  section.label,
+                  'values' in section ? section.values : undefined
+                )}
               </button>
             ))}
           </nav>
@@ -413,6 +449,22 @@ const ManageSlideOver = ({
                     </Tooltip>
                   )
                 )}
+                {serviceDownloads.flatMap(({ id, label, downloads }) =>
+                  groupDownloads(downloads).map((download, index) => (
+                    <Tooltip
+                      key={`dl-status-${id}-${download.item.externalId}-${index}`}
+                      content={download.item.title}
+                    >
+                      <li className="border-b border-gray-700 last:border-b-0">
+                        <DownloadBlock
+                          downloadItem={download.item}
+                          items={download.items}
+                          label={label}
+                        />
+                      </li>
+                    </Tooltip>
+                  ))
+                )}
               </ul>
             </div>
           </div>
@@ -451,13 +503,13 @@ const ManageSlideOver = ({
             </h3>
             <div className="overflow-hidden rounded-md border border-gray-700 shadow">
               <ul>
-                {requests.map((request) => (
+                {groupRequests(requests).map((entry) => (
                   <li
-                    key={`manage-request-${request.id}`}
+                    key={`manage-request-${entry[0].id}`}
                     className="border-b border-gray-700 last:border-b-0"
                   >
                     <RequestBlock
-                      request={request}
+                      requests={entry}
                       onUpdate={() => revalidate()}
                     />
                   </li>
@@ -613,7 +665,7 @@ const ManageSlideOver = ({
                 isDefaultService() && (
                   <div>
                     <ConfirmButton
-                      onClick={() => deleteMediaFile(false)}
+                      onClick={() => deleteMediaFile('is4k=false')}
                       confirmText={intl.formatMessage(
                         globalMessages.areyousure
                       )}
@@ -769,7 +821,7 @@ const ManageSlideOver = ({
                   {isDefault4kService() && (
                     <div>
                       <ConfirmButton
-                        onClick={() => deleteMediaFile(true)}
+                        onClick={() => deleteMediaFile('is4k=true')}
                         confirmText={intl.formatMessage(
                           globalMessages.areyousure
                         )}
@@ -802,6 +854,56 @@ const ManageSlideOver = ({
             </div>
           </div>
         )}
+        {serviceMedia.map(({ id, label, serviceUrl }) => (
+          <div key={`manage-service-${id}`}>
+            <h3
+              id={sectionId(`service-${id}`)}
+              tabIndex={-1}
+              className="mb-2 text-xl font-bold focus:outline-none"
+            >
+              {intl.formatMessage(messages.manageModalServiceMedia, { label })}
+            </h3>
+            <div className="space-y-2">
+              {serviceUrl && (
+                <a
+                  href={serviceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block"
+                >
+                  <Button buttonType="ghost" className="min-h-11 w-full">
+                    <ServerIcon />
+                    <span>
+                      {intl.formatMessage(messages.openarr, {
+                        arr: mediaType === 'movie' ? 'Radarr' : 'Sonarr',
+                      })}
+                    </span>
+                  </Button>
+                </a>
+              )}
+              <div>
+                <ConfirmButton
+                  onClick={() => deleteMediaFile(`serviceId=${id}`)}
+                  confirmText={intl.formatMessage(globalMessages.areyousure)}
+                  className="min-h-11 w-full"
+                >
+                  <TrashIcon />
+                  <span>
+                    {intl.formatMessage(messages.removearr, { arr: label })}
+                  </span>
+                </ConfirmButton>
+                <div className="mt-1 text-xs text-gray-400">
+                  {intl.formatMessage(messages.manageModalRemoveMediaWarning, {
+                    mediaType: intl.formatMessage(
+                      mediaType === 'movie' ? messages.movie : messages.tvshow
+                    ),
+                    arr: label,
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
         {hasAdvanced && data.mediaInfo && (
           <div>
             <h3

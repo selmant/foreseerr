@@ -97,6 +97,57 @@ list, with separate lists for anime. A file without one shows up in
 [Interventions](/using-seerr/interventions#required-languages) to replace or
 keep. The check needs **Enable Scan**. Only subtitles inside the file count.
 
+#### Version Name (optional)
+
+A name, such as `Dub`, marks the server as the home of a separate version of
+your library. Use it when one Radarr/Sonarr instance keeps a second copy, for
+example a dubbed one next to the original:
+
+- There is still one **Request** button. You decide for each user which versions
+  it asks for: the standard one, the ones on named servers, or several at once.
+  See [Send Requests To](/using-seerr/users/editing-users#send-requests-to) for
+  one user and [the default](/using-seerr/settings/users#send-requests-to) for
+  everybody else. Until you change it, all requests go to the standard version.
+- The version has its own status badge, download progress, and **Remove from
+  Dub** action under **Manage**. None of them change the standard version.
+- With a named server configured, removing a standard or 4K copy keeps its
+  folder even if the named server has yet to import the title. Removal stops
+  if a required server cannot confirm which files it manages.
+- Named servers accept whole seasons only. Users need the Standard target to
+  request individual episodes or use Watch Ahead. Both options are hidden
+  for users assigned only named versions.
+
+A server with a version name:
+
+- needs its own Radarr/Sonarr instance. Foreseerr refuses a second entry for an
+  instance it already has, because removing one copy would delete the other.
+- needs a name of its own. Another Radarr (or another Sonarr) can't have it
+  too, and `Standard` is taken by the normal version.
+- needs **Enable Scan**, which is where its status comes from.
+- cannot be a **Default Server** or a **4K Server**.
+
+A named server keeps its hostname, port, SSL setting and URL base. To use
+a different instance, remove the entry and add the replacement separately.
+You can still rotate the API key on the same instance.
+
+The name can only be set while adding the server. Later you can change it, but
+not remove it or give one to an existing server; delete the entry and add it
+again instead. Deleting a server with a version name declines its open requests
+and takes it out of every user's setting. A user left without a version follows
+the default again.
+
+:::warning
+Leave the media server library that holds this server's files disabled in
+Foreseerr. Otherwise the library scan counts those files as the standard
+version.
+:::
+
+:::warning
+Back up your database and `settings.json` before upgrading to the version that
+adds this setting. The upgrade changes the database, and version 0.18.2 and
+older refuse to start on it. To go back, restore the backup.
+:::
+
 ## Intervention cleanup
 
 On the same Integrations page, **Intervention cleanup** can automatically

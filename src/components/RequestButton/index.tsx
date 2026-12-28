@@ -1,5 +1,7 @@
 import ButtonWithDropdown from '@app/components/Common/ButtonWithDropdown';
 import RequestModal from '@app/components/RequestModal';
+import { useVersionName } from '@app/hooks/useLabelledServices';
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
@@ -9,6 +11,14 @@ import {
   quickRequestMovie,
   quickRequestTvSeasons,
 } from '@app/utils/quickRequest';
+import {
+  groupRequests,
+  isMissing,
+  matchesSlot,
+  requestTarget,
+  slotCoveredSeasons,
+  targetServer,
+} from '@app/utils/serviceRequestStatus';
 import { ArrowDownTrayIcon } from '@heroicons/react/24/outline';
 import {
   CheckIcon,
@@ -18,8 +28,9 @@ import {
 import { MediaRequestStatus, MediaStatus } from '@shared/constants/media';
 import type Media from '@shared/entity/Media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
+import type { RequestTarget } from '@shared/interfaces/api/requestInterfaces';
 import axios from 'axios';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useIntl } from 'react-intl';
 import { mutate } from 'swr';
 
@@ -62,6 +73,8 @@ const messages = defineMessages('components.RequestButton', {
 interface ButtonOption {
   id: string;
   text: string;
+  /** The versions of the title the option is about, in a menu. */
+  versions?: string;
   action: () => void;
   svg?: React.ReactNode;
 }
@@ -73,6 +86,8 @@ interface RequestButtonProps {
   media?: Media;
   isShowComplete?: boolean;
   is4kShowComplete?: boolean;
+  /** Series: the seasons that exist to be requested. */
+  requestableSeasons?: number[];
   episodeRequestsEnabled?: boolean;
 }
 
@@ -83,6 +98,7 @@ const RequestButton = ({
   mediaType,
   isShowComplete = false,
   is4kShowComplete = false,
+  requestableSeasons = [],
   episodeRequestsEnabled = false,
 }: RequestButtonProps) => {
   const intl = useIntl();
@@ -99,6 +115,7 @@ const RequestButton = ({
     'seasons' | 'episodes' | 'watchAhead'
   >('seasons');
   const [isQuickRequesting, setIsQuickRequesting] = useState(false);
+  const targets = useRequestTargets(mediaType);
 
   const instantRequestsEnabled = (is4k: boolean) =>
     mediaType === 'movie'
@@ -109,29 +126,42 @@ const RequestButton = ({
         ? settings.currentSettings.series4kInstantRequestEnabled
         : settings.currentSettings.seriesInstantRequestEnabled;
 
-  // All pending requests
-  const activeRequests = media?.requests.filter(
-    (request) => request.status === MediaRequestStatus.PENDING && !request.is4k
+  const pendingRequests = (media?.requests ?? []).filter(
+    (request) => request.status === MediaRequestStatus.PENDING
   );
-  const active4kRequests = media?.requests.filter(
-    (request) => request.status === MediaRequestStatus.PENDING && request.is4k
+  // All pending requests. Those made together for several versions of the
+  // title count as one and are approved or declined as one.
+  const activeEntries = groupRequests(
+    pendingRequests.filter((request) => !request.is4k)
   );
+  const activeRequests = activeEntries.map(([request]) => request);
+  const active4kRequests = pendingRequests.filter((request) => request.is4k);
 
   // Current user's pending request, or the first pending request
-  const activeRequest = useMemo(() => {
-    return activeRequests && activeRequests.length > 0
-      ? (activeRequests.find(
-          (request) => request.requestedBy.id === user?.id
-        ) ?? activeRequests[0])
+  const currentRequest = (requests: MediaRequest[]) =>
+    requests.find((request) => request.requestedBy.id === user?.id) ??
+    requests.at(0);
+  const activeRequest = currentRequest(activeRequests);
+  const active4kRequest = currentRequest(active4kRequests);
+
+  const isVersioned = activeEntries
+    .flat()
+    .some((request) => request.isServiceRequest);
+  const versionName = useVersionName(isVersioned ? mediaType : undefined);
+  // The versions some pending requests are for, unless all are standard.
+  const versionsOf = (requests: MediaRequest[]) =>
+    isVersioned
+      ? [
+          ...new Set(
+            activeEntries
+              .filter(([request]) => requests.includes(request))
+              .flat()
+              .map((request) => versionName(requestTarget(request)))
+          ),
+        ]
+          .filter(Boolean)
+          .join(', ')
       : undefined;
-  }, [activeRequests, user]);
-  const active4kRequest = useMemo(() => {
-    return active4kRequests && active4kRequests.length > 0
-      ? (active4kRequests.find(
-          (request) => request.requestedBy.id === user?.id
-        ) ?? active4kRequests[0])
-      : undefined;
-  }, [active4kRequests, user]);
 
   const modifyRequest = async (
     request: MediaRequest,
@@ -280,12 +310,13 @@ const RequestButton = ({
     if (
       activeRequest &&
       (activeRequest.requestedBy.id === user?.id ||
-        (activeRequests?.length === 1 &&
+        (activeRequests.length === 1 &&
           hasPermission(Permission.MANAGE_REQUESTS)))
     ) {
       buttons.push({
         id: 'active-request',
         text: intl.formatMessage(messages.viewrequest),
+        versions: versionsOf([activeRequest]),
         action: () => {
           setEditRequest(true);
           setInitialSeasonSelection('none');
@@ -298,12 +329,15 @@ const RequestButton = ({
     if (
       activeRequest &&
       hasPermission(Permission.MANAGE_REQUESTS) &&
-      mediaType === 'movie'
+      mediaType === 'movie' &&
+      // Several people can have asked for different versions of a movie.
+      !(isVersioned && activeRequests.length > 1)
     ) {
       buttons.push(
         {
           id: 'approve-request',
           text: intl.formatMessage(messages.approverequest),
+          versions: versionsOf([activeRequest]),
           action: () => {
             modifyRequest(activeRequest, 'approve');
           },
@@ -312,6 +346,7 @@ const RequestButton = ({
         {
           id: 'decline-request',
           text: intl.formatMessage(messages.declinerequest),
+          versions: versionsOf([activeRequest]),
           action: () => {
             modifyRequest(activeRequest, 'decline');
           },
@@ -319,10 +354,8 @@ const RequestButton = ({
         }
       );
     } else if (
-      activeRequests &&
       activeRequests.length > 0 &&
-      hasPermission(Permission.MANAGE_REQUESTS) &&
-      mediaType === 'tv'
+      hasPermission(Permission.MANAGE_REQUESTS)
     ) {
       buttons.push(
         {
@@ -330,6 +363,7 @@ const RequestButton = ({
           text: intl.formatMessage(messages.approverequests, {
             requestCount: activeRequests.length,
           }),
+          versions: versionsOf(activeRequests),
           action: () => {
             modifyRequests(activeRequests, 'approve');
           },
@@ -340,6 +374,7 @@ const RequestButton = ({
           text: intl.formatMessage(messages.declinerequests, {
             requestCount: activeRequests.length,
           }),
+          versions: versionsOf(activeRequests),
           action: () => {
             modifyRequests(activeRequests, 'decline');
           },
@@ -351,7 +386,7 @@ const RequestButton = ({
     if (
       active4kRequest &&
       (active4kRequest.requestedBy.id === user?.id ||
-        (active4kRequests?.length === 1 &&
+        (active4kRequests.length === 1 &&
           hasPermission(Permission.MANAGE_REQUESTS)))
     ) {
       buttons.push({
@@ -390,7 +425,6 @@ const RequestButton = ({
         }
       );
     } else if (
-      active4kRequests &&
       active4kRequests.length > 0 &&
       hasPermission(Permission.MANAGE_REQUESTS) &&
       mediaType === 'tv'
@@ -420,11 +454,32 @@ const RequestButton = ({
     }
   }
 
-  // Standard request button
+  // A series version takes more seasons once its own pending request, which
+  // can be edited instead, is out of the way.
+  const lacksSeasons = (target: RequestTarget) =>
+    !!media &&
+    !pendingRequests.some(
+      (request) =>
+        request.requestedBy.id === user?.id &&
+        matchesSlot(request, false, targetServer(target))
+    ) &&
+    !(target === 'standard'
+      ? isShowComplete
+      : requestableSeasons.every((season) =>
+          slotCoveredSeasons(media, false, target).includes(season)
+        ));
+  const isBlocklisted = media?.status === MediaStatus.BLOCKLISTED;
+  // Labelled servers take whole seasons only.
+  const canRequestEpisodes =
+    episodeRequestsEnabled &&
+    targets.includes('standard') &&
+    (isMissing(media, 'standard') || lacksSeasons('standard'));
+
+  // One request button for every version the user's requests are for. The
+  // backend skips the versions that need nothing.
   if (
-    (!media ||
-      media.status === MediaStatus.UNKNOWN ||
-      (media.status === MediaStatus.DELETED && !activeRequest)) &&
+    !isBlocklisted &&
+    targets.some((target) => isMissing(media, target)) &&
     hasPermission(
       [
         Permission.REQUEST,
@@ -464,7 +519,7 @@ const RequestButton = ({
         },
         svg: <ArrowDownTrayIcon />,
       });
-      if (episodeRequestsEnabled) {
+      if (canRequestEpisodes) {
         buttons.push({
           id: 'request-episodes',
           text: intl.formatMessage(messages.requestepisodes),
@@ -489,13 +544,11 @@ const RequestButton = ({
     }
   } else if (
     mediaType === 'tv' &&
-    (!activeRequest || activeRequest.requestedBy.id !== user?.id) &&
+    !isBlocklisted &&
+    targets.some(lacksSeasons) &&
     hasPermission([Permission.REQUEST, Permission.REQUEST_TV], {
       type: 'or',
-    }) &&
-    media &&
-    media.status !== MediaStatus.BLOCKLISTED &&
-    !isShowComplete
+    })
   ) {
     buttons.push({
       id: 'request-more',
@@ -505,7 +558,7 @@ const RequestButton = ({
       },
       svg: <ArrowDownTrayIcon />,
     });
-    if (episodeRequestsEnabled) {
+    if (canRequestEpisodes) {
       buttons.push({
         id: 'request-episodes-more',
         text: intl.formatMessage(messages.requestepisodes),
@@ -711,7 +764,14 @@ const RequestButton = ({
                 key={`request-option-${button.id}`}
               >
                 {button.svg}
-                <span>{button.text}</span>
+                <span>
+                  {button.text}
+                  {button.versions && (
+                    <span className="block whitespace-normal text-xs font-normal opacity-75">
+                      {button.versions}
+                    </span>
+                  )}
+                </span>
               </ButtonWithDropdown.Item>
             ))
           : null}

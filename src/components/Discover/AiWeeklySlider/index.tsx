@@ -4,7 +4,7 @@ import Slider from '@app/components/Slider';
 import TitleCard from '@app/components/TitleCard';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
-import { useUser } from '@app/hooks/useUser';
+import useVisibleAiPicks from '@app/hooks/useVisibleAiPicks';
 import defineMessages from '@app/utils/defineMessages';
 import {
   ArrowRightCircleIcon,
@@ -15,8 +15,6 @@ import type {
   AiRun,
   AiVerdict,
 } from '@shared/interfaces/api/aiInterfaces';
-import { visibleAiPicks } from '@shared/lib/aiVisibility';
-import { Permission } from '@shared/lib/permissions';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
 import useSWR from 'swr';
@@ -32,7 +30,6 @@ const messages = defineMessages('components.Discover.AiWeeklySlider', {
 const AiWeeklySlider = ({ title }: { title: string }) => {
   const intl = useIntl();
   const settings = useSettings();
-  const { hasPermission } = useUser();
   const { addToast } = useToasts();
   const enabled = settings.currentSettings.aiEnabled === true;
   const { data, error } = useSWR<{ run: AiRun | null }>(
@@ -45,14 +42,7 @@ const AiWeeklySlider = ({ title }: { title: string }) => {
   const run = fresh ?? weekly;
   const saveFeedback = useAiFeedback(run, mutate);
 
-  const picks = visibleAiPicks(
-    run?.result?.picks ?? [],
-    settings.currentSettings,
-    hasPermission([Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST], {
-      type: 'or',
-    }),
-    run?.request.availability
-  );
+  const picks = useVisibleAiPicks(run);
   // Like the other personal rows: a placeholder while it loads, then
   // nothing once there turns out to be no picks.
   const loading = enabled && !data && !error;

@@ -16,6 +16,7 @@ import TitleCard from '@app/components/TitleCard';
 import useSettings from '@app/hooks/useSettings';
 import useToasts from '@app/hooks/useToasts';
 import { useUser } from '@app/hooks/useUser';
+import useVisibleAiPicks from '@app/hooks/useVisibleAiPicks';
 import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import defineMessages from '@app/utils/defineMessages';
@@ -43,7 +44,6 @@ import type {
   AiTaste,
   AiVerdict,
 } from '@shared/interfaces/api/aiInterfaces';
-import { visibleAiPicks } from '@shared/lib/aiVisibility';
 import { Permission } from '@shared/lib/permissions';
 import axios from 'axios';
 import { useEffect, useRef, useState } from 'react';
@@ -279,14 +279,7 @@ const AiPicks = () => {
 
   const working = starting || isWorking(run);
   const saveFeedback = useAiFeedback(run, mutateRun);
-  const picks = visibleAiPicks(
-    run?.result?.picks ?? [],
-    settings.currentSettings,
-    hasPermission([Permission.MANAGE_BLOCKLIST, Permission.VIEW_BLOCKLIST], {
-      type: 'or',
-    }),
-    run?.request.availability
-  );
+  const picks = useVisibleAiPicks(run);
 
   const start = async (request: AiRecommendRequest) => {
     setStarting(true);

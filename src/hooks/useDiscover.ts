@@ -1,5 +1,7 @@
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useToasts from '@app/hooks/useToasts';
 import globalMessages from '@app/i18n/globalMessages';
+import { isAvailable } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 import { useEffect } from 'react';
 import { useIntl } from 'react-intl';
@@ -84,6 +86,10 @@ const useDiscover = <
 ): DiscoverResult<T, S> => {
   const settings = useSettings();
   const { hasPermission } = useUser();
+  const targets = {
+    movie: useRequestTargets('movie'),
+    tv: useRequestTargets('tv'),
+  };
   const { addToast } = useToasts();
   const intl = useIntl();
   const optionsKey = JSON.stringify(options ?? {});
@@ -165,8 +171,7 @@ const useDiscover = <
     titles = titles.filter(
       (i) =>
         !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        (i.mediaInfo?.status !== MediaStatus.AVAILABLE &&
-          i.mediaInfo?.status !== MediaStatus.PARTIALLY_AVAILABLE)
+        !isAvailable(i.mediaInfo, targets[i.mediaType])
     );
   }
 

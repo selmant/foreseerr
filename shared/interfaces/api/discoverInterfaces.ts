@@ -1,3 +1,4 @@
+import type { MediaServiceStatus } from '@shared/entity/Media';
 import type { RatingResponse } from '@shared/api/ratings';
 import type { MediaStatus } from '@shared/constants/media';
 import type DiscoverSlider from '@shared/entity/DiscoverSlider';
@@ -70,6 +71,7 @@ export interface WatchlistItemMediaInfo {
   tmdbId: number;
   status: MediaStatus;
   status4k: MediaStatus;
+  serviceStatuses?: MediaServiceStatus[];
 }
 
 export interface WatchlistResponse {

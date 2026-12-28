@@ -1,4 +1,5 @@
 import type { RatingBadgeSettings } from '@shared/constants/ratingBadges';
+import type { RequestTargets } from '@shared/interfaces/api/requestInterfaces';
 import type { AvailableLocale } from '@shared/types/languages';
 
 export type { RatingBadgeSettings };
@@ -117,6 +118,8 @@ export interface DVRSettings {
   tags: number[];
   is4k: boolean;
   isDefault: boolean;
+  /** Names the separate version this server keeps; fixed when it is added. */
+  buttonLabel?: string | null;
   externalUrl?: string;
   syncEnabled: boolean;
   preventSearch: boolean;
@@ -186,6 +189,8 @@ export interface MainSettings {
   cacheImages: boolean;
   imageCacheIdleDays: number;
   defaultPermissions: number;
+  /** For users without targets of their own; absent means standard only. */
+  defaultRequestTargets?: RequestTargets;
   defaultQuotas: {
     movie: Quota;
     tv: Quota;

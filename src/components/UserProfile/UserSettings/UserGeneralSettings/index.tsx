@@ -1,3 +1,4 @@
+import { changedTargets } from '@app/utils/serviceRequestStatus';
 import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
@@ -5,7 +6,11 @@ import PageTitle from '@app/components/Common/PageTitle';
 import LanguageSelector from '@app/components/LanguageSelector';
 import QuotaSelector from '@app/components/QuotaSelector';
 import RegionSelector from '@app/components/RegionSelector';
+import RequestTargetsEdit, {
+  lacksTarget,
+} from '@app/components/RequestTargetsEdit';
 import { availableLanguages } from '@app/context/LanguageContext';
+import { useHasLabelledServices } from '@app/hooks/useLabelledServices';
 import useLocale from '@app/hooks/useLocale';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import useSettings from '@app/hooks/useSettings';
@@ -14,15 +19,17 @@ import { Permission, UserType, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import ErrorPage from '@app/pages/_error';
 import defineMessages from '@app/utils/defineMessages';
+import { STANDARD_ONLY } from '@app/utils/serviceRequestStatus';
 import { ArrowDownOnSquareIcon } from '@heroicons/react/24/outline';
 import { ApiErrorCode } from '@shared/constants/error';
 import type { UserSettingsGeneralResponse } from '@shared/interfaces/api/userSettingsInterfaces';
+import type { MainSettings } from '@shared/lib/settings';
 import type { AvailableLocale } from '@shared/types/languages';
 import axios from 'axios';
 import { Field, Form, Formik } from 'formik';
 import { useEffect, useState } from 'react';
 import { useIntl } from 'react-intl';
-import useSWR from 'swr';
+import useSWR, { mutate } from 'swr';
 import validator from 'validator';
 import * as Yup from 'yup';
 
@@ -59,6 +66,9 @@ const messages = defineMessages(
     movierequestlimit: 'Movie Request Limit',
     seriesrequestlimit: 'Series Request Limit',
     enableOverride: 'Override Global Limit',
+    requestTargetsTip:
+      'The request button asks for each selected version that is still missing',
+    overrideRequestTargets: 'Override Default',
     applanguage: 'Display Language',
     languageDefault: 'Default ({language})',
     validationemailrequired: 'Email required',
@@ -111,6 +121,16 @@ const UserGeneralSettings = () => {
     mutate: revalidate,
   } = useSWR<UserSettingsGeneralResponse>(
     user ? `/api/v1/user/${user?.id}/settings/main` : null
+  );
+
+  const hasLabelledServices = useHasLabelledServices();
+  const canEditTargets =
+    hasLabelledServices && currentHasPermission(Permission.MANAGE_USERS);
+  // Only answered to an admin; others can still override the default.
+  const { data: mainSettings } = useSWR<MainSettings>(
+    canEditTargets && currentHasPermission(Permission.ADMIN)
+      ? '/api/v1/settings/main'
+      : null
   );
 
   const UserGeneralSettingsSchema = Yup.object().shape({
@@ -216,6 +236,10 @@ const UserGeneralSettings = () => {
             data?.autoCompleteSkippedEpisodeThreshold ?? 50,
           watchAheadEpisodeCount: data?.watchAheadEpisodeCount ?? 10,
           showAdultContent: data?.showAdultContent === true,
+          requestTargets: {
+            movie: data?.requestTargets?.movie ?? null,
+            tv: data?.requestTargets?.tv ?? null,
+          },
         }}
         validationSchema={UserGeneralSettingsSchema}
         enableReinitialize
@@ -244,7 +268,19 @@ const UserGeneralSettings = () => {
               ),
               watchAheadEpisodeCount: Number(values.watchAheadEpisodeCount),
               showAdultContent: values.showAdultContent,
+              requestTargets: canEditTargets
+                ? changedTargets(
+                    {
+                      movie: data?.requestTargets?.movie ?? null,
+                      tv: data?.requestTargets?.tv ?? null,
+                    },
+                    values.requestTargets
+                  )
+                : undefined,
             });
+            if (canEditTargets && currentUser?.id === user?.id) {
+              mutate('/api/v1/auth/me');
+            }
 
             if (currentUser?.id === user?.id && setLocale) {
               setLocale(
@@ -480,6 +516,47 @@ const UserGeneralSettings = () => {
                   </div>
                 </div>
               </div>
+              {canEditTargets &&
+                (['movie', 'tv'] as const).map((type) => {
+                  const targets = values.requestTargets[type];
+                  const defaultTargets =
+                    mainSettings &&
+                    (mainSettings.defaultRequestTargets?.[type] ??
+                      STANDARD_ONLY);
+                  const setTargets = (next: typeof targets) =>
+                    setFieldValue(`requestTargets.${type}`, next);
+                  return (
+                    <RequestTargetsEdit
+                      key={type}
+                      type={type}
+                      tip={intl.formatMessage(messages.requestTargetsTip)}
+                      value={targets ?? defaultTargets}
+                      onChange={setTargets}
+                      disabled={targets === null}
+                    >
+                      <div className="mb-4 flex items-center">
+                        <input
+                          type="checkbox"
+                          id={`override-targets-${type}`}
+                          checked={targets !== null}
+                          onChange={() =>
+                            setTargets(
+                              targets === null
+                                ? (defaultTargets ?? STANDARD_ONLY)
+                                : null
+                            )
+                          }
+                        />
+                        <label
+                          htmlFor={`override-targets-${type}`}
+                          className="mb-0 ml-2 font-normal text-gray-300"
+                        >
+                          {intl.formatMessage(messages.overrideRequestTargets)}
+                        </label>
+                      </div>
+                    </RequestTargetsEdit>
+                  );
+                })}
               {currentHasPermission(Permission.MANAGE_USERS) &&
                 !hasPermission(Permission.MANAGE_USERS) && (
                   <>
@@ -806,7 +883,11 @@ const UserGeneralSettings = () => {
                     <Button
                       buttonType="primary"
                       type="submit"
-                      disabled={isSubmitting || !isValid}
+                      disabled={
+                        isSubmitting ||
+                        !isValid ||
+                        Object.values(values.requestTargets).some(lacksTarget)
+                      }
                     >
                       <ArrowDownOnSquareIcon />
                       <span>

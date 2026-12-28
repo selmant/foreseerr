@@ -65,4 +65,28 @@ describe('AI recommendation visibility', () => {
       1
     );
   });
+  it("goes by the version of the person's own server", () => {
+    const original = pick(MediaStatus.AVAILABLE);
+    const dub = {
+      ...pick(MediaStatus.UNKNOWN),
+      item: {
+        mediaInfo: {
+          status: MediaStatus.UNKNOWN,
+          serviceStatuses: [{ serviceId: 3, status: MediaStatus.AVAILABLE }],
+        },
+      },
+    } as unknown as AiPick;
+    const visible = (servers?: { movie?: number; tv?: number }) =>
+      visibleAiPicks(
+        [original, dub],
+        { ...settings, hideAvailable: true },
+        true,
+        undefined,
+        servers
+      ).map((p) => p.tmdbId);
+    assert.deepEqual(visible(), [dub.tmdbId]);
+    assert.deepEqual(visible({ tv: 3 }), [dub.tmdbId]);
+    assert.deepEqual(visible({ movie: 3 }), [original.tmdbId]);
+    assert.deepEqual(visible({ movie: 4 }), [original.tmdbId, dub.tmdbId]);
+  });
 });

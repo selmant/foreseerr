@@ -4,21 +4,26 @@ import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import ConfirmButton from '@app/components/Common/ConfirmButton';
 import RequestModal from '@app/components/RequestModal';
-import StatusBadge from '@app/components/StatusBadge';
+import RequestStatusBadges from '@app/components/RequestStatusBadges';
 import {
   RemovedEpisodesBadge,
   WatchAheadInactiveBadge,
 } from '@app/components/WatchAheadBadges';
-import useDeepLinks from '@app/hooks/useDeepLinks';
+import useLabelledServices, {
+  useVersionName,
+} from '@app/hooks/useLabelledServices';
 import useToasts from '@app/hooks/useToasts';
 import { Permission, useUser } from '@app/hooks/useUser';
 import globalMessages from '@app/i18n/globalMessages';
 import defineMessages from '@app/utils/defineMessages';
+import { cancelPending, deleteRequests } from '@app/utils/deleteRequests';
 import { episodeRequestSummary } from '@app/utils/episodeRequests';
+import { refreshIntervalHelper } from '@app/utils/refreshIntervalHelper';
 import {
-  getRequestDownloadStatus,
-  refreshIntervalHelper,
-} from '@app/utils/refreshIntervalHelper';
+  entryRequests,
+  requestedSeasons,
+  requestTarget,
+} from '@app/utils/serviceRequestStatus';
 import {
   ArrowPathIcon,
   CheckIcon,
@@ -26,7 +31,7 @@ import {
   TrashIcon,
   XMarkIcon,
 } from '@heroicons/react/24/solid';
-import { MediaRequestStatus, MediaStatus } from '@shared/constants/media';
+import { MediaRequestStatus } from '@shared/constants/media';
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import type { NonFunctionProperties } from '@shared/interfaces/api/common';
 import type { RequestResultsResponse } from '@shared/interfaces/api/requestInterfaces';
@@ -66,14 +71,16 @@ const isMovie = (movie: MovieDetails | TvDetails): movie is MovieDetails => {
 };
 
 interface RequestItemErrorProps {
-  requestData?: NonFunctionProperties<MediaRequest>;
+  /** What the entry stands for; without any, nothing is known about it. */
+  requests: NonFunctionProperties<MediaRequest>[];
   revalidateList: () => void;
 }
 
 const RequestItemError = ({
-  requestData,
+  requests,
   revalidateList,
 }: RequestItemErrorProps) => {
+  const requestData = requests.at(0);
   const intl = useIntl();
   const { hasPermission } = useUser();
 
@@ -82,26 +89,6 @@ const RequestItemError = ({
     revalidateList();
     mutate('/api/v1/request/count');
   };
-
-  const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
-    mediaUrl: requestData?.media?.mediaUrl,
-    mediaUrl4k: requestData?.media?.mediaUrl4k,
-    iOSPlexUrl: requestData?.media?.iOSPlexUrl,
-    iOSPlexUrl4k: requestData?.media?.iOSPlexUrl4k,
-  });
-
-  const requestDownloadStatus = getRequestDownloadStatus(
-    requestData?.media?.[
-      requestData?.is4k ? 'downloadStatus4k' : 'downloadStatus'
-    ],
-    requestData?.type === 'tv'
-      ? {
-          type: 'tv',
-          seasons: requestData.seasons ?? [],
-          episodes: requestData.episodes ?? [],
-        }
-      : { type: 'movie' }
-  );
 
   return (
     <div className="flex h-64 w-full flex-col justify-center rounded-xl bg-gray-800 py-4 text-gray-400 shadow-md ring-1 ring-red-500 xl:min-h-28 xl:flex-row">
@@ -148,38 +135,11 @@ const RequestItemError = ({
                 <span className="card-field-name">
                   {intl.formatMessage(globalMessages.status)}
                 </span>
-                {requestData.status === MediaRequestStatus.DECLINED ||
-                requestData.status === MediaRequestStatus.FAILED ? (
-                  <Badge badgeType="danger">
-                    {requestData.status === MediaRequestStatus.DECLINED
-                      ? intl.formatMessage(globalMessages.declined)
-                      : intl.formatMessage(globalMessages.failed)}
-                  </Badge>
-                ) : (
-                  <StatusBadge
-                    status={
-                      requestData.media[
-                        requestData.is4k ? 'status4k' : 'status'
-                      ]
-                    }
-                    downloadItem={requestDownloadStatus}
-                    title={intl.formatMessage(messages.unknowntitle)}
-                    inProgress={requestDownloadStatus.length > 0}
-                    is4k={requestData.is4k}
-                    mediaType={requestData.type}
-                    plexUrl={requestData.is4k ? plexUrl4k : plexUrl}
-                    jellyfinItemId={
-                      requestData.is4k
-                        ? requestData.media.jellyfinMediaId4k
-                        : requestData.media.jellyfinMediaId
-                    }
-                    serviceUrl={
-                      requestData.is4k
-                        ? requestData.media.serviceUrl4k
-                        : requestData.media.serviceUrl
-                    }
-                  />
-                )}
+                <RequestStatusBadges
+                  requests={requests}
+                  title={intl.formatMessage(messages.unknowntitle)}
+                  linked={false}
+                />
               </div>
               <div className="card-field">
                 {hasPermission(
@@ -335,10 +295,15 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     revalidateOnMount: false,
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
+    // Only the grouped list includes sibling statuses and retry actions.
+    onSuccess: () => {
+      if (request.versions && request.versions.length > 1) revalidateList();
+    },
     refreshInterval: refreshIntervalHelper(
       {
         downloadStatus: request.media.downloadStatus,
         downloadStatus4k: request.media.downloadStatus4k,
+        serviceStatuses: request.media.serviceStatuses,
       },
       15000
     ),
@@ -353,10 +318,29 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     'approve' | 'decline' | null
   >(null);
 
+  const requests = requestData
+    ? entryRequests(requestData, request.versions)
+    : [];
+  const pending = requests.filter(
+    (item) => item.status === MediaRequestStatus.PENDING
+  );
+  const failed = requests.filter(
+    (item) => item.status === MediaRequestStatus.FAILED
+  );
+  const isGroup = requests.length > 1;
+  const seasons = requestedSeasons(requests);
+  const isLabelled = requests.some((item) => item.isServiceRequest);
+  const versionName = useVersionName(isLabelled ? request.type : undefined);
+  const labelledServices = useLabelledServices(
+    isLabelled ? request.type : undefined
+  );
+
   const modifyRequest = async (type: 'approve' | 'decline') => {
     setUpdatingType(type);
     try {
-      await axios.post(`/api/v1/request/${request.id}/${type}`);
+      // The server applies it to every pending request of the group.
+      await axios.post(`/api/v1/request/${pending[0].id}/${type}`);
+      void mutate(url);
       revalidate();
       revalidateList();
       mutate('/api/v1/request/count');
@@ -370,34 +354,48 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
     }
   };
 
-  const deleteRequest = async () => {
-    await axios.delete(`/api/v1/request/${request.id}`);
-
-    revalidateList();
-    mutate('/api/v1/request/count');
+  const withdraw = async () => {
+    try {
+      if (pending[0]) await cancelPending(pending[0], url);
+    } catch {
+      addToast(intl.formatMessage(messages.failedmodify), {
+        appearance: 'error',
+        autoDismiss: true,
+      });
+    } finally {
+      revalidateList();
+    }
   };
 
-  const deleteMediaFile = async () => {
-    if (request.media) {
+  const deleteMediaFile = async (item: (typeof requests)[number]) => {
+    if (item.media) {
       try {
         await axios.delete(
-          `/api/v1/media/${request.media.id}/file?is4k=${request.is4k}`
+          `/api/v1/media/${item.media.id}/file?${
+            item.isServiceRequest
+              ? `serviceId=${item.serverId}`
+              : `is4k=${item.is4k}`
+          }`
         );
       } catch (e) {
         if (!axios.isAxiosError(e) || e.response?.status !== 404) {
           throw e;
         }
       }
+      void mutate(url);
       revalidateList();
     }
   };
 
-  const retryRequest = async () => {
+  const retryRequest = async (requestId: number) => {
     setRetrying(true);
 
     try {
-      const result = await axios.post(`/api/v1/request/${request.id}/retry`);
-      revalidate(result.data);
+      const result = await axios.post(`/api/v1/request/${requestId}/retry`);
+      if (requestId === request.id) {
+        revalidate(result.data);
+      }
+      void mutate(url);
       revalidateList();
     } catch {
       addToast(intl.formatMessage(messages.failedretry), {
@@ -408,13 +406,6 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
       setRetrying(false);
     }
   };
-
-  const { mediaUrl: plexUrl, mediaUrl4k: plexUrl4k } = useDeepLinks({
-    mediaUrl: requestData?.media?.mediaUrl,
-    mediaUrl4k: requestData?.media?.mediaUrl4k,
-    iOSPlexUrl: requestData?.media?.iOSPlexUrl,
-    iOSPlexUrl4k: requestData?.media?.iOSPlexUrl4k,
-  });
 
   if (!title && !error) {
     return (
@@ -427,23 +418,9 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
 
   if (!title || !requestData) {
     return (
-      <RequestItemError
-        requestData={requestData}
-        revalidateList={revalidateList}
-      />
+      <RequestItemError requests={requests} revalidateList={revalidateList} />
     );
   }
-
-  const requestDownloadStatus = getRequestDownloadStatus(
-    requestData.media[requestData.is4k ? 'downloadStatus4k' : 'downloadStatus'],
-    requestData.type === 'tv'
-      ? {
-          type: 'tv',
-          seasons: requestData.seasons ?? [],
-          episodes: requestData.episodes ?? [],
-        }
-      : { type: 'movie' }
-  );
 
   return (
     <>
@@ -452,9 +429,10 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
         tmdbId={request.media.tmdbId}
         type={request.type}
         is4k={request.is4k}
-        editRequest={request}
+        editRequest={pending.at(0) ?? request}
         onCancel={() => setShowEditModal(false)}
         onComplete={() => {
+          void mutate(url);
           revalidateList();
           setShowEditModal(false);
         }}
@@ -519,15 +497,15 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
               >
                 {isMovie(title) ? title.title : title.name}
               </Link>
-              {!isMovie(title) && request.seasons.length > 0 && (
+              {!isMovie(title) && seasons.length > 0 && (
                 <div className="card-field">
                   <span className="card-field-name">
                     {intl.formatMessage(messages.seasons, {
-                      seasonCount: request.seasons.length,
+                      seasonCount: seasons.length,
                     })}
                   </span>
                   <div className="flex flex-wrap gap-1">
-                    {request.seasons.map((season) => (
+                    {seasons.map((season) => (
                       <span key={`season-${season.id}`} className="mr-2">
                         <Badge>
                           {season.seasonNumber === 0
@@ -568,50 +546,11 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
               <span className="card-field-name">
                 {intl.formatMessage(globalMessages.status)}
               </span>
-              {requestData.status === MediaRequestStatus.DECLINED ? (
-                <Badge badgeType="danger">
-                  {intl.formatMessage(globalMessages.declined)}
-                </Badge>
-              ) : requestData.status === MediaRequestStatus.FAILED ? (
-                <Badge
-                  badgeType="danger"
-                  href={`/${requestData.type}/${requestData.media.tmdbId}?manage=1`}
-                >
-                  {intl.formatMessage(globalMessages.failed)}
-                </Badge>
-              ) : requestData.status === MediaRequestStatus.PENDING &&
-                requestData.media[requestData.is4k ? 'status4k' : 'status'] ===
-                  MediaStatus.DELETED ? (
-                <Badge
-                  badgeType="warning"
-                  href={`/${requestData.type}/${requestData.media.tmdbId}?manage=1`}
-                >
-                  {intl.formatMessage(globalMessages.pending)}
-                </Badge>
-              ) : (
-                <StatusBadge
-                  status={
-                    requestData.media[requestData.is4k ? 'status4k' : 'status']
-                  }
-                  downloadItem={requestDownloadStatus}
-                  title={isMovie(title) ? title.title : title.name}
-                  inProgress={requestDownloadStatus.length > 0}
-                  is4k={requestData.is4k}
-                  tmdbId={requestData.media.tmdbId}
-                  mediaType={requestData.type}
-                  plexUrl={requestData.is4k ? plexUrl4k : plexUrl}
-                  jellyfinItemId={
-                    requestData.is4k
-                      ? requestData.media.jellyfinMediaId4k
-                      : requestData.media.jellyfinMediaId
-                  }
-                  serviceUrl={
-                    requestData.is4k
-                      ? requestData.media.serviceUrl4k
-                      : requestData.media.serviceUrl
-                  }
-                />
-              )}
+              <RequestStatusBadges
+                requests={requests}
+                title={isMovie(title) ? title.title : title.name}
+                titleRequests={title.mediaInfo?.requests}
+              />
               <WatchAheadInactiveBadge request={requestData} className="ml-2" />
             </div>
             <div className="card-field">
@@ -733,63 +672,91 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
           </div>
         </div>
         <div className="z-10 mt-4 flex w-full flex-col justify-center space-y-2 pl-4 pr-4 xl:mt-0 xl:w-72 xl:items-end xl:pl-0">
-          {requestData.status === MediaRequestStatus.FAILED &&
-            hasPermission(Permission.MANAGE_REQUESTS) && (
+          {hasPermission(Permission.MANAGE_REQUESTS) &&
+            failed.map((item) => (
               <Button
+                key={`retry-${item.id}`}
                 className="min-h-11 w-full"
                 buttonType="primary"
                 disabled={isRetrying}
-                onClick={() => retryRequest()}
+                onClick={() => retryRequest(item.id)}
               >
                 <ArrowPathIcon
                   className={isRetrying ? 'animate-spin' : ''}
                   style={{ animationDirection: 'reverse' }}
                 />
                 <span>
-                  {intl.formatMessage(
-                    isRetrying ? globalMessages.retrying : globalMessages.retry
-                  )}
+                  {isRetrying
+                    ? intl.formatMessage(globalMessages.retrying)
+                    : isGroup
+                      ? intl.formatMessage(globalMessages.retryversion, {
+                          version: versionName(requestTarget(item)),
+                        })
+                      : intl.formatMessage(globalMessages.retry)}
                 </span>
               </Button>
-            )}
-          {requestData.status !== MediaRequestStatus.PENDING &&
+            ))}
+          {pending.length < requests.length &&
             hasPermission(Permission.MANAGE_REQUESTS) && (
               <RequestActionsMenu
                 title={isMovie(title) ? title.title : title.name}
                 mediaType={request.type}
                 tmdbId={request.media.tmdbId}
-                onDelete={deleteRequest}
-                onRemove={request.canRemove ? deleteMediaFile : undefined}
+                requests={requests
+                  .filter((item) => item.status !== MediaRequestStatus.PENDING)
+                  .map((item) => ({
+                    id: item.id,
+                    version: isGroup
+                      ? versionName(requestTarget(item))
+                      : undefined,
+                    serviceLabel: item.isServiceRequest
+                      ? versionName(requestTarget(item))
+                      : undefined,
+                    onDelete: () =>
+                      deleteRequests([item.id], url).finally(() =>
+                        revalidateList()
+                      ),
+                    // `canRemove` is about the request the entry holds.
+                    onRemove:
+                      (!item.isServiceRequest ||
+                        hasPermission(Permission.ADMIN)) &&
+                      (item.id === request.id
+                        ? request.canRemove
+                        : labelledServices.some(
+                            (server) => server.id === item.serverId
+                          ))
+                        ? () => deleteMediaFile(item)
+                        : undefined,
+                  }))}
               />
             )}
-          {requestData.status === MediaRequestStatus.PENDING &&
-            hasPermission(Permission.MANAGE_REQUESTS) && (
-              <div className="flex w-full flex-row space-x-2">
-                <span className="min-h-11 w-full">
-                  <Button
-                    className="min-h-11 w-full"
-                    buttonType="success"
-                    onClick={() => modifyRequest('approve')}
-                    disabled={updatingType !== null}
-                  >
-                    {updatingType === 'approve' ? <Spinner /> : <CheckIcon />}
-                    <span>{intl.formatMessage(globalMessages.approve)}</span>
-                  </Button>
-                </span>
-                <span className="min-h-11 w-full">
-                  <Button
-                    className="min-h-11 w-full"
-                    buttonType="danger"
-                    onClick={() => modifyRequest('decline')}
-                    disabled={updatingType !== null}
-                  >
-                    {updatingType === 'decline' ? <Spinner /> : <XMarkIcon />}
-                    <span>{intl.formatMessage(globalMessages.decline)}</span>
-                  </Button>
-                </span>
-              </div>
-            )}
-          {requestData.status === MediaRequestStatus.PENDING &&
+          {pending.length > 0 && hasPermission(Permission.MANAGE_REQUESTS) && (
+            <div className="flex w-full flex-row space-x-2">
+              <span className="min-h-11 w-full">
+                <Button
+                  className="min-h-11 w-full"
+                  buttonType="success"
+                  onClick={() => modifyRequest('approve')}
+                  disabled={updatingType !== null}
+                >
+                  {updatingType === 'approve' ? <Spinner /> : <CheckIcon />}
+                  <span>{intl.formatMessage(globalMessages.approve)}</span>
+                </Button>
+              </span>
+              <span className="min-h-11 w-full">
+                <Button
+                  className="min-h-11 w-full"
+                  buttonType="danger"
+                  onClick={() => modifyRequest('decline')}
+                  disabled={updatingType !== null}
+                >
+                  {updatingType === 'decline' ? <Spinner /> : <XMarkIcon />}
+                  <span>{intl.formatMessage(globalMessages.decline)}</span>
+                </Button>
+              </span>
+            </div>
+          )}
+          {pending.length > 0 &&
             (hasPermission(Permission.MANAGE_REQUESTS) ||
               (requestData.requestedBy.id === user?.id &&
                 (requestData.type === 'tv' ||
@@ -806,11 +773,11 @@ const RequestItem = ({ request, revalidateList }: RequestItemProps) => {
                 </Button>
               </span>
             )}
-          {requestData.status === MediaRequestStatus.PENDING &&
+          {pending.length > 0 &&
             !hasPermission(Permission.MANAGE_REQUESTS) &&
             requestData.requestedBy.id === user?.id && (
               <ConfirmButton
-                onClick={() => deleteRequest()}
+                onClick={withdraw}
                 confirmText={intl.formatMessage(globalMessages.areyousure)}
                 className="min-h-11 w-full"
               >

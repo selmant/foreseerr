@@ -1,3 +1,4 @@
+import type { RequestTarget } from '@shared/interfaces/api/requestInterfaces';
 import type { NotificationAgentKey } from '@shared/lib/settings';
 
 export interface UserSettingsGeneralResponse {
@@ -21,6 +22,11 @@ export interface UserSettingsGeneralResponse {
   autoCompleteSkippedEpisodeThreshold?: number;
   watchAheadEpisodeCount?: number;
   showAdultContent?: boolean;
+  /** Where this user's requests go; null follows the default. */
+  requestTargets?: {
+    movie: RequestTarget[] | null;
+    tv: RequestTarget[] | null;
+  };
 }
 
 export type NotificationAgentTypes = Record<NotificationAgentKey, number>;

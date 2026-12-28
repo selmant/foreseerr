@@ -5,6 +5,16 @@ import type Season from '@shared/entity/Season';
 import type { Watchlist } from '@shared/entity/Watchlist';
 import type { DownloadingItem } from '@shared/lib/downloadtracker';
 
+/** The copy of a title on one labelled Radarr/Sonarr server. */
+export interface MediaServiceStatus {
+  serviceId: number;
+  status: MediaStatus;
+  /** Series only: the status of each season, by TMDB season number. */
+  seasonStatuses?: Record<string, MediaStatus> | null;
+  serviceUrl?: string | null;
+  downloadStatus?: DownloadingItem[] | null;
+}
+
 /** A tracked title as the API returns it (`mediaInfo` on TMDB results). */
 interface Media {
   id: number;
@@ -39,6 +49,8 @@ interface Media {
   hasActiveRequest?: boolean;
   downloadStatus?: DownloadingItem[];
   downloadStatus4k?: DownloadingItem[];
+  /** Left out unless a labelled server knows the title. */
+  serviceStatuses?: MediaServiceStatus[];
   mediaUrl?: string;
   mediaUrl4k?: string;
   iOSPlexUrl?: string;

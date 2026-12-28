@@ -1,9 +1,11 @@
 import PersonCard from '@app/components/PersonCard';
 import Slider from '@app/components/Slider';
 import TitleCard from '@app/components/TitleCard';
+import useRequestTargets from '@app/hooks/useRequestTargets';
 import useSettings from '@app/hooks/useSettings';
 import { useUser } from '@app/hooks/useUser';
 import { ArrowRightCircleIcon } from '@heroicons/react/24/outline';
+import { isAvailable } from '@app/utils/serviceRequestStatus';
 import { MediaStatus } from '@shared/constants/media';
 import { Permission } from '@shared/lib/permissions';
 import type {
@@ -43,6 +45,10 @@ const MediaSlider = ({
 }: MediaSliderProps) => {
   const settings = useSettings();
   const { hasPermission } = useUser();
+  const targets = {
+    movie: useRequestTargets('movie'),
+    tv: useRequestTargets('tv'),
+  };
   const { data, error, setSize, size } = useSWRInfinite<MixedResult>(
     (pageIndex: number, previousPageData: MixedResult | null) => {
       if (previousPageData && pageIndex + 1 > previousPageData.totalPages) {
@@ -68,8 +74,7 @@ const MediaSlider = ({
     titles = titles.filter(
       (i) =>
         !(i.mediaType === 'movie' || i.mediaType === 'tv') ||
-        (i.mediaInfo?.status !== MediaStatus.AVAILABLE &&
-          i.mediaInfo?.status !== MediaStatus.PARTIALLY_AVAILABLE)
+        !isAvailable(i.mediaInfo, targets[i.mediaType])
     );
   }
 
@@ -134,6 +139,7 @@ const MediaSlider = ({
               isAddedToWatchlist={title.mediaInfo?.watchlists?.length ?? 0}
               image={title.posterPath}
               status={title.mediaInfo?.status}
+              serviceStatuses={title.mediaInfo?.serviceStatuses}
               summary={title.overview}
               title={title.title}
               userScore={title.voteAverage}
@@ -151,6 +157,7 @@ const MediaSlider = ({
               isAddedToWatchlist={title.mediaInfo?.watchlists?.length ?? 0}
               image={title.posterPath}
               status={title.mediaInfo?.status}
+              serviceStatuses={title.mediaInfo?.serviceStatuses}
               summary={title.overview}
               title={title.name}
               userScore={title.voteAverage}
