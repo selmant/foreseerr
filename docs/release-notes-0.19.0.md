@@ -18,7 +18,9 @@ See [service settings](./using-seerr/settings/services.md) for Jellyfin file nam
 
 ## Choose a Jellyfin version to play
 
-Foreseerr now distinguishes named versions in a shared Jellyfin library. Set **Version to Play First** to choose your preferred version, or use the player menu to switch versions. You can reach **Player Settings** from the desktop sidebar or the **More** menu.
+Once you give a Radarr or Sonarr server a version name, Jellyfin users can choose a default under **User Settings → General → Version to Play First**. To pick a different version for one movie or episode, use the menu next to **Play**. If you’ve already started watching a version, it takes priority when you resume.
+
+You can now open **Player Settings** from the desktop sidebar or the **More** menu.
 
 ## Fixes and support
 
