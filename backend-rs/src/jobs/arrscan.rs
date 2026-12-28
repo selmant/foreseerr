@@ -209,8 +209,8 @@ struct ArrRun<'s> {
 /// What the servers still pursue, for the resets left to the end of a run.
 #[derive(Debug, Default)]
 struct Pursued {
-    /// (TMDB id, 4K) → the seasons monitored with nothing downloaded (none
-    /// for a movie); unmonitored titles aren't listed.
+    /// (TMDB id, 4K) → seasons still pursued or awaiting Sonarr's listing.
+    /// A monitored movie has an empty set.
     processing: HashMap<(i64, bool), HashSet<i64>>,
     /// Series whose processing failed: (TVDB id, 4K).
     failed: HashSet<(i64, bool)>,
@@ -222,6 +222,25 @@ struct Pursued {
 }
 
 impl Pursued {
+    /// TMDB can know a season before TVDB does. On a monitored series,
+    /// protect existing requests from a reset without marking every
+    /// unlisted season as processing or overriding an explicit unmonitor.
+    fn record_series(
+        &mut self,
+        key: (i64, bool),
+        monitored: bool,
+        seasons: &[ProcessableSeason],
+        listed: &[ProcessableSeason],
+    ) {
+        for season in seasons {
+            let number = season.season_number;
+            if season.processing || (monitored && !listed.iter().any(|s| s.season_number == number))
+            {
+                self.processing.entry(key).or_default().insert(number);
+            }
+        }
+    }
+
     /// Whether a title (or one of its seasons) the scan found abandoned is
     /// abandoned for good: every server of the quality was scanned
     /// (`complete`), none failed on it, and none pursues it.
@@ -541,19 +560,15 @@ impl ArrRun<'_> {
         let (tmdb_id, show) = self.show_of(series, tvdb).await?;
         lock(&self.pursued).tmdb_by_tvdb.insert(tvdb, tmdb_id);
         let four_k = self.server_4k(server);
-        let (seasons, _) = self
+        let (seasons, listed) = self
             .series_seasons(server, series, tvdb, (tmdb_id, show), Slot::quality(four_k))
             .await?;
-        {
-            let mut pursued = lock(&self.pursued);
-            for season in seasons.iter().filter(|s| s.processing) {
-                pursued
-                    .processing
-                    .entry((tmdb_id, four_k))
-                    .or_default()
-                    .insert(season.season_number);
-            }
-        }
+        lock(&self.pursued).record_series(
+            (tmdb_id, four_k),
+            js_truthy(series.get("monitored")),
+            &seasons,
+            &listed,
+        );
         self.scan
             .process_show(
                 tmdb_id,
@@ -1406,6 +1421,51 @@ mod tests {
                 }
             ],
             "aired season 1 is downloaded, season 2 is wanted"
+        );
+    }
+
+    #[test]
+    fn monitored_series_waits_for_sonarr_to_list_requested_seasons() {
+        let requested = BTreeSet::new();
+        let upcoming = sonarr_seasons(&[(1, 0)], &[], false, &requested);
+        let mut waiting = Pursued::default();
+        waiting.record_series((10, false), true, &upcoming, &[]);
+        assert!(
+            !waiting.abandoned(true, 10, false, None),
+            "the series is still monitored"
+        );
+        assert!(
+            !waiting.abandoned(true, 10, false, Some(1)),
+            "Sonarr has not listed season 1 yet"
+        );
+        assert!(
+            waiting.abandoned(true, 10, true, Some(1)),
+            "HD does not protect a 4K request"
+        );
+
+        let mut stopped = Pursued::default();
+        stopped.record_series((10, false), false, &upcoming, &[]);
+        assert!(
+            stopped.abandoned(true, 10, false, None),
+            "the series is no longer monitored"
+        );
+        assert!(
+            stopped.abandoned(true, 10, false, Some(1)),
+            "the season may reset too"
+        );
+
+        let sonarr = [json!({"seasonNumber": 1, "monitored": false})];
+        let seasons = sonarr_seasons(&[(1, 8), (2, 6)], &sonarr, false, &requested);
+        let listed = sonarr_seasons(&[(1, 0)], &sonarr, false, &requested);
+        let mut mixed = Pursued::default();
+        mixed.record_series((10, false), true, &seasons, &listed);
+        assert!(
+            mixed.abandoned(true, 10, false, Some(1)),
+            "Sonarr explicitly unmonitored season 1"
+        );
+        assert!(
+            !mixed.abandoned(true, 10, false, Some(2)),
+            "season 2 is still missing"
         );
     }
 
