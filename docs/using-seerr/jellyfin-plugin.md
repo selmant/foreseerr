@@ -5,8 +5,8 @@ description: Run Foreseerr inside Jellyfin as a third-party plugin with SSO
 
 # Jellyfin sidecar plugin
 
-:::caution Alpha, in active development
-Anything can change between plugin releases: settings, data, URLs, and behavior. There is **no backward compatibility** between plugin versions and no promised upgrade path. If an update misbehaves, uninstall the plugin, delete `plugins/configurations/Foreseerr` in Jellyfin's data folder, and install again. Report plugin problems in the [plugin repository](https://github.com/selmant/jellyfin-plugin-foreseerr/issues).
+:::caution Before updating
+Back up the Foreseerr database and Jellyfin plugin configuration together. If you roll back after a database migration, restore both from that backup. Report plugin problems in the [plugin repository](https://github.com/selmant/jellyfin-plugin-foreseerr/issues).
 :::
 
 This is an **optional third-party** Jellyfin plugin for **Jellyfin 10.11 and newer**, developed in [selmant/jellyfin-plugin-foreseerr](https://github.com/selmant/jellyfin-plugin-foreseerr). It is not in the official Jellyfin catalog. It starts a bundled Foreseerr server on `127.0.0.1`, reverse-proxies it at `/Foreseerr`, and signs the current Jellyfin Web user in without a password.
@@ -32,11 +32,11 @@ Radarr, Sonarr, notifications, and other integrations are configured inside Fore
 4. Open Foreseerr as a Jellyfin administrator first; that account becomes the Foreseerr owner. Configure Radarr/Sonarr there.
 5. Share `https://your-jellyfin/Foreseerr/` with your users, or install File Transformation for a header button.
 
-The plugin version follows the Foreseerr version it bundles (`0.15.0-alpha.1` bundles Foreseerr `v0.15.0`), and each [plugin release](https://github.com/selmant/jellyfin-plugin-foreseerr/releases) names its Foreseerr in the title.
+The plugin version follows the Foreseerr version it bundles (`0.19.0` bundles Foreseerr `v0.19.0`), and each [plugin release](https://github.com/selmant/jellyfin-plugin-foreseerr/releases) names its Foreseerr in the title.
 
 To install manually, extract `foreseerr-jellyfin-10.11.zip` or `foreseerr-jellyfin-12.zip` from a [plugin release](https://github.com/selmant/jellyfin-plugin-foreseerr/releases) into Jellyfin's `plugins/Foreseerr/` folder and restart Jellyfin.
 
-Sidecar config and SQLite live under Jellyfin plugin configuration (`…/plugins/configurations/Foreseerr/foreseerr`). They are kept when the plugin updates, but during the alpha a new version may not read them correctly.
+Sidecar config and SQLite live under Jellyfin plugin configuration (`…/plugins/configurations/Foreseerr/foreseerr`). Plugin updates preserve this folder.
 
 ## Plugin settings
 

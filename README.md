@@ -10,9 +10,9 @@ It keeps Seerr’s request pipeline, media-server integrations (Jellyfin / Plex 
 
 [Documentation](https://selmant.github.io/foreseerr/) · [Join Discord](https://discord.gg/rtdrm3kj9q) · [Report a bug](https://github.com/selmant/foreseerr/issues/new?template=bug.yml)
 
-## Optional Jellyfin sidecar plugin (alpha)
+## Optional Jellyfin sidecar plugin
 
-Foreseerr can also run **inside Jellyfin** as a third-party plugin that supervises the compiled server on localhost and serves it at `/Foreseerr` with SSO. The plugin is developed in [selmant/jellyfin-plugin-foreseerr](https://github.com/selmant/jellyfin-plugin-foreseerr); see the [user guide](docs/using-seerr/jellyfin-plugin.md). This is not an official Jellyfin catalog plugin, and it is in alpha.
+Foreseerr can also run **inside Jellyfin** as a third-party plugin that supervises the compiled server on localhost and serves it at `/Foreseerr` with SSO. The plugin is developed in [selmant/jellyfin-plugin-foreseerr](https://github.com/selmant/jellyfin-plugin-foreseerr); see the [user guide](docs/using-seerr/jellyfin-plugin.md). Install it through the plugin’s own repository in Jellyfin.
 
 ## Optional Desktop App
 

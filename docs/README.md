@@ -17,7 +17,7 @@ same window on a desktop computer, install the optional
 is [Moonfin](https://github.com/Moonfin-Client/Moonfin-Core)'s. Browsers keep
 their normal Jellyfin links. See [Desktop App](using-seerr/native-desktop.md).
 
-Optional: run Foreseerr **inside Jellyfin** with the third-party [sidecar plugin](using-seerr/jellyfin-plugin.md) (alpha).
+Optional: run Foreseerr **inside Jellyfin** with the third-party [sidecar plugin](using-seerr/jellyfin-plugin.md).
 
 ## Features
 
