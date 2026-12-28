@@ -565,6 +565,36 @@ async fn an_unmonitored_dub_is_given_up() -> Result<()> {
 }
 
 #[tokio::test]
+async fn named_series_waits_for_its_first_listing() -> Result<()> {
+    let kit = Kit::new("labelled-first-list").await?;
+    kit.row(3, PROCESSING, Some(r#"{"1":3,"5":3}"#)).await?;
+    kit.request(1, 3, true, APPROVED, &[1]).await?;
+    kit.request(2, 3, true, APPROVED, &[5]).await?;
+    let mut show = series(31, TVDB, &[]);
+    kit.dub.set_titles(vec![show.clone()]);
+    kit.scan_series().await?;
+    assert_eq!(
+        kit.state().await?,
+        (
+            vec![APPROVED, APPROVED],
+            vec![String::from(r#"3:1=3 {"1":3,"2":1,"3":1,"4":1,"5":3}"#)]
+        ),
+        "only requested seasons wait, regardless of TMDB dates"
+    );
+    show.as_object_mut()
+        .ok_or_else(|| anyhow!("series"))?
+        .insert(String::from("monitored"), Value::Bool(false));
+    kit.dub.set_titles(vec![show]);
+    kit.scan_series().await?;
+    assert_eq!(
+        ints(&kit.scratch.db, REQUESTS).await?,
+        [DECLINED, DECLINED],
+        "unmonitoring the series stops waiting even for a future season"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn seasons_arrive_and_are_given_up_one_by_one() -> Result<()> {
     let kit = Kit::new("labelled-seasons").await?;
     let db = &kit.scratch.db;
@@ -1105,6 +1135,7 @@ fn what_is_given_up_and_what_still_waits() {
             ..stored(seasons)
         },
         listed: listed.iter().copied().collect(),
+        awaiting_listing: false,
         unaired: HashSet::from([2]),
     };
     let request = |kind: &str, seasons: &[(i64, i64)]| RequestRow {

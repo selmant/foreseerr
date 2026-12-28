@@ -27,7 +27,7 @@ use super::{Outcome, Ready, Table};
 use crate::clock::Utc;
 use crate::db::{Bind, Db};
 use crate::jobs::syncutil::http_status;
-use crate::serviceslot::Slot;
+use crate::serviceslot::{opted_in, Slot};
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 use crate::sonarrtracks::{file_tracks, messages, missing, rule_for, server_has_rule};
@@ -173,12 +173,19 @@ fn is_import(record: &Value) -> bool {
 
 /// The Foreseerr media a Sonarr series is mapped to on this server:
 /// `(id, tmdbId)`.
-async fn mapped_media(db: &Db, server_id: i64, series_id: i64) -> Result<Option<(i64, i64)>> {
+async fn mapped_media(
+    db: &Db,
+    server_id: i64,
+    series_id: i64,
+    named: bool,
+) -> Result<Option<(i64, i64)>> {
+    let sql = if named {
+        r#"SELECT CAST(m."id" AS BIGINT) AS "id", CAST(m."tmdbId" AS BIGINT) AS "tmdbId" FROM "media" m INNER JOIN "media_service_status" s ON s."mediaId" = m."id" WHERE m."mediaType" = 'tv' AND s."serviceId" = ?1 AND s."externalServiceId" = ?2 ORDER BY m."id" LIMIT 1"#
+    } else {
+        r#"SELECT CAST("id" AS BIGINT) AS "id", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE "mediaType" = 'tv' AND (("serviceId" = ?1 AND "externalServiceId" = ?2) OR ("serviceId4k" = ?1 AND "externalServiceId4k" = ?2)) ORDER BY "id" LIMIT 1"#
+    };
     let rows = db
-        .rows(
-            r#"SELECT CAST("id" AS BIGINT) AS "id", CAST("tmdbId" AS BIGINT) AS "tmdbId" FROM "media" WHERE "mediaType" = 'tv' AND (("serviceId" = ?1 AND "externalServiceId" = ?2) OR ("serviceId4k" = ?1 AND "externalServiceId4k" = ?2)) ORDER BY "id" LIMIT 1"#,
-            &[Bind::Int(server_id), Bind::Int(series_id)],
-        )
+        .rows(sql, &[Bind::Int(server_id), Bind::Int(series_id)])
         .await?;
     Ok(rows.first().and_then(|r| {
         Some((
@@ -308,7 +315,8 @@ async fn check_server(
             continue;
         }
         seen.push(file_id);
-        let Some(media) = mapped_media(&state.db, server_id, series_id).await? else {
+        let Some(media) = mapped_media(&state.db, server_id, series_id, opted_in(server)).await?
+        else {
             continue;
         };
         if recorded(&state.db, server_id, file_id).await? {
@@ -773,8 +781,12 @@ async fn replace_file(
         .filter_map(|e| e.get("tvdbId").and_then(Value::as_i64))
         .filter(|id| *id > 0)
         .collect();
-    if let Err(e) = reopen_watch_ahead(&state.db, record, &tvdb_ids).await {
-        failed.get_or_insert(e);
+    // Named versions only take season requests. Their file replacement
+    // must never reopen the original copy's Watch Ahead episodes.
+    if !opted_in(&server) {
+        if let Err(e) = reopen_watch_ahead(&state.db, record, &tvdb_ids).await {
+            failed.get_or_insert(e);
+        }
     }
     let wanted = ids(&|_| true);
     if !truthy(server.get("preventSearch")) && !wanted.is_empty() {
@@ -985,9 +997,18 @@ mod tests {
 
     #[tokio::test]
     async fn flags_then_replaces_a_dub_without_subtitles() -> Result<()> {
-        use crate::dbtx::scratch;
+        check_dub(false).await?;
+        check_dub(true).await
+    }
 
-        let scratch = scratch::sqlite("trackcheck").await?;
+    async fn check_dub(named: bool) -> Result<()> {
+        use crate::dbtx::scratch;
+        let scratch = scratch::sqlite(if named {
+            "trackcheck-named"
+        } else {
+            "trackcheck"
+        })
+        .await?;
         let db = &scratch.db;
         scratch::run(
             db,
@@ -999,10 +1020,17 @@ mod tests {
             ],
         )
         .await?;
+        if named {
+            scratch::run(db, &[
+                r#"UPDATE "media" SET "serviceId" = 0 WHERE "id" = 1"#,
+                r#"INSERT INTO "media_service_status" ("mediaId","serviceId","externalServiceId","status") VALUES (1,1,7,5)"#,
+            ]).await?;
+        }
         let (port, writes) = fake_sonarr(Failing::default()).await?;
         let server = json!({
             "id": 1, "name": "Sonarr", "hostname": "127.0.0.1", "port": port, "apiKey": "k",
             "useSsl": false, "baseUrl": "", "syncEnabled": true, "is4k": false,
+            "buttonLabel": named.then_some("Dub"),
             "animeRequiredAudioLanguages": ["jpn"], "animeRequiredSubtitleLanguages": ["eng"]
         });
         let dir = std::env::temp_dir().join(format!(
@@ -1088,7 +1116,11 @@ mod tests {
             .iter()
             .map(|r| r.get("status").and_then(Value::as_i64))
             .collect();
-        assert_eq!(statuses, vec![Some(2), Some(5)], "episode 101 waits again");
+        assert_eq!(
+            statuses,
+            vec![Some(if named { 5 } else { 2 }), Some(5)],
+            "only replacement of the original reopens episode 101"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

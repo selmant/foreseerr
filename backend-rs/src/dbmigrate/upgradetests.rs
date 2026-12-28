@@ -539,9 +539,11 @@ async fn check_requested_copies(db: &Db, source: &str, media_id: i64) -> Result<
         "{source}: only the original is there"
     );
 
-    let highest = |labelled| serviceslot::highest_used_id(db, "movie", labelled);
-    assert_eq!(highest(true).await?, 5, "{source}: any server's id");
-    assert_eq!(highest(false).await?, 2, "{source}: a labelled server's id");
+    assert_eq!(
+        serviceslot::highest_used_id(db, "movie").await?,
+        5,
+        "{source}: any server's id"
+    );
     serviceslot::retire(db, "movie", 1).await?;
     let mut statuses = Vec::new();
     for id in ids {
