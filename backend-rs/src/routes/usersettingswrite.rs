@@ -13,9 +13,11 @@ use super::userwrite::{
     int, load_user, may_modify, own_or_admin, text, Kind, ADMIN, MANAGE_USERS, USER_TYPE_PLEX,
 };
 use super::{Outcome, Ready, Table};
+use crate::auth::CurrentUser;
 use crate::db::{Bind, Db, UserRecord, UserSettingsRecord};
 use crate::dbtx::{self, Exec};
 use crate::jobs::syncutil::Tx;
+use crate::requesttargets;
 use crate::typeorm::{self, Changes};
 
 type Native<'a> = Pin<Box<dyn Future<Output = Outcome> + Send + 'a>>;
@@ -190,6 +192,27 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             SKIPPED_THRESHOLD
         ));
         let watch_ahead = try_forward!(ranged(body, "watchAheadEpisodeCount", WATCH_AHEAD));
+        // The two target lists share one column. Serialize the read, merge
+        // and save with other target edits and server retirement.
+        let targets_guard = if body.contains_key("requestTargets") {
+            Some(super::requestcreate::REQUEST_LOCK.lock().await)
+        } else {
+            None
+        };
+        let latest;
+        let ctx = if targets_guard.is_some() {
+            let settings = match ctx.state.settings.current().await {
+                Ok(settings) => settings,
+                Err(err) => return Outcome::forward(format!("reading servers: {err:#}")),
+            };
+            latest = Ready {
+                settings,
+                ..ctx.clone()
+            };
+            &latest
+        } else {
+            ctx
+        };
         let (user, settings) = match try_forward!(load_user(ctx, id).await) {
             Ok(loaded) => loaded,
             Err(outcome) => return outcome,
@@ -200,6 +223,10 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         if !has_permission(user.permissions, MANAGE_USERS) && viewer.id != user.id {
             try_forward!(check_fields(body, &QUOTA_FIELDS));
         }
+        let request_targets = match request_targets(ctx, body, &user, viewer) {
+            Ok(targets) => targets,
+            Err(answer) => return *answer,
+        };
         let old_email = user.email.as_deref().unwrap_or("").to_lowercase();
         let email = if user.user_type == USER_TYPE_PLEX {
             old_email.clone()
@@ -228,7 +255,13 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             // The column is NOT NULL; the save fails.
             return ctx.error(500, "locale must not be null.");
         }
-        let user_changes = main_user_changes(body, &user, viewer.id, &email);
+        let mut user_changes = main_user_changes(body, &user, viewer.id, &email);
+        let stored_targets = text(user.request_targets.as_ref());
+        user_changes.assign(
+            "requestTargets",
+            Some(&text(request_targets.as_ref())),
+            &stored_targets,
+        );
         let settings_out = if let Some(s) = settings.as_ref() {
             let changes = main_settings_changes(body, s, threshold, watch_ahead);
             let written = changes.any() || typeorm::settings_change_by_itself(s);
@@ -268,8 +301,39 @@ fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
         );
         out.extend(settings_out);
         out.insert(String::from("email"), Value::from(email));
+        // As the GET: only for those who may change it.
+        if viewer.has_permission(MANAGE_USERS) {
+            if let Some(targets) =
+                requesttargets::own_json(&ctx.settings, request_targets.as_deref())
+            {
+                out.insert(String::from("requestTargets"), targets);
+            }
+        }
+        drop(targets_guard);
         ctx.json(&Value::Object(out))
     })
+}
+
+/// The `requestTargets` to store: the stored ones with what the body
+/// changes. Where requests go is a user manager's to decide, not the user's.
+fn request_targets(
+    ctx: &Ready<'_>,
+    body: &Map<String, Value>,
+    user: &UserRecord,
+    viewer: &CurrentUser,
+) -> Result<Option<String>, Box<Outcome>> {
+    let stored = user.request_targets.as_deref();
+    let Some(sent) = body.get("requestTargets") else {
+        return Ok(stored.map(str::to_owned));
+    };
+    if !viewer.has_permission(MANAGE_USERS) {
+        return Err(Box::new(ctx.error(
+            403,
+            "You do not have permission to change where requests go.",
+        )));
+    }
+    requesttargets::updated(&ctx.settings, stored, sent)
+        .map_err(|why| Box::new(ctx.error(400, &why)))
 }
 
 /// The user columns `/settings/main` assigns, as changes.
@@ -1039,6 +1103,144 @@ mod tests {
             Some(&json!("after")),
             "saved together"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_user_manager_decides_where_requests_go() -> anyhow::Result<()> {
+        use crate::routes::testkit::Kit;
+        let scratch = scratch::sqlite("usersettings-targets").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[r#"INSERT INTO "user" ("id", "email", "username", "avatar", "permissions") VALUES
+                (1, 'owner@example.test', 'owner', '', 2), (2, 'manager@example.test', 'manager', '', 8), (3, 'user@example.test', 'user', '', 32)"#],
+        )
+        .await?;
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}]);
+        let labelled = Kit::new(
+            "usersettings-targets",
+            db.clone(),
+            json!({"radarr": servers, "main": {"defaultRequestTargets": {"movie": [1], "tv": ["standard"]}}}),
+        )?;
+        labelled
+            .state
+            .settings
+            .update(|doc| *doc = labelled.settings.data().clone())
+            .await?;
+        let uri = "/api/v1/user/3/settings/main";
+        let save = |kit, viewer, body: Value| {
+            let kit: &Kit = kit;
+            kit.call(main, (Method::POST, uri), Some(viewer), Some(body))
+        };
+        let read = |kit, viewer| {
+            let kit: &Kit = kit;
+            let get = (Method::GET, uri);
+            kit.call(super::super::usersettings::main, get, Some(viewer), None)
+        };
+        let me = |kit| {
+            let kit: &Kit = kit;
+            let get = (Method::GET, "/api/v1/auth/me");
+            kit.call(super::super::auth_me_native, get, Some((3, 32)), None)
+        };
+        let key = |answer: &(u16, Value), key: &str| answer.1.get(key).cloned();
+        let (user, manager) = ((3, 32), (2, 8));
+        let sent = |targets: Value| json!({"username": "new", "requestTargets": targets});
+
+        let default = Some(json!({"movie": null, "tv": null}));
+        let seen = read(&labelled, manager).await?;
+        assert_eq!(key(&seen, "requestTargets"), default, "the default");
+        assert_eq!(
+            key(&me(&labelled).await?, "effectiveRequestTargets"),
+            Some(json!({"movie": [1], "tv": ["standard"]})),
+            "which is in effect"
+        );
+
+        let refused = save(&labelled, user, sent(json!({"movie": ["standard"]}))).await?;
+        assert_eq!(refused.0, 403, "not the user's own: {}", refused.1);
+        for bad in [
+            json!({"movie": []}),
+            json!({"movie": [2]}),
+            json!({"tv": [1]}),
+        ] {
+            let refused = save(&labelled, manager, sent(bad.clone())).await?;
+            assert_eq!(refused.0, 400, "{bad}: {}", refused.1);
+        }
+        let names = r#"SELECT "username" FROM "user" WHERE "id" = 3"#;
+        let name = db.rows(names, &[]).await?;
+        assert_eq!(
+            name.first().and_then(|r| r.get("username")),
+            Some(&json!("user")),
+            "a refused save changes nothing"
+        );
+
+        let both = json!({"movie": ["standard", 1], "tv": null});
+        let saved = save(&labelled, manager, sent(both.clone())).await?;
+        assert_eq!(saved.0, 200, "{}", saved.1);
+        assert_eq!(key(&saved, "requestTargets"), Some(both.clone()), "saved");
+        let seen = read(&labelled, manager).await?;
+        assert_eq!(key(&seen, "requestTargets"), Some(both.clone()), "and read");
+        assert_eq!(
+            key(&me(&labelled).await?, "effectiveRequestTargets"),
+            Some(json!({"movie": ["standard", 1], "tv": ["standard"]})),
+            "in effect"
+        );
+        // The user's own save leaves them alone, also when it sends all that
+        // was read.
+        let own = read(&labelled, user).await?;
+        assert_eq!(key(&own, "requestTargets"), None, "not theirs to see");
+        let mut whole = own.1;
+        crate::settings::merge(&mut whole, json!({"username": "newer", "locale": "de"}));
+        let own = save(&labelled, user, whole).await?;
+        assert_eq!(own.0, 200, "what was read can be sent: {}", own.1);
+        assert_eq!(key(&own, "requestTargets"), None, "nor in the answer");
+        let seen = read(&labelled, manager).await?;
+        assert_eq!(key(&seen, "requestTargets"), Some(both), "kept");
+
+        let clear = json!({"movie": null, "tv": null});
+        let saved = save(&labelled, manager, sent(clear)).await?;
+        assert_eq!(key(&saved, "requestTargets"), default, "the default again");
+        let stored = r#"SELECT COUNT(*) FROM "user" WHERE "requestTargets" IS NOT NULL"#;
+        assert_eq!(scratch::ints(db, stored).await?, [0], "nothing is stored");
+
+        let (movie, tv) = tokio::join!(
+            save(&labelled, manager, sent(json!({"movie":[1]}))),
+            save(&labelled, manager, sent(json!({"tv":["standard"]})))
+        );
+        assert_eq!((movie?.0, tv?.0), (200, 200));
+        assert_eq!(
+            key(&read(&labelled, manager).await?, "requestTargets"),
+            Some(json!({"movie":[1],"tv":["standard"]}))
+        );
+        labelled
+            .state
+            .settings
+            .update(|doc| crate::settings::merge(doc, json!({"radarr":[]})))
+            .await?;
+        assert_eq!(
+            save(&labelled, manager, sent(json!({"movie":[1]})))
+                .await?
+                .0,
+            400,
+            "cannot restore a retired server"
+        );
+        save(&labelled, manager, sent(json!({"movie":null,"tv":null}))).await?;
+
+        // Without a labelled server nothing about it is answered.
+        let plain = Kit::new(
+            "usersettings-plain",
+            db.clone(),
+            json!({"radarr": [{"id": 0}]}),
+        )?;
+        for answer in [
+            read(&plain, user).await?,
+            save(&plain, user, json!({"username": "user"})).await?,
+            me(&plain).await?,
+        ] {
+            assert_eq!(answer.0, 200, "{}", answer.1);
+            assert_eq!(key(&answer, "requestTargets"), None, "no targets");
+            assert_eq!(key(&answer, "effectiveRequestTargets"), None, "none");
+        }
         Ok(())
     }
 }

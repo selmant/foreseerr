@@ -9,6 +9,7 @@
 //! so a title the model made up never reaches the results.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
 use serde_json::{Map, Value};
@@ -19,6 +20,8 @@ use crate::ai::clip;
 use crate::concurrency::map_with_concurrency;
 use crate::jellyfin::{join_all, Job};
 use crate::mappinglayer::{discover::tmdb_for_anilist, Ctx as MapCtx, MediaType};
+use crate::requesttargets;
+use crate::serviceslot::Slot;
 use crate::settings::Settings;
 use crate::state::AppState;
 use std::time::Duration;
@@ -761,22 +764,40 @@ async fn library_keys(state: &AppState, wanted_too: bool) -> anyhow::Result<Hash
 /// available or requested ones when the admin hides those. A library-only
 /// request asked for the available ones.
 ///
+/// As on the pages that list the picks, the copy that counts for `user_id`
+/// is the first their requests go to, and requests for a labelled server's
+/// copy hide nothing.
+///
 /// # Errors
 ///
 /// Fails on database errors.
 pub async fn hidden_keys(
     state: &AppState,
     settings: &Settings,
+    user_id: i64,
     availability: Option<&str>,
 ) -> anyhow::Result<HashSet<Key>> {
     let on = |pointer: &str| crate::settings::public::truthy(settings.get(pointer));
     let mut hidden = String::from(r#""status" = 6"#);
     if on("/main/hideAvailable") && availability != Some("library") {
-        hidden.push_str(r#" OR "status" IN (4, 5) OR "status4k" IN (4, 5)"#);
+        let targets = state.db.user_record(user_id).await?;
+        let targets = targets.and_then(|(user, _)| user.request_targets);
+        for kind in requesttargets::MEDIA_TYPES {
+            let there = match requesttargets::effective(settings, targets.as_deref(), kind).first()
+            {
+                Some(Slot::Service(id)) => format!(
+                    r#""id" IN (SELECT s."mediaId" FROM "media_service_status" s WHERE s."serviceId" = {id} AND s."status" IN (4, 5))"#
+                ),
+                Some(Slot::Standard | Slot::Uhd) | None => {
+                    String::from(r#"("status" IN (4, 5) OR "status4k" IN (4, 5))"#)
+                }
+            };
+            write!(hidden, r#" OR ("mediaType" = '{kind}' AND {there})"#)?;
+        }
     }
     if on("/main/hideRequested") {
         hidden.push_str(
-            r#" OR "id" IN (SELECT r."mediaId" FROM "media_request" r WHERE r."status" IN (1, 2))"#,
+            r#" OR "id" IN (SELECT r."mediaId" FROM "media_request" r WHERE r."status" IN (1, 2) AND r."isServiceRequest" = false)"#,
         );
     }
     media_keys(state, &hidden).await
@@ -1257,12 +1278,41 @@ mod tests {
             (on, Some("library"), vec![("movie", 1), ("movie", 4)]),
         ] {
             let settings = Settings::from_file_value(json!({"main": main}), None)?;
-            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, availability)
+            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, 1, availability)
                 .await?
                 .into_iter()
                 .collect();
             hidden.sort_unstable();
             assert_eq!(hidden, expected, "{availability:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hides_by_the_copy_that_counts_for_the_user() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("ai-hidden-copies").await?;
+        let db = &scratch.db;
+        // User 1 follows the default, user 2 asks for the dub of movies.
+        db.execute(r#"INSERT INTO "user" ("id", "email", "permissions", "userType", "avatar", "requestTargets") VALUES (1, 'a@example.test', 0, 1, '', NULL), (2, 'b@example.test', 0, 1, '', '{"movie":[1],"tv":null}')"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "status4k") VALUES (1, 'movie', 1, 5, 1), (2, 'movie', 2, 1, 1), (3, 'tv', 3, 5, 1), (4, 'movie', 4, 1, 1), (5, 'movie', 5, 6, 1)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 1, 3), (2, 1, 5), (4, 2, 5)"#, &[]).await?;
+        db.execute(r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 1, 2, true, 1)"#, &[]).await?;
+        let state = AppState::for_tests(db.clone(), &std::env::temp_dir())?;
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}, {"id": 2, "buttonLabel": "Kids"}]);
+        for (user, available, requested, expected) in [
+            (1, true, false, vec![("movie", 1), ("movie", 5), ("tv", 3)]),
+            (2, true, false, vec![("movie", 2), ("movie", 5), ("tv", 3)]),
+            (2, false, true, vec![("movie", 5)]),
+        ] {
+            let main = json!({"hideAvailable": available, "hideRequested": requested});
+            let settings =
+                Settings::from_file_value(json!({"main": main, "radarr": servers}), None)?;
+            let mut hidden: Vec<Key> = hidden_keys(&state, &settings, user, None)
+                .await?
+                .into_iter()
+                .collect();
+            hidden.sort_unstable();
+            assert_eq!(hidden, expected, "user {user}, {available}, {requested}");
         }
         Ok(())
     }

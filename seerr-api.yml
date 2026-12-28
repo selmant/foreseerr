@@ -362,6 +362,19 @@ components:
           type: number
           example: 5
           readOnly: true
+        effectiveRequestTargets:
+          type: object
+          readOnly: true
+          description: Where the user's requests go. Only in `/auth/me`, while a server with a `buttonLabel` exists.
+          properties:
+            movie:
+              type: array
+              items:
+                $ref: '#/components/schemas/RequestTarget'
+            tv:
+              type: array
+              items:
+                $ref: '#/components/schemas/RequestTarget'
       required:
         - id
         - email
@@ -462,6 +475,29 @@ components:
           maximum: 50
           description: 'Default number of unwatched episodes to keep requested when using Watch ahead. Defaults to 10 when unset.'
           example: 10
+        requestTargets:
+          type: object
+          description: |
+            Where the user's requests go; null follows `defaultRequestTargets`.
+            Only users with `MANAGE_USERS` may send it. A type that is left out
+            keeps its value. Returned to them alone, while a server with a
+            `buttonLabel` exists or when a choice is stored.
+          properties:
+            movie:
+              type: array
+              nullable: true
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/RequestTarget'
+            tv:
+              type: array
+              nullable: true
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/RequestTarget'
+          example:
+            movie: ['standard', 1]
+            tv: null
         showAdultContent:
           type: boolean
           nullable: true
@@ -530,6 +566,31 @@ components:
           type: string
         traktRatingLte:
           type: string
+    RequestTarget:
+      description: |
+        The version of a title a request asks for: `standard`, or the ID of a
+        server with a `buttonLabel` (Radarr for movies, Sonarr for series).
+      oneOf:
+        - type: string
+          enum: [standard]
+        - type: integer
+          minimum: 0
+    RequestTargets:
+      type: object
+      properties:
+        movie:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/RequestTarget'
+        tv:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/RequestTarget'
+      example:
+        movie: ['standard', 1]
+        tv: ['standard']
     MainSettings:
       type: object
       properties:
@@ -585,6 +646,13 @@ components:
           maximum: 90
           example: 7
           description: Delete cached images that have not been requested for this many days.
+        defaultRequestTargets:
+          allOf:
+            - $ref: '#/components/schemas/RequestTargets'
+          description: |
+            Where the requests of users without `requestTargets` go; without it
+            they are for the standard version. A type that is left out keeps its
+            value.
     NetworkSettings:
       type: object
       properties:
@@ -1835,6 +1903,19 @@ components:
         isDefault:
           type: boolean
           example: false
+        buttonLabel:
+          type: string
+          nullable: true
+          example: 'Dub'
+          description: |
+            Names the version of titles this server keeps, such as a dub, with
+            a status and removal of its own. Which users' requests go there is
+            set by `requestTargets` and `defaultRequestTargets`. It can only be
+            set when the server is created; later it can be renamed but not
+            removed,
+            and leaving it out keeps it. Such a server needs `syncEnabled`,
+            can be neither a default nor a 4K server, and cannot share its
+            instance (address or `apiKey`) with another entry.
         externalUrl:
           type: string
           example: http://radarr.example.com
@@ -1959,6 +2040,19 @@ components:
         isDefault:
           type: boolean
           example: false
+        buttonLabel:
+          type: string
+          nullable: true
+          example: 'Dub'
+          description: |
+            Names the version of titles this server keeps, such as a dub, with
+            a status and removal of its own. Which users' requests go there is
+            set by `requestTargets` and `defaultRequestTargets`. It can only be
+            set when the server is created; later it can be renamed but not
+            removed,
+            and leaving it out keeps it. Such a server needs `syncEnabled`,
+            can be neither a default nor a 4K server, and cannot share its
+            instance (address or `apiKey`) with another entry.
         externalUrl:
           type: string
           example: http://radarr.example.com
@@ -2751,6 +2845,13 @@ components:
         is4k:
           type: boolean
           example: false
+        isServiceRequest:
+          type: boolean
+          description: Only present, and true, when the request is for the copy on the server `serverId`, which has a `buttonLabel`.
+        requestGroup:
+          type: string
+          readOnly: true
+          description: Only present on requests that were made together, one per version of the title, which share it.
         serverId:
           type: number
         profileId:
@@ -2796,6 +2897,44 @@ components:
         tvQuotaUnits:
           type: number
           readOnly: true
+        versions:
+          type: array
+          description: |
+            Only in lists of requests, on one with a `requestGroup`: every
+            request of the group, which this one entry stands for.
+          items:
+            type: object
+            properties:
+              requestId:
+                type: number
+                example: 123
+              serviceId:
+                type: number
+                nullable: true
+                description: The server the version is on; null for the standard version.
+              status:
+                type: number
+                description: Status of that request.
+              mediaStatus:
+                type: number
+                description: Availability of that version.
+              seasons:
+                type: array
+                description: The seasons that version was asked for; only for a series.
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: number
+                    seasonNumber:
+                      type: number
+                    status:
+                      type: number
+                      description: Status of that season's request.
+                    createdAt:
+                      type: string
+                    updatedAt:
+                      type: string
       required:
         - id
         - status
@@ -2816,6 +2955,16 @@ components:
           type: number
           example: 0
           description: Availability of the media. 1 = `UNKNOWN`, 2 = `PENDING`, 3 = `PROCESSING`, 4 = `PARTIALLY_AVAILABLE`, 5 = `AVAILABLE`, 6 = `DELETED`
+        serviceStatuses:
+          type: array
+          readOnly: true
+          description: |
+            The title's copies on servers with a `buttonLabel`. Left out when
+            there are none; `status` never includes them. Lists of titles come
+            without `requests`, so there a copy that is only asked for is
+            listed as pending.
+          items:
+            $ref: '#/components/schemas/MediaServiceStatus'
         requests:
           type: array
           readOnly: true
@@ -2829,6 +2978,36 @@ components:
           type: string
           example: '2020-09-12T10:00:27.000Z'
           readOnly: true
+    MediaServiceStatus:
+      type: object
+      properties:
+        serviceId:
+          type: number
+          example: 1
+          description: The ID of the Radarr (movies) or Sonarr (series) server.
+        status:
+          type: number
+          example: 5
+          description: Availability of this copy, with the values of `MediaInfo.status`; 7 = `DELETED`
+        seasonStatuses:
+          type: object
+          nullable: true
+          description: Series only. The status of each season, by TMDB season number.
+          additionalProperties:
+            type: number
+          example:
+            '1': 5
+            '2': 3
+        serviceUrl:
+          type: string
+          description: The title's page on that server.
+        downloadStatus:
+          type: array
+          items:
+            type: object
+      required:
+        - serviceId
+        - status
     Cast:
       type: object
       properties:
@@ -11505,6 +11684,8 @@ paths:
         Returns all requests if the user has the `ADMIN` or `MANAGE_REQUESTS` permissions. Otherwise, only the logged-in user's requests are returned.
 
         If the `requestedBy` parameter is specified, only requests from that particular user ID will be returned.
+
+        Requests that were made together, one per version of the title, are one entry: the first one that matches the filter, with all of them in `versions`.
       tags:
         - request
       parameters:
@@ -11583,6 +11764,8 @@ paths:
         Creates a new request with the provided media ID and type. The `REQUEST` permission is required.
 
         If the user has the `ADMIN` or `AUTO_APPROVE` permissions, their request will be auomatically approved.
+
+        When no valid server override applies and `is4k` is false or omitted, one request is made for each of the user's request targets that still needs the title, all of them or none. The response is the standard version's request when there is one, else the first; `requestGroup` is set when there are several. Episode selections are for the standard version alone.
       tags:
         - request
       requestBody:
@@ -11659,8 +11842,17 @@ paths:
                 is4k:
                   type: boolean
                   example: false
+                isServiceRequest:
+                  type: boolean
+                  example: false
+                  description: |
+                    Request the copy on the server `serverId`, which must have
+                    a `buttonLabel`. `is4k` is ignored, and `episodeSelection`
+                    is refused: series are requested by whole seasons. Ignored
+                    without the `REQUEST_ADVANCED` permission.
                 serverId:
                   type: number
+                  description: The server to use instead of the user's request targets. Ignored without the `REQUEST_ADVANCED` permission. Without `isServiceRequest` it cannot be a server with a `buttonLabel`.
                 profileId:
                   type: number
                 rootFolder:
@@ -11700,7 +11892,7 @@ paths:
     get:
       summary: Gets request counts
       description: |
-        Returns the number of requests by status including pending, approved, available, and completed requests.
+        Returns the number of requests by status including pending, approved, available, and completed requests. Requests that were made together count once.
       tags:
         - request
       responses:
@@ -11752,7 +11944,10 @@ paths:
                 $ref: '#/components/schemas/MediaRequest'
     put:
       summary: Update MediaRequest
-      description: Updates a pending media request and returns the request in a JSON object. Requires the `MANAGE_REQUESTS` permission.
+      description: |
+        Updates a pending media request and returns the request in a JSON object. Requires the `MANAGE_REQUESTS` permission.
+
+        `seasons` and `userId` apply to every pending request with the same `requestGroup` and requester: each gets the seasons its own version still needs, and one that needs none of them is deleted. When that would be the given request, the answer is 202 and nothing changes. The other options are for the given request alone, and `episodeSelection` is refused for a group.
       tags:
         - request
       parameters:
@@ -11874,9 +12069,17 @@ paths:
           example: '1'
           schema:
             type: string
+        - in: query
+          name: pendingGroup
+          description: Withdraw all pending versions together. The selected request must still be pending. Non-managers must own every pending member.
+          schema:
+            type: boolean
+            default: false
       responses:
         '204':
-          description: Succesfully removed request
+          description: Successfully removed request
+        '409':
+          description: The selected request is no longer pending
   /request/{requestId}/retry:
     post:
       summary: Retry failed request
@@ -11908,6 +12111,8 @@ paths:
       summary: Update a request's status
       description: |
         Updates a request's status to approved or declined. Also returns the request in a JSON object.
+
+        It applies to every pending request with the same `requestGroup`, also when the given one is no longer pending itself.
 
         Requires the `MANAGE_REQUESTS` permission or `ADMIN`.
       tags:
@@ -13256,9 +13461,30 @@ paths:
           example: false
           schema:
             type: boolean
+        - in: query
+          name: serviceId
+          description: |
+            Remove the copy on this Radarr/Sonarr server instead, which must
+            have a `buttonLabel`; `is4k` is then ignored. Only the files that
+            server lists for the title are deleted, never its folder. The
+            other copies and the title's own status stay as they are.
+          required: false
+          example: 1
+          schema:
+            type: integer
+            minimum: 0
       responses:
         '204':
           description: Successfully removed media item
+        '409':
+          description: |
+            Nothing was deleted: no matching server is configured, or another
+            server manages one of the files too (the same name and size), or a
+            server that has to be asked about that can't be reached. Without
+            `serviceId` this looks at the servers with a `buttonLabel` alone,
+            and also refuses while one keeps the title in the same folder.
+            Whenever a named server is configured, deletion preserves the
+            folder even if that server does not currently list the title.
   /servarr/interventions:
     get:
       x-foreseerr: true

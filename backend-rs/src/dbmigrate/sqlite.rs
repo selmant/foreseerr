@@ -1387,6 +1387,24 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX \"IDX_7157aad07c73f6a6ae3bbd5ef5\" ON \"media\" (\"tmdbId\") ",
         ],
     },
+    Migration {
+        timestamp: 1_798_300_000_000,
+        name: "AddPerServiceRequests1798300000000",
+        queries: &[
+            "ALTER TABLE \"media_request\" ADD \"isServiceRequest\" boolean NOT NULL DEFAULT (0)",
+            "CREATE TABLE \"media_service_status\" (\"id\" integer PRIMARY KEY AUTOINCREMENT NOT NULL, \"serviceId\" integer NOT NULL, \"status\" integer NOT NULL DEFAULT (1), \"externalServiceId\" integer, \"externalServiceSlug\" varchar, \"seasonStatuses\" text, \"createdAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"updatedAt\" datetime NOT NULL DEFAULT (CURRENT_TIMESTAMP), \"mediaId\" integer NOT NULL, CONSTRAINT \"FK_media_service_status_media\" FOREIGN KEY (\"mediaId\") REFERENCES \"media\" (\"id\") ON DELETE CASCADE)",
+            "CREATE UNIQUE INDEX \"UQ_media_service_status\" ON \"media_service_status\" (\"mediaId\", \"serviceId\")",
+        ],
+    },
+    Migration {
+        timestamp: 1_798_400_000_000,
+        name: "AddRequestTargets1798400000000",
+        queries: &[
+            "ALTER TABLE \"user\" ADD \"requestTargets\" text",
+            "ALTER TABLE \"media_request\" ADD \"requestGroup\" varchar",
+            "CREATE INDEX \"IDX_media_request_requestGroup\" ON \"media_request\" (\"requestGroup\")",
+        ],
+    },
 ];
 
 /// `SeerrMigration1759769291608` from `server/lib/overseerrMerge.ts`,

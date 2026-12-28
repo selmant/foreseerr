@@ -20,7 +20,12 @@ const TTL: &str = "2419200";
 const RECORD_SIZE: u32 = 4096;
 
 /// The JSON the service worker gets.
-fn push_payload(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>) -> Value {
+pub(crate) fn push_payload(
+    env: &Env,
+    kind: Kind,
+    payload: &Payload,
+    locale: Option<&str>,
+) -> Value {
     let intl = env.intl(locale);
     let msg = |key: &str, args: &[(&str, Option<&str>)]| {
         intl.format_strict(&format!("notifications.agents.webpush.{key}"), args)
@@ -39,10 +44,15 @@ fn push_payload(env: &Env, kind: Kind, payload: &Payload, locale: Option<&str>) 
             common("series", &[])
         }
     });
-    let quality = if payload.request.as_ref().is_some_and(|r| r.is4k) {
-        "4K "
-    } else {
-        ""
+    // The copies with a name are named where 4K stands.
+    let request = payload.request.as_ref();
+    let label = request
+        .and_then(|r| r.version.as_ref())
+        .map(|label| format!("{label} "));
+    let quality = match &label {
+        Some(label) => label.as_str(),
+        None if request.is_some_and(|r| r.is4k) => "4K ",
+        None => "",
     };
     let issue_type = payload.issue.as_ref().map(|i| {
         if i.issue_type == 4 {
@@ -211,7 +221,8 @@ pub async fn send(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
         .map(|(u, _)| u.email.unwrap_or_default().to_lowercase());
     let pending = db
         .scalar(
-            r#"SELECT COUNT(*) FROM "media_request" WHERE "status" = 1"#,
+            // One press of the button counts once.
+            r#"SELECT COUNT(DISTINCT COALESCE(r."requestGroup", CAST(r."id" AS TEXT))) FROM "media_request" r WHERE r."status" = 1"#,
             &[],
         )
         .await?;

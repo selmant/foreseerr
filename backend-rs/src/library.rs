@@ -369,7 +369,7 @@ impl Lib<'_> {
     /// `buildForgottenRequestsShelf(userId, limit)`.
     async fn forgotten_requests(&self, limit: usize) -> Result<Vec<JsObj>, String> {
         let sql = format!(
-            r#"SELECT r."is4k" AS "is4k", {MEDIA_COLUMNS} FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" WHERE r."requestedById" = ?1 AND r."status" IN (2, 5) AND m."status" IN (5, 4) AND (m."jellyfinMediaId" IS NOT NULL OR m."jellyfinMediaId4k" IS NOT NULL) ORDER BY r."updatedAt" DESC, r."id" ASC LIMIT {}"#,
+            r#"SELECT r."is4k" AS "is4k", {MEDIA_COLUMNS} FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" WHERE r."requestedById" = ?1 AND r."isServiceRequest" = false AND r."status" IN (2, 5) AND m."status" IN (5, 4) AND (m."jellyfinMediaId" IS NOT NULL OR m."jellyfinMediaId4k" IS NOT NULL) ORDER BY r."updatedAt" DESC, r."id" ASC LIMIT {}"#,
             limit * 2
         );
         let rows = self
@@ -1279,5 +1279,51 @@ mod tests {
             r#"{"jellyfinItemId":"x","mediaType":"movie","title":"T","watched":false,"playUrl":"u","mediaId":3}"#,
             "toInspectorResponse order"
         );
+    }
+
+    #[tokio::test]
+    async fn service_requests_stay_off_the_forgotten_shelf() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("library-service").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "jellyfinMediaId") VALUES (1, 'movie', 101, 5, 'a'), (2, 'movie', 102, 5, 'b'), (3, 'movie', 103, 1, NULL)"#,
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 1, 1, false, 0), (2, 'movie', 2, 1, true, 1), (1, 'movie', 3, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        let dir = std::env::temp_dir().join(format!(
+            "foreseerr-library-service-{}-{}",
+            std::process::id(),
+            crate::clock::now_millis()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("settings.json"), "{}")?;
+        let settings = Settings::from_file_value(json!({}), None)?;
+        let lib = Lib {
+            state: &AppState::for_tests(db.clone(), &dir)?,
+            settings: &settings,
+            user_id: 1,
+        };
+        let shelf = lib
+            .forgotten_requests(10)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            shelf.len(),
+            1,
+            "movie 1; the dub of movie 2 isn't this file"
+        );
+        assert_eq!(
+            db.media_with_active_requests(&[1, 2, 3]).await?,
+            [1],
+            "nor do service requests hide a title from Discover"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

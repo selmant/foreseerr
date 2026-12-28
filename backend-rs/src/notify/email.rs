@@ -75,6 +75,7 @@ fn build(env: &Env, kind: Kind, payload: &Payload, user: &Person) -> Option<Rend
             | Kind::NewSeason
             | Kind::ReleaseDateChanged => String::new(),
         };
+        let body = labelled_body(body, request.version.as_deref());
         let action_url = payload.watch_url.clone().or_else(|| {
             (!application_url.is_empty()).then(|| {
                 let m = payload.media.as_ref();
@@ -184,6 +185,18 @@ fn build(env: &Env, kind: Kind, payload: &Payload, user: &Person) -> Option<Rend
     ))
 }
 
+/// A body naming the copies its request is for, before the colon
+/// that leads to the title.
+fn labelled_body(body: String, label: Option<&str>) -> String {
+    let Some(label) = label else {
+        return body;
+    };
+    body.strip_suffix(':').map_or_else(
+        || format!("{body} ({label})"),
+        |start| format!("{start} ({label}):"),
+    )
+}
+
 /// The time of day in the server's time zone (`TZ`), with its offset.
 fn local_time_string() -> String {
     time_string(&chrono::Local::now())
@@ -243,6 +256,22 @@ pub async fn send(env: Env, kind: Kind, payload: Arc<Payload>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_names_the_labelled_server() {
+        let body = || String::from("Your request for the following movie was declined:");
+        assert_eq!(labelled_body(body(), None), body(), "the other copies");
+        assert_eq!(
+            labelled_body(body(), Some("Dub")),
+            "Your request for the following movie was declined (Dub):",
+            "before the colon"
+        );
+        assert_eq!(
+            labelled_body(String::from("Declined"), Some("Dub")),
+            "Declined (Dub)",
+            "a translation without one"
+        );
+    }
 
     #[test]
     fn the_time_is_the_server_time_zones() -> Result<()> {

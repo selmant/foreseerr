@@ -5,6 +5,11 @@
 //! processing that no server knows any more are reset to unknown and their
 //! approved requests declined — only when every server of that quality was
 //! scanned and none came back empty.
+//!
+//! Labelled servers take no part in that: each is scanned after it, into
+//! its own status rows ([`labelled`]).
+
+mod labelled;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -20,6 +25,8 @@ use super::JobCtx;
 use crate::db::{Bind, Db, MediaRow};
 use crate::media::js_string;
 use crate::servarr::api_timeout;
+use crate::serviceslot::{default_servers, opted_in, Slot};
+use crate::settings::Settings;
 use crate::sync::lock;
 use crate::typeorm::strict_eq;
 
@@ -74,6 +81,30 @@ impl Arr {
         }
     }
 
+    /// The settings section of its servers.
+    const fn section(self) -> &'static str {
+        match self {
+            Self::Radarr => "/radarr",
+            Self::Sonarr => "/sonarr",
+        }
+    }
+
+    /// The `mediaType` of its titles.
+    const fn media_type(self) -> &'static str {
+        match self {
+            Self::Radarr => "movie",
+            Self::Sonarr => "tv",
+        }
+    }
+
+    /// Where it lists its titles, and what a failure to is called.
+    const fn list(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Radarr => ("/movie", "[Radarr] Failed to retrieve movies"),
+            Self::Sonarr => ("/series", "[Sonarr] Failed to retrieve series"),
+        }
+    }
+
     /// How a title is asked for: the path, the id parameter (also the
     /// answer's field), and what it is called.
     const fn lookup(self) -> (&'static str, &'static str, &'static str) {
@@ -84,13 +115,21 @@ impl Arr {
     }
 }
 
+/// The labelled servers of one section.
+fn labelled_servers(settings: &Settings, arr: Arr) -> Vec<Value> {
+    settings
+        .get(arr.section())
+        .and_then(Value::as_array)
+        .map(|servers| servers.iter().filter(|s| opted_in(s)).cloned().collect())
+        .unwrap_or_default()
+}
+
 async fn run(job: &JobCtx, arr: Arr) {
     let scan = Scan::start(job, arr.kind());
     let mut run = ArrRun {
         scan: &scan,
         arr,
         servers: Vec::new(),
-        current: Value::Null,
         scanned: Mutex::new(HashSet::new()),
         scanned_4k: Mutex::new(HashSet::new()),
         pursued: Mutex::default(),
@@ -98,6 +137,8 @@ async fn run(job: &JobCtx, arr: Arr) {
     if let Err(e) = Box::pin(run.servers_scan()).await {
         scan.error("Scan interrupted", &e);
     }
+    // Whatever became of it: neither kind of server waits for the other.
+    Box::pin(labelled::scan(&run)).await;
     scan.end();
 }
 
@@ -157,8 +198,9 @@ fn unique_servers(servers: &[Value]) -> Vec<Value> {
 struct ArrRun<'s> {
     scan: &'s Scan<'s>,
     arr: Arr,
+    /// The servers holding the copies `media` describes: labelled ones are
+    /// never among them.
     servers: Vec<Value>,
-    current: Value,
     scanned: Mutex<HashSet<i64>>,
     scanned_4k: Mutex<HashSet<i64>>,
     pursued: Mutex<Pursued>,
@@ -240,24 +282,15 @@ impl ArrRun<'_> {
 
     async fn servers_scan(&mut self) -> Result<()> {
         let scan = self.scan;
-        let key = match self.arr {
-            Arr::Radarr => "/radarr",
-            Arr::Sonarr => "/sonarr",
-        };
-        let all = scan
-            .job
-            .settings
-            .get(key)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        self.servers = unique_servers(&all);
-        scan.set_list(&self.servers);
+        let settings = &scan.job.settings;
+        self.servers = unique_servers(&default_servers(settings, self.arr.section()));
+        let mut listed = self.servers.clone();
+        listed.extend(labelled_servers(settings, self.arr));
+        scan.set_list(&listed);
         let name = self.arr.name();
         let mut results = Vec::new();
         for server in self.servers.clone() {
             scan.set_current(&server);
-            self.current = server.clone();
             let server_name = js_string(server.get("name"));
             if !js_truthy(server.get("syncEnabled")) {
                 scan.debug(&format!(
@@ -269,10 +302,7 @@ impl ArrRun<'_> {
             scan.info(&format!(
                 "Beginning to process {name} server: {server_name}"
             ));
-            let (path, what) = match self.arr {
-                Arr::Radarr => ("/movie", "[Radarr] Failed to retrieve movies"),
-                Arr::Sonarr => ("/series", "[Sonarr] Failed to retrieve series"),
-            };
+            let (path, what) = self.arr.list();
             let items = match self.call(&server, path, &[]).await.context(what) {
                 Ok(items) => items,
                 Err(e) => {
@@ -290,9 +320,9 @@ impl ArrRun<'_> {
                 };
                 scan.warn(&format!("{name} server {server_name} returned no {noun}. Orphan cleanup for this profile type will be skipped."));
             }
-            let this = &*self;
+            let (this, server) = (&*self, &server);
             scan.bundles(&items, BUNDLE, |item| async move {
-                this.process_item(&item).await;
+                this.process_item(server, &item).await;
             })
             .await?;
         }
@@ -312,17 +342,17 @@ impl ArrRun<'_> {
         Ok(())
     }
 
-    async fn process_item(&self, item: &Value) {
+    async fn process_item(&self, server: &Value, item: &Value) {
         match self.arr {
-            Arr::Radarr => self.process_movie(item).await,
-            Arr::Sonarr => self.process_series(item).await,
+            Arr::Radarr => self.process_movie(server, item).await,
+            Arr::Sonarr => self.process_series(server, item).await,
         }
     }
 
     /// Scan the titles about to be reset once more, as their servers list
     /// them now: a server's list is minutes old by the end of a run, and a
     /// request approved since then had its title monitored again.
-    async fn recheck_resets(&mut self, flags: Cleanup) -> Result<()> {
+    async fn recheck_resets(&self, flags: Cleanup) -> Result<()> {
         // `None` is the title itself, as in `Pursued::abandoned`.
         let mut candidates: BTreeMap<(i64, bool), BTreeSet<Option<i64>>> = BTreeMap::new();
         {
@@ -381,18 +411,17 @@ impl ArrRun<'_> {
 
     /// Process the title `id` again from every server of its quality;
     /// `false` once one of them doesn't answer at all.
-    async fn rescan(&mut self, id: i64, tmdb_id: i64, four_k: bool) -> bool {
+    async fn rescan(&self, id: i64, tmdb_id: i64, four_k: bool) -> bool {
         let (path, key, noun) = self.arr.lookup();
-        for server in self.servers.clone() {
-            if self.server_4k(&server) != four_k {
+        for server in &self.servers {
+            if self.server_4k(server) != four_k {
                 continue;
             }
-            match self.call(&server, path, &[(key, id.to_string())]).await {
+            match self.call(server, path, &[(key, id.to_string())]).await {
                 Ok(items) => {
-                    self.current = server;
                     for item in &items {
                         if item.get(key).and_then(Value::as_i64) == Some(id) {
-                            self.process_item(item).await;
+                            self.process_item(server, item).await;
                         }
                     }
                 }
@@ -420,8 +449,8 @@ impl ArrRun<'_> {
         true
     }
 
-    fn mark_scanned(&self, id: i64) {
-        let set = if self.server_4k(&self.current) {
+    fn mark_scanned(&self, server: &Value, id: i64) {
+        let set = if self.server_4k(server) {
             &self.scanned_4k
         } else {
             &self.scanned
@@ -429,42 +458,30 @@ impl ArrRun<'_> {
         lock(set).insert(id);
     }
 
-    fn service_opts(&self, item: &Value) -> (Option<i64>, Option<i64>, Option<String>) {
+    fn service_opts(server: &Value, item: &Value) -> (Option<i64>, Option<i64>, Option<String>) {
         (
-            self.current.get("id").and_then(Value::as_i64),
+            server.get("id").and_then(Value::as_i64),
             item.get("id").and_then(Value::as_i64),
             str_of(item, "titleSlug").map(str::to_owned),
         )
     }
 
     /// `processRadarrMovie(movie)`.
-    async fn process_movie(&self, movie: &Value) {
+    async fn process_movie(&self, server: &Value, movie: &Value) {
         let tmdb_id = movie.get("tmdbId").and_then(Value::as_i64);
         if let Some(id) = tmdb_id {
-            self.mark_scanned(id);
+            self.mark_scanned(server, id);
         }
         let title = js_string(movie.get("title")).into_owned();
         let result = async {
             let tmdb_id = tmdb_id.ok_or_else(|| anyhow!("a movie without a TMDB id"))?;
-            let has_file = movie.get("hasFile").is_none_or(|v| js_truthy(Some(v)));
-            let processing = !has_file && js_truthy(movie.get("monitored"));
-            let four_k = self.server_4k(&self.current);
-            if processing {
+            let o = Self::movie_opts(server, movie, self.server_4k(server));
+            if o.processing {
                 lock(&self.pursued)
                     .processing
-                    .entry((tmdb_id, four_k))
+                    .entry((tmdb_id, o.is4k))
                     .or_default();
             }
-            let (service_id, external_service_id, external_service_slug) = self.service_opts(movie);
-            let o = MovieOpts {
-                is4k: four_k,
-                service_id,
-                external_service_id,
-                external_service_slug,
-                processing,
-                has_file,
-                ..MovieOpts::new(&title)
-            };
             self.scan.process_movie(tmdb_id, &o).await
         };
         if let Err(e) = result.await {
@@ -477,15 +494,31 @@ impl ArrRun<'_> {
         }
     }
 
+    /// What a Radarr `movie` of `server` says about its copy.
+    fn movie_opts(server: &Value, movie: &Value, four_k: bool) -> MovieOpts {
+        let has_file = movie.get("hasFile").is_none_or(|v| js_truthy(Some(v)));
+        let (service_id, external_service_id, external_service_slug) =
+            Self::service_opts(server, movie);
+        MovieOpts {
+            is4k: four_k,
+            service_id,
+            external_service_id,
+            external_service_slug,
+            processing: !has_file && js_truthy(movie.get("monitored")),
+            has_file,
+            ..MovieOpts::new(&js_string(movie.get("title")))
+        }
+    }
+
     /// `processSonarrSeries(series)`.
-    async fn process_series(&self, series: &Value) {
+    async fn process_series(&self, server: &Value, series: &Value) {
         let tvdb_id = series.get("tvdbId").and_then(Value::as_i64);
         if let Some(id) = tvdb_id {
-            self.mark_scanned(id);
+            self.mark_scanned(server, id);
         }
-        if let Err(e) = Box::pin(self.try_series(series, tvdb_id)).await {
+        if let Err(e) = Box::pin(self.try_series(server, series, tvdb_id)).await {
             if let Some(tvdb) = tvdb_id {
-                let four_k = self.server_4k(&self.current);
+                let four_k = self.server_4k(server);
                 lock(&self.pursued).failed.insert((tvdb, four_k));
             }
             tracing::error!(
@@ -497,10 +530,58 @@ impl ArrRun<'_> {
         }
     }
 
-    async fn try_series(&self, series: &Value, tvdb_known: Option<i64>) -> Result<()> {
-        let job = self.scan.job;
+    async fn try_series(
+        &self,
+        server: &Value,
+        series: &Value,
+        tvdb_known: Option<i64>,
+    ) -> Result<()> {
         let tvdb = tvdb_known.ok_or_else(|| anyhow!("a series without a TVDB id"))?;
-        crate::episodeorder::track_order(&self.current, series);
+        crate::episodeorder::track_order(server, series);
+        let (tmdb_id, show) = self.show_of(series, tvdb).await?;
+        lock(&self.pursued).tmdb_by_tvdb.insert(tvdb, tmdb_id);
+        let four_k = self.server_4k(server);
+        let (seasons, _) = self
+            .series_seasons(server, series, tvdb, (tmdb_id, show), Slot::quality(four_k))
+            .await?;
+        {
+            let mut pursued = lock(&self.pursued);
+            for season in seasons.iter().filter(|s| s.processing) {
+                pursued
+                    .processing
+                    .entry((tmdb_id, four_k))
+                    .or_default()
+                    .insert(season.season_number);
+            }
+        }
+        self.scan
+            .process_show(
+                tmdb_id,
+                Some(tvdb),
+                &seasons,
+                &Self::show_opts(server, series, four_k),
+            )
+            .await
+    }
+
+    /// What a Sonarr `series` of `server` says about its copy, its seasons
+    /// aside.
+    fn show_opts(server: &Value, series: &Value, four_k: bool) -> ShowOpts {
+        let (service_id, external_service_id, external_service_slug) =
+            Self::service_opts(server, series);
+        ShowOpts {
+            service_id,
+            external_service_id,
+            external_service_slug,
+            title: js_string(series.get("title")).into_owned(),
+            is4k: four_k,
+            ..ShowOpts::default()
+        }
+    }
+
+    /// The TMDB show a Sonarr series is, with its id.
+    async fn show_of(&self, series: &Value, tvdb: i64) -> Result<(i64, Value)> {
+        let job = self.scan.job;
         let known = job
             .state
             .db
@@ -530,56 +611,52 @@ impl ArrRun<'_> {
             .get("id")
             .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("TMDB answered without an id"))?;
-        lock(&self.pursued).tmdb_by_tvdb.insert(tvdb, tmdb_id);
+        Ok((tmdb_id, show))
+    }
+
+    /// The seasons of `show` as `server` has those of the same number in
+    /// `series`, and every season the server lists.
+    async fn series_seasons(
+        &self,
+        server: &Value,
+        series: &Value,
+        tvdb: i64,
+        (tmdb_id, show): (i64, Value),
+        slot: Slot,
+    ) -> Result<(Vec<ProcessableSeason>, Vec<ProcessableSeason>)> {
+        let job = self.scan.job;
+        let four_k = slot == Slot::Uhd;
         let show = provider_show(job, show).await?;
         let settings = job.current_settings().await?;
         let specials = js_truthy(settings.get("/main/enableSpecialEpisodes"));
-        let four_k = self.server_4k(&self.current);
         let aired;
         let sonarr = if crate::episodeorder::other_order(series).is_some() {
-            aired = self.aired_seasons(series, tvdb).await?;
+            aired = self.aired_seasons(server, series, tvdb).await?;
             aired.as_slice()
         } else {
             array_of(series, "seasons")
         };
         // Only Sonarr 5 says how many episodes of a season are monitored.
         let requested = if sonarr.iter().any(lacks_monitored_count) {
-            requested_episode_seasons(&job.state.db, tmdb_id, four_k).await?
+            requested_episode_seasons(&job.state.db, tmdb_id, slot).await?
         } else {
             BTreeSet::new()
         };
         let seasons = sonarr_seasons(&seasons_of(&show, specials), sonarr, four_k, &requested);
-        {
-            let mut pursued = lock(&self.pursued);
-            for season in seasons.iter().filter(|s| s.processing) {
-                pursued
-                    .processing
-                    .entry((tmdb_id, four_k))
-                    .or_default()
-                    .insert(season.season_number);
-            }
-        }
-        let (service_id, external_service_id, external_service_slug) = self.service_opts(series);
-        let o = ShowOpts {
-            service_id,
-            external_service_id,
-            external_service_slug,
-            title: js_string(series.get("title")).into_owned(),
-            is4k: four_k,
-            ..ShowOpts::default()
-        };
-        self.scan
-            .process_show(tmdb_id, Some(tvdb), &seasons, &o)
-            .await
+        let listed: Vec<(i64, i64)> = sonarr
+            .iter()
+            .filter_map(|s| Some((s.get("seasonNumber")?.as_i64()?, 0)))
+            .collect();
+        Ok((seasons, sonarr_seasons(&listed, sonarr, four_k, &requested)))
     }
 
     /// The seasons of a series Sonarr numbers in another order than the
     /// aired one, counted per aired season: Sonarr's own season N holds
     /// other episodes than the aired season N the provider lists.
-    async fn aired_seasons(&self, series: &Value, tvdb: i64) -> Result<Vec<Value>> {
+    async fn aired_seasons(&self, server: &Value, series: &Value, tvdb: i64) -> Result<Vec<Value>> {
         let id = js_string(series.get("id")).into_owned();
         let episodes = self
-            .call(&self.current, "/episode", &[("seriesId", id)])
+            .call(server, "/episode", &[("seriesId", id)])
             .await
             .context("[Sonarr] Failed to retrieve episodes")?;
         let catalog = crate::episodeorder::aired_catalog(&self.scan.job.state.outbound, tvdb)
@@ -588,23 +665,24 @@ impl ArrRun<'_> {
         Ok(crate::episodeorder::aired_seasons(&catalog, &episodes))
     }
 
-    /// `existsInAnyServer(id, is4k)`.
-    async fn exists_in_any_server(&self, id: i64, four_k: bool) -> bool {
-        let (path, key, noun) = self.arr.lookup();
-        for server in self
-            .servers
-            .iter()
-            .filter(|s| js_truthy(s.get("syncEnabled")) && self.server_4k(s) == four_k)
-        {
-            match self.call(server, path, &[(key, id.to_string())]).await {
-                Ok(items) => {
-                    if items
-                        .iter()
-                        .any(|i| i.get(key).and_then(Value::as_i64) == Some(id))
-                    {
-                        return true;
-                    }
-                }
+    /// The title `server` has under this id (TMDB for a movie, TVDB for a
+    /// series) right now, asked for on its own.
+    async fn find_in(&self, server: &Value, id: i64) -> Result<Option<Value>> {
+        let (path, key, _) = self.arr.lookup();
+        let items = self.call(server, path, &[(key, id.to_string())]).await?;
+        Ok(items
+            .into_iter()
+            .find(|i| i.get(key).and_then(Value::as_i64) == Some(id)))
+    }
+
+    /// `existsInAnyServer(id, is4k)`, asked of `servers`. One that can't be
+    /// asked counts as having the title.
+    async fn exists_in(&self, servers: impl Iterator<Item = &Value> + Send, id: i64) -> bool {
+        let (_, _, noun) = self.arr.lookup();
+        for server in servers {
+            match self.find_in(server, id).await {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(
                         label = self.scan.kind.label,
@@ -623,10 +701,7 @@ impl ArrRun<'_> {
     /// The titles of this scanner's type still processing in one quality.
     async fn processing_media(&self, four_k: bool) -> Result<Vec<MediaRow>> {
         let db = &self.scan.job.state.db;
-        let media_type = match self.arr {
-            Arr::Radarr => "movie",
-            Arr::Sonarr => "tv",
-        };
+        let media_type = self.arr.media_type();
         let column = if four_k { "status4k" } else { "status" };
         let rows = db
             .rows(
@@ -686,7 +761,14 @@ impl ArrRun<'_> {
         let Some(id) = id else {
             return Ok(());
         };
-        if lock(set).contains(&id) || self.exists_in_any_server(id, four_k).await {
+        if lock(set).contains(&id) {
+            return Ok(());
+        }
+        let of_quality = self
+            .servers
+            .iter()
+            .filter(|s| js_truthy(s.get("syncEnabled")) && self.server_4k(s) == four_k);
+        if self.exists_in(of_quality, id).await {
             return Ok(());
         }
         let requests = self.scan.approved_requests(media.id, four_k).await?;
@@ -770,13 +852,16 @@ where
     Ok(show)
 }
 
-/// The seasons with episodes that approved requests of one quality still
-/// wait for, without those Watch Ahead found unmonitored in Sonarr.
-async fn requested_episode_seasons(db: &Db, tmdb_id: i64, four_k: bool) -> Result<BTreeSet<i64>> {
+/// The seasons with episodes that approved requests of one slot still wait
+/// for, without those Watch Ahead found unmonitored in Sonarr.
+async fn requested_episode_seasons(db: &Db, tmdb_id: i64, slot: Slot) -> Result<BTreeSet<i64>> {
     let rows = db
         .rows(
-            r#"SELECT DISTINCT CAST(e."seasonNumber" AS BIGINT) AS "season" FROM "episode_request" e INNER JOIN "media_request" r ON r."id" = e."requestId" INNER JOIN "media" m ON m."id" = r."mediaId" WHERE m."mediaType" = 'tv' AND m."tmdbId" = ?1 AND r."is4k" = ?2 AND r."status" = ?3 AND e."status" = ?3 AND e."unmonitoredAt" IS NULL"#,
-            &[Bind::Int(tmdb_id), Bind::Bool(four_k), Bind::Int(APPROVED)],
+            &format!(
+                r#"SELECT DISTINCT CAST(e."seasonNumber" AS BIGINT) AS "season" FROM "episode_request" e INNER JOIN "media_request" r ON r."id" = e."requestId" INNER JOIN "media" m ON m."id" = r."mediaId" WHERE m."mediaType" = 'tv' AND m."tmdbId" = ?1 AND r."status" = ?2 AND e."status" = ?2 AND e."unmonitoredAt" IS NULL AND {}"#,
+                slot.sql("r")
+            ),
+            &[Bind::Int(tmdb_id), Bind::Int(APPROVED)],
         )
         .await?;
     Ok(rows
@@ -854,6 +939,7 @@ fn sonarr_seasons(
 mod tests {
     use super::*;
     use crate::db::SeasonRow;
+    use crate::jobs::scanbase::ARR_SCANS;
     use serde_json::json;
 
     #[test]
@@ -918,10 +1004,6 @@ mod tests {
         );
     }
 
-    /// Runs of one scanner share its status board and would abort each
-    /// other.
-    static ONE_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     fn radarr(port: u16, id: i64, base: &str) -> Value {
         json!({
             "id": id, "name": format!("Radarr {id}"), "hostname": "127.0.0.1", "port": port,
@@ -948,7 +1030,7 @@ mod tests {
     #[tokio::test]
     async fn a_reset_asks_the_server_again() -> Result<()> {
         use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
-        let _run = ONE_RUN.lock().await;
+        let _run = ARR_SCANS.lock().await;
         remember_movies();
         // The list says all three are abandoned; since then 7101 was
         // monitored again, and 7103 can't be asked about.
@@ -999,7 +1081,7 @@ mod tests {
     #[tokio::test]
     async fn a_silent_server_is_not_asked_about_every_title() -> Result<()> {
         use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
-        let _run = ONE_RUN.lock().await;
+        let _run = ARR_SCANS.lock().await;
         remember_movies();
         // The others would be reset if they were asked about.
         let port = serve(vec![
@@ -1035,7 +1117,7 @@ mod tests {
         use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
         use std::time::Duration;
         const STATUSES: &str = r#"SELECT "status" FROM "media" ORDER BY "id""#;
-        let _run = ONE_RUN.lock().await;
+        let _run = ARR_SCANS.lock().await;
         remember_movies();
         // 7101 is confirmed as abandoned, 7102 was downloaded since, and the
         // question about 7103 is never answered.
@@ -1090,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_server_does_not_stop_the_next() -> Result<()> {
         use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
-        let _run = ONE_RUN.lock().await;
+        let _run = ARR_SCANS.lock().await;
         remember_movies();
         // 7101 is downloaded on the second server, 7102 is abandoned there
         // and 7103 isn't on it: the first server might have both.
@@ -1369,14 +1451,19 @@ mod tests {
         )
         .await?;
         assert_eq!(
-            requested_episode_seasons(db, 1399, false).await?,
+            requested_episode_seasons(db, 1399, Slot::Standard).await?,
             BTreeSet::from([2]),
             "not a finished or unmonitored episode, a declined request or the 4K one"
         );
         assert_eq!(
-            requested_episode_seasons(db, 1399, true).await?,
+            requested_episode_seasons(db, 1399, Slot::Uhd).await?,
             BTreeSet::from([4]),
             "the 4K request"
+        );
+        assert_eq!(
+            requested_episode_seasons(db, 1399, Slot::Service(2)).await?,
+            BTreeSet::new(),
+            "a labelled server's season doesn't wait for the default copy's episodes"
         );
         Ok(())
     }

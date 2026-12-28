@@ -206,7 +206,8 @@ async fn mapped_media(db: &Db, service: Service, server_id: i64) -> Result<Vec<M
 
 /// The titles Foreseerr added to this server, as `(media id, is4k)`: those
 /// with a request that reached Arr (approved, completed, or failed after
-/// approval). Titles added in Arr directly get no interventions.
+/// approval). Titles added in Arr directly get no interventions, nor does a
+/// title only requested on a labelled server.
 async fn requested_media(
     db: &Db,
     service: Service,
@@ -215,7 +216,7 @@ async fn requested_media(
     let rows = db
         .rows(
             &format!(
-                r#"SELECT DISTINCT CAST(r."mediaId" AS BIGINT) AS "mediaId", r."is4k" AS "is4k" FROM "media_request" r INNER JOIN "media" m ON m."id" = r."mediaId" WHERE r."status" IN ({}, {}, {}) AND m."mediaType" = ?1 AND (m."serviceId" = ?2 OR m."serviceId4k" = ?2)"#,
+                r#"SELECT DISTINCT CAST(r."mediaId" AS BIGINT) AS "mediaId", r."is4k" AS "is4k" FROM "media_request" r INNER JOIN "media" m ON m."id" = r."mediaId" WHERE r."isServiceRequest" = false AND r."status" IN ({}, {}, {}) AND m."mediaType" = ?1 AND (m."serviceId" = ?2 OR m."serviceId4k" = ?2)"#,
                 lifecycle::APPROVED,
                 lifecycle::FAILED,
                 lifecycle::COMPLETED
@@ -931,5 +932,28 @@ mod tests {
             "disappeared",
             "gone"
         );
+    }
+
+    #[tokio::test]
+    async fn a_service_request_doesnt_make_the_default_title_requested() -> Result<()> {
+        use crate::dbtx::scratch;
+
+        let scratch = scratch::sqlite("servarrsync-service").await?;
+        let db = &scratch.db;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status", "serviceId", "externalServiceId") VALUES (1, 'movie', 101, 3, 0, 11), (2, 'movie', 102, 3, 0, 12)"#,
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (2, 'movie', 1, 1, false, 0), (2, 'movie', 2, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        assert_eq!(
+            requested_media(db, Service::Radarr, 0).await?,
+            HashSet::from([(1, false)]),
+            "movie 2 was added to the default server by hand"
+        );
+        Ok(())
     }
 }

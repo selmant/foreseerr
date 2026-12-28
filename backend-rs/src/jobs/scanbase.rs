@@ -19,7 +19,9 @@ use anyhow::{anyhow, Result};
 use serde_json::{Map, Value};
 
 use super::JobCtx;
+use crate::serviceslot::default_servers;
 use crate::settings::public::truthy;
+use crate::settings::Settings;
 use crate::sync::lock;
 
 /// `MediaStatus.UNKNOWN`.
@@ -35,8 +37,8 @@ pub const BLOCKLISTED: i64 = 6;
 /// `MediaStatus.DELETED`.
 pub const DELETED: i64 = 7;
 
-/// `UPDATE_RATE`: the pause between bundles.
-const UPDATE_RATE: Duration = Duration::from_secs(4);
+/// `UPDATE_RATE`: the pause between bundles (next to none in tests).
+const UPDATE_RATE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 4000 });
 /// `BUNDLE_SIZE`, the default bundle.
 pub const BUNDLE_SIZE: usize = 20;
 /// How long a media server may take to answer a scan's call. Generous, as a
@@ -122,6 +124,11 @@ impl Board {
 
 static BOARDS: LazyLock<Mutex<HashMap<&'static str, Board>>> = LazyLock::new(Mutex::default);
 static SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// Held by the tests that run an *arr scan: a scanner has one run at a
+/// time, so the next one started ends it.
+#[cfg(test)]
+pub static ARR_SCANS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Change a board and show the result on its run's status.
 fn update(kind: &Kind, change: impl FnOnce(&mut Board)) {
@@ -222,12 +229,11 @@ impl Detached {
     }
 }
 
-/// Whether any server of `settings[key]` is a 4K one.
-fn any_4k(job: &JobCtx, key: &str) -> bool {
-    job.settings
-        .get(key)
-        .and_then(Value::as_array)
-        .is_some_and(|servers| servers.iter().any(|s| truthy(s.get("is4k"))))
+/// Whether any server of `settings[key]` is a 4K one, labelled ones aside.
+fn any_4k(settings: &Settings, key: &str) -> bool {
+    default_servers(settings, key)
+        .iter()
+        .any(|s| truthy(s.get("is4k")))
 }
 
 impl<'a> Scan<'a> {
@@ -237,14 +243,14 @@ impl<'a> Scan<'a> {
         let session = SESSIONS.fetch_add(1, Ordering::SeqCst) + 1;
         let session_id = uuid();
         tracing::info!(label = kind.label, sessionId = %session_id, "Scan starting");
-        let enable4k_movie = any_4k(job, "/radarr");
+        let enable4k_movie = any_4k(&job.settings, "/radarr");
         if enable4k_movie {
             tracing::info!(
                 label = kind.label,
                 "At least one 4K Radarr server was detected. 4K movie detection is now enabled"
             );
         }
-        let enable4k_show = any_4k(job, "/sonarr");
+        let enable4k_show = any_4k(&job.settings, "/sonarr");
         if enable4k_show {
             tracing::info!(
                 label = kind.label,
@@ -604,6 +610,20 @@ mod tests {
         assert!(!js_truthy(Some(&Value::from(""))), "empty string");
         assert!(js_truthy(Some(&Value::from("0"))), "non-empty string");
         assert!(!js_truthy(Some(&Value::from(0))), "zero");
+    }
+
+    #[test]
+    fn a_labelled_server_turns_no_4k_detection_on() -> Result<()> {
+        let settings = |label: Value| {
+            Settings::from_file_value(
+                serde_json::json!({"radarr": [{"id": 1, "is4k": true, "buttonLabel": label}]}),
+                None,
+            )
+        };
+        assert!(any_4k(&settings(Value::Null)?, "/radarr"), "a 4K server");
+        assert!(!any_4k(&settings("Dub".into())?, "/radarr"), "labelled");
+        assert!(!any_4k(&settings(Value::Null)?, "/sonarr"), "none at all");
+        Ok(())
     }
 
     #[test]

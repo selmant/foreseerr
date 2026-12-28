@@ -27,6 +27,7 @@ use super::{Outcome, Ready, Table};
 use crate::clock::Utc;
 use crate::db::{Bind, Db};
 use crate::jobs::syncutil::http_status;
+use crate::serviceslot::Slot;
 use crate::settings::public::truthy;
 use crate::settings::Settings;
 use crate::sonarrtracks::{file_tracks, messages, missing, rule_for, server_has_rule};
@@ -857,9 +858,10 @@ async fn reopen_watch_ahead(db: &Db, record: &Intervention, tvdb_ids: &[i64]) ->
         .join(", ");
     db.execute(
         &format!(
-            r#"UPDATE "episode_request" SET "status" = 2, "updatedAt" = CURRENT_TIMESTAMP WHERE "status" = 5 AND "tvdbId" IN ({list}) AND "requestId" IN (SELECT "id" FROM "media_request" WHERE "mediaId" = ?1 AND "is4k" = ?2)"#
+            r#"UPDATE "episode_request" SET "status" = 2, "updatedAt" = CURRENT_TIMESTAMP WHERE "status" = 5 AND "tvdbId" IN ({list}) AND "requestId" IN (SELECT r."id" FROM "media_request" r WHERE r."mediaId" = ?1 AND {})"#,
+            Slot::quality(record.is4k).sql("r")
         ),
-        &[Bind::Int(record.media_id), Bind::Bool(record.is4k)],
+        &[Bind::Int(record.media_id)],
     )
     .await?;
     Ok(())
@@ -1350,5 +1352,36 @@ mod tests {
             "[Group] Show - 01"
         );
         assert_eq!(release_title(&file, &json!({})), "Season 1/E01.mkv");
+    }
+
+    #[tokio::test]
+    async fn only_the_deleted_copys_episodes_reopen() -> Result<()> {
+        use crate::dbtx::scratch::{self, ints};
+        use anyhow::Context as _;
+
+        let scratch = scratch::sqlite("trackcheck-service").await?;
+        let db = &scratch.db;
+        scratch::run(db, &scratch::PENDING_SEASON_ONE).await?;
+        scratch::run(db, &scratch::SERVICE_SEASON_ONE).await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "episode_request" ("tvdbId", "seasonNumber", "episodeNumber", "status", "requestId") VALUES (11, 1, 1, 5, 1), (11, 1, 1, 5, 2)"#,
+                r#"INSERT INTO "servarr_intervention" ("id", "serviceType", "serviceId", "serviceName", "is4k", "queueId", "externalServiceId", "mediaId", "tmdbId", "mediaType", "releaseTitle", "warningMessages", "manualImportCapable", "state", "firstSeenAt", "cleanupDeadlineAt") VALUES (1, 'sonarr', 0, 'Sonarr', false, 2, 12, 1, 1399, 'tv', 'Release', '[]', false, 'active', '2020-01-01 00:00:00.000', '2020-01-02 00:00:00.000')"#,
+            ],
+        )
+        .await?;
+        let record = load(db, 1).await?.context("the intervention")?;
+        reopen_watch_ahead(db, &record, &[11]).await?;
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "status" FROM "episode_request" ORDER BY "requestId""#
+            )
+            .await?,
+            [2, 5],
+            "request 2 is for another server's file"
+        );
+        Ok(())
     }
 }

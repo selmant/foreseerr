@@ -32,7 +32,7 @@ For advanced users, it's possible to back up the database without stopping the a
 sqlite3 db/db.sqlite3 ".backup '/tmp/seerr_db.sqlite3.bak'"
 ```  
 
-Then, copy the `/tmp/seerr_dump.sqlite3.bak` file to your desired backup location.
+Then, copy the `/tmp/seerr_db.sqlite3.bak` file to your desired backup location.
 
 ### PostgreSQL
 
@@ -100,7 +100,7 @@ Once the files are restored, start the Foreseerr application.
 
 ### PostgreSQL
 
-Install the [PostgreSQL client](https://www.postgresql.org/download/) and restore the PostgreSQL database using the following command (replace the placeholders accordingly):
+Install the [PostgreSQL client](https://www.postgresql.org/download/) and restore the plain SQL dump into an empty database using the following command (replace the placeholders accordingly):
 
 :::info
 Depending on how your PostgreSQL instance is configured, you may need to add these options to the command below.
@@ -111,7 +111,7 @@ Depending on how your PostgreSQL instance is configured, you may need to add the
 :::
 
 ```bash
-pg_restore -U <database_user> -d <database_name> /tmp/seerr_db.sql
+psql -X -v ON_ERROR_STOP=1 -U <database_user> -d <database_name> -f /tmp/seerr_db.sql
 ```
 
 Optionally, restore the `settings.json` file. The `config` folder structure should look like this:

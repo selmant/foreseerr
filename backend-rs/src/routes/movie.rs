@@ -358,7 +358,7 @@ impl RelatedTitles {
         tmdb_ids.dedup();
         // Legacy catalog routes tolerate lookup failures; AI must retain
         // all inventory data needed by its visibility rules.
-        let rows = match ctx
+        let mut rows = match ctx
             .state
             .db
             .related_media(&tmdb_ids, media_type, user_id)
@@ -385,6 +385,19 @@ impl RelatedTitles {
             None
         };
         let related = Related::load(ctx, &media_ids, &[], false).await?;
+        match crate::serviceslot::of_listed(&ctx.state.db, &ctx.settings, &media_ids).await {
+            Ok(mut copies) => {
+                for row in &mut rows {
+                    let id = row.media.id;
+                    row.media.services = copies
+                        .extract_if(.., |(media, _)| *media == id)
+                        .map(|(_, copy)| copy)
+                        .collect();
+                }
+            }
+            Err(e) if strict => return Err(format!("loading the labelled copies failed: {e:#}")),
+            Err(_) => {}
+        }
         Ok(Self {
             rows,
             active,
@@ -1294,6 +1307,65 @@ mod tests {
             Some("No ratings found."),
             "the message"
         );
+        Ok(())
+    }
+
+    /// The `mediaInfo` of movies 11 to 15 on a page of results.
+    fn page_info<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
+        Box::pin(async move {
+            let results: Vec<Value> = (11..=15).map(|id| json!({ "id": id })).collect();
+            match RelatedTitles::load(ctx, &results, "movie", Some(1)).await {
+                Ok(related) => ctx.json(&Value::Array(
+                    results
+                        .iter()
+                        .map(|r| related.media_info(ctx, r, "movie").unwrap_or(Value::Null))
+                        .collect(),
+                )),
+                Err(why) => ctx.error(500, &why),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn results_carry_the_status_of_labelled_copies() -> anyhow::Result<()> {
+        let scratch = crate::dbtx::scratch::sqlite("results-services").await?;
+        crate::dbtx::scratch::run(
+            &scratch.db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 11, 5), (2, 'movie', 12, 5), (3, 'movie', 13, 5), (4, 'movie', 14, 5)"#,
+                r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 1, 5), (3, 1, 7)"#,
+                // Asked for: 12 for the first time, 13 again after it was
+                // deleted, 11 although it is there. 14 was declined.
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (1, 'movie', 1, 1, true, 1), (1, 'movie', 2, 1, true, 1), (1, 'movie', 3, 1, true, 1), (3, 'movie', 4, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}]);
+        for (radarr, expected) in [
+            (
+                servers,
+                [json!(5), json!(2), json!(2), Value::Null, Value::Null],
+            ),
+            (
+                json!([{"id": 0, "isDefault": true}]),
+                [const { Value::Null }; 5],
+            ),
+        ] {
+            let kit = Kit::new("results", scratch.db.clone(), json!({ "radarr": radarr }))?;
+            let page = (Method::GET, "/api/v1/discover/movies");
+            let (status, infos) = kit.call(page_info, page, Some((1, 2)), None).await?;
+            assert_eq!(status, 200, "{infos}");
+            let copies: Vec<Value> = (0..5)
+                .map(|i| {
+                    infos
+                        .pointer(&format!("/{i}/serviceStatuses/0/status"))
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(copies, expected, "{infos}");
+        }
         Ok(())
     }
 

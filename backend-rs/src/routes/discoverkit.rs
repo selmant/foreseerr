@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use super::{Outcome, Ready};
 use crate::db::Bind;
+use crate::serviceslot::{self, ServiceStatusRow};
 use crate::settings::public::truthy;
 
 /// How the validator coerces one query parameter.
@@ -493,6 +494,19 @@ pub async fn annotate_with(
                     media.row.get(field).cloned().unwrap_or(Value::Null),
                 );
             }
+            if !media.services.is_empty() {
+                let kind = item.get("mediaType").and_then(Value::as_str);
+                let downloads = crate::downloads::Downloads::current();
+                info.insert(
+                    String::from("serviceStatuses"),
+                    crate::media::services_json(
+                        kind.unwrap_or(""),
+                        &media.services,
+                        settings,
+                        &downloads,
+                    ),
+                );
+            }
             map.insert(String::from("mediaInfo"), Value::Object(info));
             if hide_requested && media.active {
                 map.insert(String::from("hasActiveRequest"), Value::Bool(true));
@@ -505,6 +519,8 @@ pub async fn annotate_with(
 struct RelatedRow {
     row: Map<String, Value>,
     active: bool,
+    /// The copies on labelled servers.
+    services: Vec<ServiceStatusRow>,
 }
 
 /// `Media.getRelatedMedia(undefined, items, { includeActiveRequest: true })`
@@ -542,11 +558,11 @@ async fn related_media(
                 .any(|(w_id, w_kind)| Some(*w_id) == id && Some(*w_kind) == kind)
         })
         .collect();
+    let media_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_i64))
+        .collect();
     let active = if truthy(settings.get("/main/hideRequested")) && !rows.is_empty() {
-        let media_ids: Vec<i64> = rows
-            .iter()
-            .filter_map(|r| r.get("id").and_then(Value::as_i64))
-            .collect();
         state
             .db
             .media_with_active_requests(&media_ids)
@@ -555,6 +571,9 @@ async fn related_media(
     } else {
         Vec::new()
     };
+    let mut services = serviceslot::of_listed(&state.db, settings, &media_ids)
+        .await
+        .map_err(|e| format!("loading the labelled copies failed: {e:#}"))?;
     for row in rows {
         let key = format!(
             "{}:{}",
@@ -567,6 +586,10 @@ async fn related_media(
             RelatedRow {
                 row,
                 active: active.contains(&id),
+                services: services
+                    .extract_if(.., |(media, _)| *media == id)
+                    .map(|(_, service)| service)
+                    .collect(),
             },
         );
     }
@@ -1111,5 +1134,45 @@ mod tests {
         ];
         assert_eq!(omit_unmapped(items.clone(), false).len(), 3, "kept");
         assert_eq!(omit_unmapped(items, true).len(), 1, "hidden");
+    }
+
+    #[tokio::test]
+    async fn tiles_carry_the_status_of_labelled_copies() -> anyhow::Result<()> {
+        use crate::routes::testkit::Kit;
+        let scratch = crate::dbtx::scratch::sqlite("discoverkit-services").await?;
+        crate::dbtx::scratch::run(
+            &scratch.db,
+            &[
+                r#"INSERT INTO "media" ("id", "mediaType", "tmdbId", "status") VALUES (1, 'movie', 11, 5), (2, 'movie', 12, 5), (3, 'movie', 13, 5)"#,
+                r#"INSERT INTO "media_service_status" ("mediaId", "serviceId", "status") VALUES (1, 1, 3)"#,
+                r#"INSERT INTO "user" ("id", "email", "avatar", "permissions") VALUES (1, 'owner@example.test', '', 2)"#,
+                r#"INSERT INTO "media_request" ("status", "type", "mediaId", "requestedById", "isServiceRequest", "serverId") VALUES (1, 'movie', 3, 1, true, 1)"#,
+            ],
+        )
+        .await?;
+        let tiles = vec![
+            json!({"tmdbId": 11, "mediaType": "movie"}),
+            json!({"tmdbId": 12, "mediaType": "movie"}),
+            json!({"tmdbId": 13, "mediaType": "movie"}),
+        ];
+        let copy = |status: i64| {
+            Some(
+                json!([{"serviceId": 1, "status": status, "seasonStatuses": null, "downloadStatus": []}]),
+            )
+        };
+        let servers = json!([{"id": 0, "isDefault": true}, {"id": 1, "buttonLabel": "Dub"}]);
+        for (radarr, expected) in [
+            (servers, [copy(3), None, copy(2)]),
+            (json!([{"id": 0, "isDefault": true}]), [None, None, None]),
+        ] {
+            let kit = Kit::new("discoverkit", scratch.db.clone(), json!({"radarr": radarr}))?;
+            let out = annotate_with(&kit.state, &kit.settings, tiles.clone()).await;
+            let statuses: Vec<Option<Value>> = out
+                .iter()
+                .map(|tile| tile.pointer("/mediaInfo/serviceStatuses").cloned())
+                .collect();
+            assert_eq!(statuses, expected, "only where there is one");
+        }
+        Ok(())
     }
 }

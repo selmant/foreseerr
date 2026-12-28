@@ -97,11 +97,11 @@ pub fn trakt_refresh(body: &Value) -> Pin<Box<dyn Future<Output = Answer> + Send
 
 /// `AsyncLock`: work for one key runs one at a time, in arrival order.
 #[derive(Debug, Default)]
-pub struct KeyLock(Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>);
+pub struct KeyLock<K = i64>(Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>);
 
-impl KeyLock {
+impl<K: Eq + std::hash::Hash> KeyLock<K> {
     /// The lock for `key`, held until the guard drops.
-    pub async fn acquire(&self, key: i64) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn acquire(&self, key: K) -> tokio::sync::OwnedMutexGuard<()> {
         let mutex = Arc::clone(lock(&self.0).entry(key).or_default());
         mutex.lock_owned().await
     }

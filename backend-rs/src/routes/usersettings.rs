@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use super::{Outcome, Ready};
 use crate::auth::CurrentUser;
 use crate::db::{UserRecord, UserSettingsRecord};
+use crate::requesttargets;
 use crate::settings::public::truthy;
 use crate::user::{discover_filter_defaults, notification_types};
 
@@ -164,6 +165,14 @@ pub(super) fn main<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                 s.is_some_and(|s| s.public.show_adult_content == Some(true)),
             )),
         );
+        // Only for those who may send it back: the others are refused with
+        // it, and /auth/me tells them where their requests go.
+        if ctx.authenticated(MANAGE_USERS).is_ok() {
+            put(
+                "requestTargets",
+                requesttargets::own_json(&ctx.settings, user.request_targets.as_deref()),
+            );
+        }
         ctx.json(&Value::Object(out))
     })
 }
