@@ -148,7 +148,7 @@ fn merged_season(
 /// The seasons TMDB's `show` lists that haven't aired at `now_ms`: those
 /// with a date of today or later, and those it knows neither a date nor an
 /// episode of.
-fn unaired_seasons(show: &Value, now_ms: i64) -> HashSet<i64> {
+pub(super) fn unaired_seasons(show: &Value, now_ms: i64) -> HashSet<i64> {
     const DAY_MS: i64 = 86_400_000;
     array_of(show, "seasons")
         .iter()

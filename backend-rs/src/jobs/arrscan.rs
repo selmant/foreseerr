@@ -209,8 +209,8 @@ struct ArrRun<'s> {
 /// What the servers still pursue, for the resets left to the end of a run.
 #[derive(Debug, Default)]
 struct Pursued {
-    /// (TMDB id, 4K) → seasons still pursued or awaiting Sonarr's listing.
-    /// A monitored movie has an empty set.
+    /// (TMDB id, 4K) → the seasons monitored with nothing downloaded (none
+    /// for a movie); unmonitored titles aren't listed.
     processing: HashMap<(i64, bool), HashSet<i64>>,
     /// Series whose processing failed: (TVDB id, 4K).
     failed: HashSet<(i64, bool)>,
@@ -222,25 +222,6 @@ struct Pursued {
 }
 
 impl Pursued {
-    /// TMDB can know a season before TVDB does. On a monitored series,
-    /// protect existing requests from a reset without marking every
-    /// unlisted season as processing or overriding an explicit unmonitor.
-    fn record_series(
-        &mut self,
-        key: (i64, bool),
-        monitored: bool,
-        seasons: &[ProcessableSeason],
-        listed: &[ProcessableSeason],
-    ) {
-        for season in seasons {
-            let number = season.season_number;
-            if season.processing || (monitored && !listed.iter().any(|s| s.season_number == number))
-            {
-                self.processing.entry(key).or_default().insert(number);
-            }
-        }
-    }
-
     /// Whether a title (or one of its seasons) the scan found abandoned is
     /// abandoned for good: every server of the quality was scanned
     /// (`complete`), none failed on it, and none pursues it.
@@ -560,15 +541,39 @@ impl ArrRun<'_> {
         let (tmdb_id, show) = self.show_of(series, tvdb).await?;
         lock(&self.pursued).tmdb_by_tvdb.insert(tvdb, tmdb_id);
         let four_k = self.server_4k(server);
-        let (seasons, listed) = self
+        let unaired = labelled::unaired_seasons(&show, crate::clock::now_millis());
+        let (mut seasons, listed) = self
             .series_seasons(server, series, tvdb, (tmdb_id, show), Slot::quality(four_k))
             .await?;
-        lock(&self.pursued).record_series(
-            (tmdb_id, four_k),
-            js_truthy(series.get("monitored")),
-            &seasons,
-            &listed,
-        );
+        // TMDB can list a season before TVDB. On a monitored series, keep
+        // waiting only for unlisted seasons with an approved request. This
+        // also covers the first scan, before any season rows exist. Once
+        // Sonarr has a season list, old missing seasons can still reset.
+        let missing = |season: &ProcessableSeason| {
+            (listed.is_empty() || unaired.contains(&season.season_number))
+                && !listed
+                    .iter()
+                    .any(|s| s.season_number == season.season_number)
+        };
+        if js_truthy(series.get("monitored")) && seasons.iter().any(missing) {
+            let waiting =
+                requested_seasons(&self.scan.job.state.db, tmdb_id, Slot::quality(four_k)).await?;
+            for season in &mut seasons {
+                if waiting.contains(&season.season_number) && missing(season) {
+                    season.processing = true;
+                }
+            }
+        }
+        {
+            let mut pursued = lock(&self.pursued);
+            for season in seasons.iter().filter(|s| s.processing) {
+                pursued
+                    .processing
+                    .entry((tmdb_id, four_k))
+                    .or_default()
+                    .insert(season.season_number);
+            }
+        }
         self.scan
             .process_show(
                 tmdb_id,
@@ -867,6 +872,23 @@ where
     Ok(show)
 }
 
+/// Approved seasons still awaited for this copy of the show.
+async fn requested_seasons(db: &Db, tmdb_id: i64, slot: Slot) -> Result<BTreeSet<i64>> {
+    let rows = db
+        .rows(
+            &format!(
+                r#"SELECT DISTINCT CAST(s."seasonNumber" AS BIGINT) AS "season" FROM "season_request" s INNER JOIN "media_request" r ON r."id" = s."requestId" INNER JOIN "media" m ON m."id" = r."mediaId" WHERE m."mediaType" = 'tv' AND m."tmdbId" = ?1 AND r."status" = ?2 AND s."status" = ?2 AND {}"#,
+                slot.sql("r")
+            ),
+            &[Bind::Int(tmdb_id), Bind::Int(APPROVED)],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get("season").and_then(Value::as_i64))
+        .collect())
+}
+
 /// The seasons with episodes that approved requests of one slot still wait
 /// for, without those Watch Ahead found unmonitored in Sonarr.
 async fn requested_episode_seasons(db: &Db, tmdb_id: i64, slot: Slot) -> Result<BTreeSet<i64>> {
@@ -1041,6 +1063,71 @@ mod tests {
                 json!({ "id": id, "title": "Movie", "release_date": "2011-04-17" }),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sonarr_preserves_approved_request_until_season_is_listed() -> Result<()> {
+        use crate::dbtx::scratch::ints;
+        use crate::jobs::availability_sync::tests::{harness, serve, ADMIN};
+        use crate::lifecycle::DECLINED;
+
+        let _run = ARR_SCANS.lock().await;
+        for id in [71121, 71122, 71123] {
+            let show = json!({
+                "id": id, "name": "Upcoming", "external_ids": {"tvdb_id": id},
+                "seasons": [{"season_number": 1, "episode_count": 0, "air_date": "2999-01-01"}, {"season_number": 2, "episode_count": 0}]
+            });
+            crate::tmdb::remember_title_for_tests("tv", id, "en", show.clone());
+            crate::tmdb::remember_scan_for_tests(
+                &format!("/tv/{id}"),
+                &[
+                    ("language", "en"),
+                    ("append_to_response", "keywords,external_ids"),
+                ],
+                show,
+            );
+        }
+        let port = serve(vec![("/api/v3/series", 200, r#"[
+            {"id":1,"tvdbId":71121,"monitored":true,"seasons":[]},
+            {"id":2,"tvdbId":71122,"monitored":true,"seasons":[{"seasonNumber":1,"monitored":false}]},
+            {"id":3,"tvdbId":71123,"monitored":false,"seasons":[]}
+        ]"#)]).await?;
+        let h = harness(
+            "sonarr-upcoming",
+            json!({"sonarr": [radarr(port, 0, "")]}),
+            &[
+                ADMIN,
+                r#"INSERT INTO "media" ("id","mediaType","tmdbId","tvdbId","status") VALUES (1,'tv',71121,71121,3),(2,'tv',71122,71122,3),(3,'tv',71123,71123,3)"#,
+                r#"INSERT INTO "media_request" ("id","status","type","mediaId","requestedById") VALUES (1,2,'tv',1,1),(2,2,'tv',2,1),(3,2,'tv',3,1)"#,
+                r#"INSERT INTO "season_request" ("seasonNumber","status","requestId") VALUES (1,2,1),(1,2,2),(1,2,3)"#,
+            ],
+        ).await?;
+        run_sonarr(&h.job).await?;
+        let db = &h.scratch.db;
+        assert!(
+            requested_seasons(db, 71121, Slot::Uhd).await?.is_empty(),
+            "an HD request does not protect a 4K season"
+        );
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media_request" ORDER BY "id""#).await?,
+            [APPROVED, DECLINED, DECLINED],
+            "only the monitored series with an unlisted season should stay approved"
+        );
+        assert_eq!(
+            ints(
+                db,
+                r#"SELECT "status" FROM "season" WHERE "mediaId" = 1 ORDER BY "seasonNumber""#
+            )
+            .await?,
+            [PROCESSING, UNKNOWN],
+            "only the requested season should be processing"
+        );
+        assert_eq!(
+            ints(db, r#"SELECT "status" FROM "media" WHERE "id" = 1"#).await?,
+            [PROCESSING],
+            "the approved series should still be processing"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1421,51 +1508,6 @@ mod tests {
                 }
             ],
             "aired season 1 is downloaded, season 2 is wanted"
-        );
-    }
-
-    #[test]
-    fn monitored_series_waits_for_sonarr_to_list_requested_seasons() {
-        let requested = BTreeSet::new();
-        let upcoming = sonarr_seasons(&[(1, 0)], &[], false, &requested);
-        let mut waiting = Pursued::default();
-        waiting.record_series((10, false), true, &upcoming, &[]);
-        assert!(
-            !waiting.abandoned(true, 10, false, None),
-            "the series is still monitored"
-        );
-        assert!(
-            !waiting.abandoned(true, 10, false, Some(1)),
-            "Sonarr has not listed season 1 yet"
-        );
-        assert!(
-            waiting.abandoned(true, 10, true, Some(1)),
-            "HD does not protect a 4K request"
-        );
-
-        let mut stopped = Pursued::default();
-        stopped.record_series((10, false), false, &upcoming, &[]);
-        assert!(
-            stopped.abandoned(true, 10, false, None),
-            "the series is no longer monitored"
-        );
-        assert!(
-            stopped.abandoned(true, 10, false, Some(1)),
-            "the season may reset too"
-        );
-
-        let sonarr = [json!({"seasonNumber": 1, "monitored": false})];
-        let seasons = sonarr_seasons(&[(1, 8), (2, 6)], &sonarr, false, &requested);
-        let listed = sonarr_seasons(&[(1, 0)], &sonarr, false, &requested);
-        let mut mixed = Pursued::default();
-        mixed.record_series((10, false), true, &seasons, &listed);
-        assert!(
-            mixed.abandoned(true, 10, false, Some(1)),
-            "Sonarr explicitly unmonitored season 1"
-        );
-        assert!(
-            !mixed.abandoned(true, 10, false, Some(2)),
-            "season 2 is still missing"
         );
     }
 
