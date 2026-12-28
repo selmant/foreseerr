@@ -17,6 +17,7 @@ import { useIntl } from 'react-intl';
  * the pairing is kept here.
  */
 const SCHEME = 'foreseerr-player';
+export const PLAYER_SETTINGS_PATH = '/player-settings';
 
 const messages = defineMessages('context.foreseerrPlayer', {
   notLinked:
