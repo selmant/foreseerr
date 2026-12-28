@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::db::MediaRow;
 use crate::jellyfin::{hostname, js_trim, Item, MAX_SAFE_INTEGER};
+use crate::libraryversions::PlayOrder;
 use crate::media::{js_string, media_url};
 use crate::settings::public::truthy;
 use crate::settings::Settings;
@@ -210,6 +211,25 @@ pub fn media_url_for_item(settings: &Settings, item_id: &str) -> Option<String> 
         encode_uri_component(item_id),
         encode_uri_component(&server_id)
     ))
+}
+
+/// `versions`: the versions of a movie or an episode in the order the user
+/// is offered them, each with its link. `None` when it has one, or when
+/// `item` was listed without its `MediaSources`.
+#[must_use]
+pub fn versions_of(item: &Item, order: &PlayOrder, settings: &Settings) -> Option<Value> {
+    let versions = order.versions(item)?;
+    let list = versions.into_iter().map(|version| {
+        let mut out = JsObj::default();
+        out.set(
+            "mediaUrl",
+            media_url_for_item(settings, &version.id).map(Value::from),
+        );
+        out.put("jellyfinItemId", Value::from(version.id));
+        out.set("name", version.name.map(Value::from));
+        out.to_value()
+    });
+    Some(Value::Array(list.collect()))
 }
 
 /// The `Media` columns the library routes read, with the `@AfterLoad`
@@ -456,6 +476,7 @@ pub fn display_fields(title: &mut JsObj, item: &Item) {
 pub fn title_from_item(
     item: &Item,
     media: Option<&MediaInfo>,
+    order: &PlayOrder,
     settings: &Settings,
 ) -> Result<JsObj, String> {
     let tmdb_id = match media {
@@ -497,6 +518,7 @@ pub fn title_from_item(
         item.user_raw("PlaybackPositionTicks").cloned(),
     );
     display_fields(&mut title, item);
+    title.set("versions", versions_of(item, order, settings));
     Ok(title)
 }
 
@@ -512,6 +534,9 @@ pub struct PlayTarget {
     /// `startPositionTicks`.
     pub start: Option<Value>,
 }
+
+/// The chosen episode, for its versions.
+pub type Chosen<'a> = (PlayTarget, &'a Item);
 
 fn in_progress_episode(episode: &Item) -> bool {
     if !episode.has_user_data() || episode.played() {
@@ -541,23 +566,24 @@ fn sort_episodes<'a>(episodes: &[&'a Item]) -> Vec<&'a Item> {
     sorted
 }
 
-fn up_next(episode: &Item) -> PlayTarget {
-    PlayTarget {
+fn up_next(episode: &Item) -> Chosen<'_> {
+    let target = PlayTarget {
         play_item_id: episode.id().to_owned(),
         subtitle: format!("Up next {}", format_sxe(episode)),
         progress: episode.user_num("PlayedPercentage").map(percent),
         start: episode.user_raw("PlaybackPositionTicks").cloned(),
-    }
+    };
+    (target, episode)
 }
 
 /// `resolveSeriesPlayTarget`: in progress, then next unwatched, then the
 /// first non-special episode to rewatch.
 #[must_use]
-pub fn resolve_series_play_target(
+pub fn resolve_series_play_target<'a>(
     series_id: &str,
-    episodes: &[&Item],
-    resume: &[&Item],
-) -> Option<PlayTarget> {
+    episodes: &[&'a Item],
+    resume: &[&'a Item],
+) -> Option<Chosen<'a>> {
     let belongs = |e: &&Item| {
         e.str("SeriesId")
             .is_none_or(|s| s.is_empty() || s == series_id)
@@ -579,29 +605,36 @@ pub fn resolve_series_play_target(
         .find(|e| e.int("ParentIndexNumber").unwrap_or(0) >= 1)
         .copied()
         .unwrap_or(first);
-    Some(PlayTarget {
+    let target = PlayTarget {
         play_item_id: rewatch.id().to_owned(),
         subtitle: format!("Rewatch {}", format_sxe(rewatch)),
         progress: None,
         start: None,
-    })
+    };
+    Some((target, rewatch))
 }
 
 /// The next-up episode as a play target (`progressFromItem` here, not the
 /// percentage-only variant).
 #[must_use]
-pub fn next_up_target(item: &Item) -> PlayTarget {
-    PlayTarget {
+pub fn next_up_target(item: &Item) -> Chosen<'_> {
+    let target = PlayTarget {
         play_item_id: item.id().to_owned(),
         subtitle: format!("Up next {}", format_sxe(item)),
         progress: progress_from_item(item),
         start: item.user_raw("PlaybackPositionTicks").cloned(),
-    }
+    };
+    (target, item)
 }
 
-/// `applyPlayTarget`.
-pub fn apply_play_target(title: &mut JsObj, target: Option<PlayTarget>) {
-    let Some(target) = target else {
+/// `applyPlayTarget`, with the versions of the episode.
+pub fn apply_play_target(
+    title: &mut JsObj,
+    target: Option<Chosen<'_>>,
+    order: &PlayOrder,
+    settings: &Settings,
+) {
+    let Some((target, episode)) = target else {
         return;
     };
     let subtitle = title
@@ -617,6 +650,7 @@ pub fn apply_play_target(title: &mut JsObj, target: Option<PlayTarget>) {
     title.set("subtitle", subtitle);
     title.set("progressPercent", progress);
     title.set("startPositionTicks", start);
+    title.set("versions", versions_of(episode, order, settings));
 }
 
 /// An episode started and not nearly finished, as the resume lookups test.
@@ -658,7 +692,12 @@ pub fn series_of(title: &JsObj) -> String {
 /// The first pass of `enrichSeriesPlayTargets`: series rows take a target
 /// from the resume or next-up lists when they have one.
 #[must_use]
-pub fn quick_targets(titles: Vec<JsObj>, resume: &[Item], next_up: &[Item]) -> Vec<JsObj> {
+pub fn quick_targets(
+    titles: Vec<JsObj>,
+    (resume, next_up): (&[Item], &[Item]),
+    order: &PlayOrder,
+    settings: &Settings,
+) -> Vec<JsObj> {
     let resume_map = by_series(resume, resumable);
     let next_map = by_series(next_up, |_| true);
     titles
@@ -676,9 +715,9 @@ pub fn quick_targets(titles: Vec<JsObj>, resume: &[Item], next_up: &[Item]) -> V
             title.put("jellyfinSeriesId", Value::from(series.clone()));
             if let Some(hit) = find(&resume_map) {
                 let target = resolve_series_play_target(&series, &[&hit], &[&hit]);
-                apply_play_target(&mut title, target);
+                apply_play_target(&mut title, target, order, settings);
             } else if let Some(hit) = find(&next_map) {
-                apply_play_target(&mut title, Some(next_up_target(&hit)));
+                apply_play_target(&mut title, Some(next_up_target(&hit)), order, settings);
             }
             title
         })
@@ -689,6 +728,26 @@ pub fn quick_targets(titles: Vec<JsObj>, resume: &[Item], next_up: &[Item]) -> V
 #[must_use]
 pub fn filter_playable(titles: Vec<JsObj>) -> Vec<JsObj> {
     titles.into_iter().filter(has_play_target).collect()
+}
+
+/// Give the titles whose movie or episode is among `items` its versions.
+#[must_use]
+pub fn with_versions(
+    titles: Vec<JsObj>,
+    items: &[Item],
+    order: &PlayOrder,
+    settings: &Settings,
+) -> Vec<JsObj> {
+    titles
+        .into_iter()
+        .map(|mut title| {
+            let played = title.str("playItemId");
+            if let Some(item) = items.iter().find(|item| Some(item.id()) == played) {
+                title.set("versions", versions_of(item, order, settings));
+            }
+            title
+        })
+        .collect()
 }
 
 /// `hydrateForgottenLibraryTitles`.
@@ -814,7 +873,16 @@ pub fn browse_params(
         ),
         ("StartIndex", query.skip.to_string()),
         ("Limit", query.take.to_string()),
-        ("Fields", String::from(crate::jellyfin::BROWSE_ITEM_FIELDS)),
+        (
+            "Fields",
+            // Search results have a play button; the cards of the library
+            // open the details, which ask for the versions themselves.
+            if query.q.is_some() {
+                format!("{},MediaSources", crate::jellyfin::BROWSE_ITEM_FIELDS)
+            } else {
+                String::from(crate::jellyfin::BROWSE_ITEM_FIELDS)
+            },
+        ),
     ];
     if let Some(q) = &query.q {
         params.push(("SearchTerm", q.clone()));
@@ -926,7 +994,7 @@ mod tests {
             "ProviderIds": {"Tmdb": "77"},
             "UserData": {"PlaybackPositionTicks": 9_000_000_000_u64, "Played": false}
         }))?;
-        let title = title_from_item(&episode, None, &settings()?)?;
+        let title = title_from_item(&episode, None, &PlayOrder::default(), &settings()?)?;
         assert_eq!(
             crate::tmdb::js_numbers(title.to_value()).to_string(),
             r#"{"tmdbId":77,"mediaType":"tv","jellyfinItemId":"ep","playItemId":"ep","jellyfinSeriesId":"ser","title":"Show","subtitle":"S1E2 · Show","mediaUrl":"http://jf:8096/web/index.html#!/details?id=ep&context=home&serverId=srv%20id","progressPercent":33,"startPositionTicks":9000000000,"watched":false,"inProgress":true,"posterUrl":"/api/v1/library/items/ser/images/primary","runtimeMinutes":45,"inspectorItemId":"ser"}"#,
@@ -951,7 +1019,7 @@ mod tests {
         let refs: Vec<&Item> = eps.iter().collect();
         let target = resolve_series_play_target("s", &refs, &[]);
         assert_eq!(
-            target.map(|t| (t.play_item_id, t.subtitle)),
+            target.map(|(t, _)| (t.play_item_id, t.subtitle)),
             Some((String::from("e1"), String::from("Rewatch S1E1"))),
             "rewatch skips specials"
         );
@@ -966,7 +1034,7 @@ mod tests {
         let refs: Vec<&Item> = next.iter().collect();
         let target = resolve_series_play_target("s", &refs, &[]);
         assert_eq!(
-            target.map(|t| (t.play_item_id, t.subtitle, t.progress)),
+            target.map(|(t, _)| (t.play_item_id, t.subtitle, t.progress)),
             Some((String::from("b"), String::from("Up next S1E2"), Some(0.0))),
             "next unwatched"
         );
@@ -979,25 +1047,32 @@ mod tests {
     }
 
     #[test]
-    fn apply_keeps_key_order() {
+    fn apply_keeps_key_order() -> Result<(), String> {
+        let episode = item(&json!({"Id": "x", "Type": "Episode"}))?;
         let mut title = JsObj::default();
         title.put("mediaType", Value::from("tv"));
         title.set("subtitle", None);
         title.put("posterUrl", Value::from("p"));
         apply_play_target(
             &mut title,
-            Some(PlayTarget {
-                play_item_id: String::from("x"),
-                subtitle: String::from("Up next S1E1"),
-                progress: None,
-                start: None,
-            }),
+            Some((
+                PlayTarget {
+                    play_item_id: String::from("x"),
+                    subtitle: String::from("Up next S1E1"),
+                    progress: None,
+                    start: None,
+                },
+                &episode,
+            )),
+            &PlayOrder::default(),
+            &settings()?,
         );
         assert_eq!(
             title.to_value().to_string(),
             r#"{"mediaType":"tv","subtitle":"Up next S1E1","posterUrl":"p","playItemId":"x"}"#,
             "subtitle keeps its place"
         );
+        Ok(())
     }
 
     #[test]
@@ -1018,7 +1093,7 @@ mod tests {
         let text: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(
             text.join("&"),
-            "userId=u1&IncludeItemTypes=Series&Recursive=true&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&Years=1999,2000,2001",
+            "userId=u1&IncludeItemTypes=Series&Recursive=true&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount,MediaSources&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&Years=1999,2000,2001",
             "params"
         );
         assert_eq!(

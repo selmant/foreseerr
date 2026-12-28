@@ -136,10 +136,41 @@ again instead. Deleting a server with a version name declines its open requests
 and takes it out of every user's setting. A user left without a version follows
 the default again.
 
+##### Named versions in your Jellyfin library
+
+Jellyfin can show both copies as one title with two versions. Foreseerr can scan
+such a library: a file whose version label is the version name of a server
+belongs to that server, and never makes the standard version available. If the
+named version is all there is of a movie, season, or episode, the standard one
+can still be requested. A title with any other version counts as usual.
+
+Foreseerr reads the label from the file name, so name the files the way Jellyfin
+documents it. With the version name `Dub`:
+
+| | File |
+| --- | --- |
+| Movie | `Movie (2020)/Movie (2020) - Dub.mkv` |
+| Episode | `Show/Season 01/Show - S01E01 - Dub.mkv` or `Show - S01E01 - Title - Dub.mkv` |
+
+- A movie file has to start with the exact name of its folder.
+- The label has to be the whole version name. Upper and lower case and extra
+  spaces don't matter. `Dub 1080p` is another label.
+- Movies are compared with the Radarr names and series with the Sonarr names.
+- When a title has several versions, each user can choose
+  [which one plays first](/using-seerr/users/editing-users#version-to-play-first).
+- When you change the version name, rename the files too. Until then they count
+  as the standard version.
+- Titles that an earlier scan already marked as available because of a named
+  version are corrected by the **Media Availability Sync** job, unless your
+  default Radarr/Sonarr has them. A season with only some episodes in another
+  version becomes partially available. Sync checks previously stored Jellyfin IDs even if you have disabled their
+  libraries. It searches only enabled libraries for additional matches.
+
 :::warning
-Leave the media server library that holds this server's files disabled in
-Foreseerr. Otherwise the library scan counts those files as the standard
-version.
+If this server's files are in a library of their own and don't carry the label,
+leave that library disabled in Foreseerr. The same goes for Plex, where
+Foreseerr can't tell the versions apart. Otherwise the library scan counts those
+files as the standard version.
 :::
 
 :::warning

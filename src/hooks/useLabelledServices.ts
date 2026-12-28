@@ -7,6 +7,7 @@ import {
 import type { MediaRequest } from '@shared/entity/MediaRequest';
 import type { RequestTarget } from '@shared/interfaces/api/requestInterfaces';
 import type { ServiceCommonServer } from '@shared/interfaces/api/serviceInterfaces';
+import { uniqBy } from 'lodash';
 import { useCallback, useMemo } from 'react';
 import { useIntl } from 'react-intl';
 import useSWR from 'swr';
@@ -33,6 +34,20 @@ export const useHasLabelledServices = (): boolean => {
   const movie = useLabelledServices('movie');
   const tv = useLabelledServices('tv');
   return movie.length > 0 || tv.length > 0;
+};
+
+/** How a version name reads: case and extra spaces make no other name. */
+const readsAs = (name: string) =>
+  name.trim().split(/\s+/).join(' ').toLowerCase();
+
+/** The version names of the labelled servers of both types, each once. */
+export const useVersionNames = (): string[] => {
+  const movie = useLabelledServices('movie');
+  const tv = useLabelledServices('tv');
+  return useMemo(() => {
+    const names = [...movie, ...tv].map((server) => server.buttonLabel.trim());
+    return uniqBy(names, readsAs);
+  }, [movie, tv]);
 };
 
 /**

@@ -24,6 +24,8 @@ pub mod env;
 pub mod episodeorder;
 #[cfg(test)]
 pub mod fakearr;
+#[cfg(test)]
+pub mod fakejellyfin;
 pub mod github;
 pub mod i18n;
 pub mod imagecache;
@@ -35,6 +37,7 @@ pub mod jsval;
 pub mod library;
 pub mod libraryimagecache;
 pub mod librarymap;
+pub mod libraryversions;
 pub mod lifecycle;
 pub mod logfile;
 pub mod mapping;
@@ -171,6 +174,9 @@ async fn run() -> Result<u8> {
     routes::procstate::register(&state);
     runtime::desktop::attach(&state);
     standalone::after_state(&state, boot).await?;
+    if let Err(err) = routes::arrsettings::finish_label_change(&state).await {
+        tracing::error!("Pending playback choices will retry on the next edit: {err:#}");
+    }
     jobs::scheduler::start_at_boot(&state);
     // Node's `ensureMappingLayer()` at startup, with the jobs. The desktop
     // runtime skips it with the other startup jobs.

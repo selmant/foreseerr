@@ -52,6 +52,30 @@ The rating picker lets you choose any score from **1–10**, then **Save rating*
 Open **Watch tracking** to see each service’s status and rating, refresh it,
 or open tracking settings. See [Watch tracking](watch-tracking.md).
 
+## Several versions of a title
+
+When Jellyfin has more than one version of a movie or an episode, the play
+button has a menu next to it. The button starts your default version, and the
+menu lists all of them by name. You find it on the Overview shelves, in the
+title panel and its episodes, in search results, and on the movie page and the
+episodes of a series page. On a touch screen, open the poster first. A title
+with one version has only the button.
+
+Your default is **Version to Play First** under **User Settings → General**. It
+is there once a server has a
+[version name](/using-seerr/settings/services#version-name-optional); without
+one, the button starts the version Jellyfin puts first. A version you have
+started resumes first, also when it isn't your default. See
+[Version to Play First](/using-seerr/users/editing-users#version-to-play-first).
+
+While another version is half watched, Jellyfin's own page of a title selects
+that one, also when you pick the main version from the menu in a browser. Change
+it there under **Version**.
+
+The watch button of a series page opens the series itself. Pick a version there
+or in the list of episodes. Links in the calendar, the request list and issues
+open the title without choosing a version.
+
 ## Browse
 
 **Library → Browse** searches and filters the Jellyfin library: watch status

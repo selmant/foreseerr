@@ -3,7 +3,11 @@ import Badge from '@app/components/Common/Badge';
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
-import { handleLibraryPlayClick } from '@app/components/Library/libraryPlayAction';
+import {
+  handleLibraryPlayClick,
+  playFirst,
+} from '@app/components/Library/libraryPlayAction';
+import PlayVersions from '@app/components/Library/PlayVersions';
 import useLibraryItem from '@app/components/Library/useLibraryItem';
 import RequestModal from '@app/components/RequestModal';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
@@ -427,6 +431,11 @@ const Season = ({
               );
               const isWatching = watchingEpisodeId === episode.id;
               const libraryEpisode = libraryEpisodes.get(episode.episodeNumber);
+              const first = playFirst(
+                libraryEpisode?.versions,
+                libraryEpisode?.jellyfinItemId,
+                libraryEpisode?.mediaUrl
+              );
               // Without a writable watch provider, Jellyfin still knows.
               const showLibraryWatched =
                 !watchStatus?.available && Boolean(libraryEpisode?.watched);
@@ -436,7 +445,8 @@ const Season = ({
                 (libraryEpisode?.progressPercent ?? 0) > 0
                   ? Math.min(libraryEpisode?.progressPercent ?? 0, 100)
                   : 0;
-              const requestStatusPresentation = libraryEpisode
+              const hasStandard = libraryEpisode && !libraryEpisode.namedOnly;
+              const requestStatusPresentation = hasStandard
                 ? {
                     label: messages.available,
                     badgeType: 'success' as const,
@@ -506,36 +516,41 @@ const Season = ({
                     )}
                     {(libraryEpisode?.mediaUrl ||
                       watchStatus?.available ||
-                      (canRequest && !isRequested && !libraryEpisode)) && (
+                      (canRequest && !isRequested && !hasStandard)) && (
                       <div className="mt-3 flex flex-wrap items-center gap-2">
                         {libraryEpisode?.mediaUrl && (
-                          <Button
-                            as="a"
-                            href={libraryEpisode.mediaUrl}
-                            buttonType="primary"
-                            buttonSize="sm"
-                            aria-label={`${intl.formatMessage(
-                              messages.play
-                            )} ${episodeCode}`}
-                            onClick={(event) =>
-                              handleLibraryPlayClick(event, play, {
-                                provider: 'jellyfin',
-                                itemId: libraryEpisode.jellyfinItemId,
-                                fallbackUrl: libraryEpisode.mediaUrl as string,
-                                label: `${episodeCode} ${episode.name}`,
-                                quality: 'standard',
-                              })
-                            }
+                          <PlayVersions
+                            versions={libraryEpisode.versions}
+                            title={`${episodeCode} ${episode.name}`}
                           >
-                            <PlayIcon />
-                            <span>
-                              {intl.formatMessage(
-                                resumePercent > 0
-                                  ? messages.resume
-                                  : messages.play
-                              )}
-                            </span>
-                          </Button>
+                            <Button
+                              as="a"
+                              href={first.url}
+                              buttonType="primary"
+                              buttonSize="sm"
+                              aria-label={`${intl.formatMessage(
+                                messages.play
+                              )} ${episodeCode}`}
+                              onClick={(event) =>
+                                handleLibraryPlayClick(event, play, {
+                                  provider: 'jellyfin',
+                                  itemId: first.itemId as string,
+                                  fallbackUrl: first.url as string,
+                                  label: `${episodeCode} ${episode.name}`,
+                                  quality: 'standard',
+                                })
+                              }
+                            >
+                              <PlayIcon />
+                              <span>
+                                {intl.formatMessage(
+                                  resumePercent > 0
+                                    ? messages.resume
+                                    : messages.play
+                                )}
+                              </span>
+                            </Button>
+                          </PlayVersions>
                         )}
                         {watchStatus?.available && (
                           <Button
@@ -570,7 +585,7 @@ const Season = ({
                             </span>
                           </Button>
                         )}
-                        {canRequest && !isRequested && !libraryEpisode && (
+                        {canRequest && !isRequested && !hasStandard && (
                           <Button
                             type="button"
                             buttonType="primary"

@@ -1,6 +1,7 @@
 import {
   handleLibraryPlayClick,
   navigatePlayFallback,
+  playFirst,
   shouldNavigatePlayFallback,
 } from '@app/components/Library/libraryPlayAction';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
@@ -20,8 +21,9 @@ const useLibraryPlay = () => {
       item: LibraryTitle,
       onNeedInspector?: (item: LibraryTitle) => void
     ) => {
-      let itemId = item.playItemId;
-      let fallbackUrl = item.mediaUrl ?? '';
+      const first = playFirst(item.versions, item.playItemId, item.mediaUrl);
+      let itemId = first.itemId;
+      let fallbackUrl = first.url ?? '';
       let label = item.subtitle || item.title;
       let alreadyPreventedDefault = false;
 
@@ -36,8 +38,13 @@ const useLibraryPlay = () => {
           const { data } = await axios.get<LibraryItemInspectorResponse>(
             `/api/v1/library/items/${inspectorId}`
           );
-          itemId = data.playItemId;
-          fallbackUrl = data.playUrl ?? data.mediaUrl ?? fallbackUrl;
+          const next = playFirst(
+            data.versions,
+            data.playItemId,
+            data.playUrl ?? data.mediaUrl
+          );
+          itemId = next.itemId;
+          fallbackUrl = next.url ?? fallbackUrl;
           label = data.subtitle || data.title || label;
         } catch {
           onNeedInspector?.(item);

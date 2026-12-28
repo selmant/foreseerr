@@ -9,9 +9,10 @@ use super::nodestate::{
     Field, NativeFut, Ty,
 };
 use super::{Outcome, Ready, Table};
+use crate::libraryversions::rename_play_version;
 use crate::requesttargets;
 use crate::servarr::api_timeout;
-use crate::serviceslot::{self, button_label};
+use crate::serviceslot::{self, button_label, reads_as};
 use crate::settings::public::truthy;
 
 /// This module's routes.
@@ -284,10 +285,6 @@ fn refuse_shared_instance(
 /// the standard copy's: the name is all that tells the versions of a title
 /// apart in the UI and in notifications. `index` is the entry being replaced.
 fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> Result<(), String> {
-    let reads_as = |label: &str| {
-        let words: Vec<&str> = label.split_whitespace().collect();
-        words.join(" ").to_lowercase()
-    };
     let Some(label) = button_label(server) else {
         return Ok(());
     };
@@ -306,6 +303,57 @@ fn refuse_shared_label(list: &[Value], index: Option<usize>, server: &Value) -> 
         "\"{}\" already has the version name \"{label}\". Choose another one.",
         twin.get("name").and_then(Value::as_str).unwrap_or("")
     ))
+}
+
+// Persist the handoff with the settings edit. Replaying the SQL is safe
+// after a crash, even if only the settings cleanup failed.
+const PENDING: &str = "pendingPlayVersionChange";
+static LABEL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn finish_label_change(state: &crate::state::AppState) -> anyhow::Result<()> {
+    let settings = state.settings.current().await?;
+    let Some(change) = settings.data().get(PENDING) else {
+        return Ok(());
+    };
+    let (old, new): (String, Option<String>) = serde_json::from_value(change.clone())?;
+    rename_play_version(&state.db, &old, new.as_deref()).await?;
+    state
+        .settings
+        .update(|doc| {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.remove(PENDING);
+            }
+        })
+        .await
+}
+
+async fn finish_change(ctx: &Ready<'_>) -> Result<(), Outcome> {
+    finish_label_change(ctx.state).await.map_err(|err| {
+        tracing::error!("Updating saved playback choices failed: {err:#}");
+        ctx.error(
+            500,
+            "Unable to update playback choices. Retry to finish the change.",
+        )
+    })
+}
+
+pub(super) async fn label_guard(
+    ctx: &Ready<'_>,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, Outcome> {
+    let guard = LABEL_LOCK.lock().await;
+    finish_change(ctx).await?;
+    Ok(guard)
+}
+
+/// Whether a server of either kind still has this version name. Users choose
+/// one name for the films and the series.
+fn names_a_server(doc: &Value, label: &str) -> bool {
+    ["/radarr", "/sonarr"].iter().any(|section| {
+        serviceslot::servers_in(doc, section)
+            .iter()
+            .filter_map(button_label)
+            .any(|other| reads_as(other) == reads_as(label))
+    })
 }
 
 /// `settings.<kind>.findIndex((r) => r.id === Number(req.params.id))`.
@@ -426,6 +474,10 @@ async fn create(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     if let Err(why) = settle_label(&mut body, None) {
         return ctx.error(400, why);
     }
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     let labelled = body.contains_key("buttonLabel");
     let floor = match serviceslot::highest_used_id(&ctx.state.db, kind.media_type(), labelled).await
     {
@@ -466,12 +518,17 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         Err(why) => return Outcome::forward(why),
     };
     let _server = serviceslot::write_guard(kind.media_type(), id).await;
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     let updated = mutate(ctx, |doc| {
         let list = server_list(doc, kind)?;
         let Some(index) = find_index(list, id) else {
             return Err(Box::new(not_found(ctx)));
         };
         settle_label(&mut body, list.get(index)).map_err(|why| Box::new(ctx.error(400, why)))?;
+        let old = list.get(index).and_then(button_label).map(str::to_owned);
         clear_defaults(list, &body);
         body.insert(String::from("id"), Value::from(id));
         let updated = Value::Object(body);
@@ -494,13 +551,25 @@ async fn update(ctx: &Ready<'_>, kind: Kind) -> Outcome {
             )));
         }
         *slot = updated.clone();
+        if let Some(change) = old
+            .zip(button_label(&updated).map(str::to_owned))
+            .filter(|(old, new)| old != new && !names_a_server(doc, old))
+        {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(PENDING.to_owned(), serde_json::json!(change));
+            }
+        }
         Ok(updated)
     })
     .await;
-    match updated {
-        Ok(updated) => ctx.json(&updated),
-        Err(outcome) => outcome,
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(outcome) => return outcome,
+    };
+    if let Err(outcome) = finish_change(ctx).await {
+        return outcome;
     }
+    ctx.json(&updated)
 }
 
 /// `DELETE /settings/<kind>/{id}`: the removed server. A labelled one
@@ -519,6 +588,10 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
     // marked failed.
     let _server = serviceslot::write_guard(kind.media_type(), id).await;
     let _guard = super::requestcreate::REQUEST_LOCK.lock().await;
+    let _labels = match label_guard(ctx).await {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
+    };
     // The settings write removes the routing destination and records the
     // unfinished commit together. An interrupted DELETE can be repeated by ID.
     let marker = serviceslot::retirement_key(kind.media_type(), id);
@@ -550,6 +623,11 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         };
         let removed = list.remove(index);
         requesttargets::forget_default(doc, kind.media_type(), id);
+        if let Some(old) = button_label(&removed).filter(|old| !names_a_server(doc, old)) {
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert(PENDING.to_owned(), serde_json::json!([old, null]));
+            }
+        }
         if retirement.is_some() {
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert(marker.clone(), Value::Bool(true));
@@ -587,6 +665,9 @@ async fn delete(ctx: &Ready<'_>, kind: Kind) -> Outcome {
         }
     }
     forget_releases(ctx, kind, id).await;
+    if let Err(outcome) = finish_change(ctx).await {
+        return outcome;
+    }
     ctx.json(&removed)
 }
 
@@ -1425,6 +1506,81 @@ mod tests {
             requesttargets::effective(&settings, None, "movie"),
             [serviceslot::Slot::Standard],
             "for everybody"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_renamed_version_still_plays_first() -> anyhow::Result<()> {
+        let scratch = scratch::sqlite("arrsettings-rename").await?;
+        let db = &scratch.db;
+        let kit = Kit::new("arrsettings-rename", db.clone(), json!({}))?;
+        assert_eq!(add(&kit, server(&json!({}))).await?.0, 201, "the default");
+        let named =
+            |label: &str| dub(&json!({"hostname": "dub", "apiKey": "dub", "buttonLabel": label}));
+        assert_eq!(id_of(&add(&kit, named("Dub")).await?), (201, Some(1)));
+        let sonarr = json!({"sonarr": [{"id": 7, "buttonLabel": "dub"}]});
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, sonarr))
+            .await?;
+        scratch::run(
+            db,
+            &[
+                r#"INSERT INTO "user" ("id", "email", "avatar") VALUES (1, 'a', ''), (2, 'b', ''), (3, 'c', '')"#,
+                r#"INSERT INTO "user_settings" ("userId", "playVersion") VALUES (1, 'DUB'), (2, 'standard'), (3, NULL)"#,
+            ],
+        )
+        .await?;
+        let stored = || async {
+            let rows = r#"SELECT "playVersion" AS "v" FROM "user_settings" ORDER BY "userId""#;
+            let rows = db.rows(rows, &[]).await?;
+            anyhow::Ok(
+                rows.iter()
+                    .map(|r| r.get("v").cloned().unwrap_or_default())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(put(&kit, 1, named("Türkçe")).await?.0, 200, "renamed");
+        assert_eq!(
+            stored().await?,
+            [json!("DUB"), json!("standard"), Value::Null],
+            "Sonarr still has it"
+        );
+        let none = json!({"sonarr": Value::Null});
+        kit.state
+            .settings
+            .update(|doc| crate::settings::merge(doc, none))
+            .await?;
+        assert_eq!(put(&kit, 1, named("Dub")).await?.0, 200, "back");
+        assert_eq!(put(&kit, 1, named("Turkish")).await?.0, 200, "renamed");
+        assert_eq!(
+            stored().await?,
+            [json!("Turkish"), json!("standard"), Value::Null],
+            "whoever played it first still does"
+        );
+        kit.state
+            .settings
+            .update(|doc| {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(PENDING.to_owned(), json!(["Dub", "Turkish"]));
+                }
+            })
+            .await?;
+        db.execute(
+            r#"UPDATE "user_settings" SET "playVersion" = 'Dub' WHERE "userId" = 1"#,
+            &[],
+        )
+        .await?;
+        finish_label_change(&kit.state).await?;
+        assert_eq!(
+            stored().await?,
+            [json!("Turkish"), json!("standard"), Value::Null]
+        );
+        assert_eq!(drop_server(&kit, 1).await?, 200);
+        assert_eq!(
+            stored().await?,
+            [Value::Null, json!("standard"), Value::Null]
         );
         Ok(())
     }

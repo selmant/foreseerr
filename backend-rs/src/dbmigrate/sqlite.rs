@@ -1405,6 +1405,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             "CREATE INDEX \"IDX_media_request_requestGroup\" ON \"media_request\" (\"requestGroup\")",
         ],
     },
+    Migration {
+        timestamp: 1_798_500_000_000,
+        name: "AddPlayVersion1798500000000",
+        queries: &["ALTER TABLE \"user_settings\" ADD \"playVersion\" varchar"],
+    },
 ];
 
 /// `SeerrMigration1759769291608` from `server/lib/overseerrMerge.ts`,

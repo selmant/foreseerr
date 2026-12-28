@@ -503,6 +503,16 @@ components:
           nullable: true
           description: 'Show adult titles in discover, search, person credits, recommendations, AI picks and provider lists. Hidden when unset or false.'
           example: false
+        playVersion:
+          type: string
+          nullable: true
+          description: |
+            The version Play starts of titles that have several: `standard`, or
+            the `buttonLabel` of a Radarr or Sonarr server. With null, and where
+            a title lacks it, the library's order is kept. A partially watched
+            version takes precedence so playback can resume. Only returned while a
+            server has a `buttonLabel`.
+          example: 'standard'
     DiscoverFilterDefaults:
       type: object
       description: >
@@ -3100,6 +3110,19 @@ components:
         results:
           type: number
           example: 100
+    LibraryVersion:
+      type: object
+      description: One version of a movie or an episode
+      required: [jellyfinItemId]
+      properties:
+        jellyfinItemId:
+          type: string
+          description: Version ID. Jellyfin Web may still select another partially watched version.
+        name:
+          type: string
+          description: Left out for the standard version when nothing in its file names it
+        mediaUrl:
+          type: string
     LibraryTitle:
       type: object
       required: [mediaType, jellyfinItemId, title]
@@ -3115,7 +3138,7 @@ components:
           type: string
         playItemId:
           type: string
-          description: Item id Play should send (resolved episode for series rows)
+          description: Fallback item ID when versions is absent (resolved episode for series rows)
         jellyfinSeriesId:
           type: string
           description: Series id for opening the Library series panel
@@ -3164,6 +3187,13 @@ components:
         availableEpisodeCount:
           type: number
           description: Episodes currently present in the library on series rows
+        versions:
+          type: array
+          description: >
+            Play uses the first version’s jellyfinItemId in preference to playItemId. Left
+            out when there is only one or it isn't known.
+          items:
+            $ref: '#/components/schemas/LibraryVersion'
     LibraryBrowseResponse:
       type: object
       required: [pageInfo, results]
@@ -3245,6 +3275,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LibrarySeriesSeason'
+        versions:
+          type: array
+          description: >
+            Every version of what Play starts, the first one to play first. Left
+            out when there is only one or it isn't known.
+          items:
+            $ref: '#/components/schemas/LibraryVersion'
         code:
           type: string
           enum:
@@ -3321,6 +3358,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LibrarySeriesSeason'
+        versions:
+          type: array
+          description: >
+            Every version of what Play starts, the first one to play first. Left
+            out when there is only one or it isn't known.
+          items:
+            $ref: '#/components/schemas/LibraryVersion'
         code:
           type: string
           enum:
@@ -3334,6 +3378,9 @@ components:
       type: object
       required: [jellyfinItemId, name]
       properties:
+        namedOnly:
+          type: boolean
+          description: All sources belong to named servers. The standard episode can still be requested.
         jellyfinItemId:
           type: string
         name:
@@ -3350,6 +3397,13 @@ components:
           type: number
         watched:
           type: boolean
+        versions:
+          type: array
+          description: >
+            Every version of what Play starts, the first one to play first. Left
+            out when there is only one or it isn't known.
+          items:
+            $ref: '#/components/schemas/LibraryVersion'
     LibrarySeasonEpisodesResponse:
       type: object
       required: [jellyfinSeriesId, jellyfinSeasonId, episodes]
@@ -13257,7 +13311,8 @@ paths:
       x-foreseerr: true
       summary: Get library item inspector payload
       description: >
-        Unified movie or series inspector. Episode ids resolve to the parent
+        Unified movie or series inspector. Use tmdb-movie-{id} to look up a movie
+        by TMDB ID in the linked user’s library. Episode ids resolve to the parent
         series. Series play targets use next-up/resume, then first episode for
         rewatch.
       tags:

@@ -23,6 +23,9 @@ pub mod actions;
 
 /// `JELLYFIN_LIBRARY_TIMEOUT_MS`.
 pub const LIBRARY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Jellyfin lists a whole library in one answer, which takes a large one
+/// longer than any other call.
+pub const LIBRARY_LIST_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// `BROWSE_ITEM_FIELDS`.
 pub const BROWSE_ITEM_FIELDS: &str =
@@ -337,6 +340,40 @@ fn items_or_empty(body: &Map<String, Value>) -> Result<Vec<Item>, JfError> {
     }
 }
 
+/// The items of a list that has to be complete: an answer without `Items`,
+/// or with fewer than it counts, says nothing about what isn't in it.
+fn whole(body: &Map<String, Value>) -> Result<Vec<Item>, JfError> {
+    let listed = body
+        .get("Items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| JfError::unsure("a list without its Items"))?;
+    let total = body.get("TotalRecordCount").and_then(safe_int).unwrap_or(0);
+    if i64::try_from(listed.len()).is_ok_and(|count| count < total) {
+        return Err(JfError::unsure("a list that isn't complete"));
+    }
+    items_or_empty(body)
+}
+
+/// The answer of `getEpisodes`, where a missing `Items` throws.
+fn listed_episodes(body: &Map<String, Value>, season_id: &str) -> Result<Vec<Item>, JfError> {
+    match body.get("Items") {
+        None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
+        Some(_) => Ok(of_season(items_or_empty(body)?, season_id)),
+    }
+}
+
+/// The episodes of season `id` that have files.
+fn of_season(items: Vec<Item>, id: &str) -> Vec<Item> {
+    // Some servers answer with other seasons' episodes as well.
+    not_virtual(items)
+        .into_iter()
+        .filter(|item| {
+            item.str("SeasonId")
+                .is_none_or(|season| season.is_empty() || season == id)
+        })
+        .collect()
+}
+
 fn not_virtual(items: Vec<Item>) -> Vec<Item> {
     items
         .into_iter()
@@ -419,6 +456,7 @@ impl JellyfinClient {
         path: &str,
         params: &[(&str, String)],
         accept: &'static str,
+        limit: Duration,
     ) -> Result<reqwest::Response, JfError> {
         let url = axios_url(&self.base, path, params);
         let response = crate::outbound::send_within(
@@ -427,7 +465,7 @@ impl JellyfinClient {
                 .header(AUTHORIZATION, self.auth.clone())
                 .header(CONTENT_TYPE, "application/json")
                 .header(ACCEPT, accept),
-            Some(LIBRARY_TIMEOUT),
+            Some(limit),
         )
         .await
         .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
@@ -439,7 +477,16 @@ impl JellyfinClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Map<String, Value>, JfError> {
-        let response = self.send(path, params, "application/json").await?;
+        self.get_within(path, params, LIBRARY_TIMEOUT).await
+    }
+
+    async fn get_within(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        limit: Duration,
+    ) -> Result<Map<String, Value>, JfError> {
+        let response = self.send(path, params, "application/json", limit).await?;
         let status = response.status().as_u16();
         if !response.status().is_success() {
             return Err(failed(
@@ -447,7 +494,7 @@ impl JellyfinClient {
                 format!("Request failed with status code {status}"),
             ));
         }
-        let bytes = crate::outbound::body(response, Some(LIBRARY_TIMEOUT))
+        let bytes = crate::outbound::body(response, Some(limit))
             .await
             .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
         match serde_json::from_slice::<Value>(&bytes) {
@@ -472,7 +519,7 @@ impl JellyfinClient {
                 &path,
                 &[
                     ("Limit", limit.to_string()),
-                    ("Fields", String::from("ProviderIds,Overview")),
+                    ("Fields", String::from("ProviderIds,Overview,MediaSources")),
                     ("IncludeItemTypes", String::from("Movie,Episode")),
                     ("EnableUserData", String::from("true")),
                     ("SortBy", String::from("DatePlayed")),
@@ -499,7 +546,7 @@ impl JellyfinClient {
                     ("SortBy", String::from("DateCreated")),
                     ("SortOrder", String::from("Descending")),
                     ("Limit", limit.to_string()),
-                    ("Fields", String::from(BROWSE_ITEM_FIELDS)),
+                    ("Fields", format!("{BROWSE_ITEM_FIELDS},MediaSources")),
                     ("EnableUserData", String::from("true")),
                 ],
             )
@@ -526,7 +573,7 @@ impl JellyfinClient {
             ("Limit", limit.to_string()),
             (
                 "Fields",
-                String::from("ProviderIds,Overview,DateCreated,PremiereDate"),
+                String::from("ProviderIds,Overview,DateCreated,PremiereDate,MediaSources"),
             ),
             ("EnableUserData", String::from("true")),
         ];
@@ -549,7 +596,7 @@ impl JellyfinClient {
         let mut params = vec![
             ("UserId", self.user()),
             ("Limit", limit.to_string()),
-            ("Fields", String::from("ProviderIds,Overview")),
+            ("Fields", String::from("ProviderIds,Overview,MediaSources")),
             ("EnableUserData", String::from("true")),
         ];
         if let Some(series) = series_id.filter(|s| !s.is_empty()) {
@@ -566,6 +613,23 @@ impl JellyfinClient {
     ///
     /// When the call fails or the answer is unusual.
     pub async fn items_data(&self, ids: &[String]) -> Result<Vec<Item>, JfError> {
+        let body = self.items_body(ids).await?;
+        body.map_or_else(|| Ok(Vec::new()), |body| items_or_empty(&body))
+    }
+
+    /// [`items_data`](Self::items_data), with an error when Jellyfin leaves
+    /// the list out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_items(&self, ids: &[String]) -> Result<Vec<Item>, JfError> {
+        let body = self.items_body(ids).await?;
+        body.map_or_else(|| Ok(Vec::new()), |body| whole(&body))
+    }
+
+    /// The answer of `getItemsData(ids)`; `None` for no ids.
+    async fn items_body(&self, ids: &[String]) -> Result<Option<Map<String, Value>>, JfError> {
         let mut unique: Vec<&str> = Vec::new();
         for id in ids {
             if !id.is_empty() && !unique.contains(&id.as_str()) {
@@ -573,7 +637,7 @@ impl JellyfinClient {
             }
         }
         if unique.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let body = self
             .get(
@@ -589,7 +653,67 @@ impl JellyfinClient {
                 ],
             )
             .await?;
-        items_or_empty(&body)
+        Ok(Some(body))
+    }
+
+    /// Every film (`movie`) or series (`tv`) of a library with its provider
+    /// ids; those in a box set by themselves, as the library scans list them.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn library_titles(
+        &self,
+        library: &str,
+        media_type: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .get_within(
+                "/Items",
+                &[
+                    ("userId", self.user()),
+                    ("ParentId", library.to_owned()),
+                    (
+                        "IncludeItemTypes",
+                        String::from(include_types(Some(media_type))),
+                    ),
+                    ("Recursive", String::from("true")),
+                    ("collapseBoxSetItems", String::from("false")),
+                    ("Fields", String::from("ProviderIds")),
+                    ("EnableUserData", String::from("false")),
+                    ("EnableImages", String::from("false")),
+                ],
+                LIBRARY_LIST_TIMEOUT,
+            )
+            .await?;
+        Ok(not_virtual(whole(&body)?))
+    }
+
+    /// Look up a film in this user's library without relying on the standard scan.
+    pub(crate) async fn movie_by_tmdb(&self, id: &str) -> Result<Option<Item>, JfError> {
+        let body = self
+            .get(
+                "/Items",
+                &[
+                    ("UserId", self.user()),
+                    ("IncludeItemTypes", String::from("Movie")),
+                    ("Recursive", String::from("true")),
+                    // Some Jellyfin versions ignore provider filters. Fetch
+                    // only IDs first and verify the match before loading details.
+                    ("CollapseBoxSetItems", String::from("false")),
+                    ("Fields", String::from("ProviderIds")),
+                    ("EnableUserData", String::from("false")),
+                    ("EnableImages", String::from("false")),
+                ],
+            )
+            .await?;
+        let found = not_virtual(whole(&body)?)
+            .into_iter()
+            .find(|item| item.is("Movie") && item.provider("Tmdb") == Some(id));
+        match found {
+            Some(item) => self.item_data(item.id()).await,
+            None => Ok(None),
+        }
     }
 
     /// `getItemData(id)`: the first item of the answer.
@@ -601,23 +725,31 @@ impl JellyfinClient {
         Ok(self.items_data(&[id.to_owned()]).await?.into_iter().next())
     }
 
+    /// An item by the user's own view of it. This also finds a version that
+    /// isn't the item's first, which the lists leave out; `None` when the
+    /// user has no such item.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails or the answer is unusual.
+    pub async fn version_data(&self, id: &str) -> Result<Option<Item>, JfError> {
+        let path = format!("/Users/{}/Items/{id}", self.user_id);
+        match self.get(&path, &[]).await {
+            Ok(body) => Item::parse(&Value::Object(body), true).map(Some),
+            Err(JfError::Failed {
+                status: Some(404), ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `getSeasons(seriesId)`, then `(seasons ?? []).filter(s => s?.Id)`.
     ///
     /// # Errors
     ///
     /// When the call fails or the answer is unusual.
     pub async fn seasons(&self, series_id: &str) -> Result<Vec<Item>, JfError> {
-        let path = format!("/Shows/{series_id}/Seasons");
-        let body = self
-            .get(
-                &path,
-                &[
-                    ("userId", self.user()),
-                    ("EnableUserData", String::from("true")),
-                    ("Fields", String::from("ProviderIds,Overview")),
-                ],
-            )
-            .await?;
+        let body = self.seasons_body(series_id).await?;
         let raw = match body.get("Items") {
             None | Some(Value::Null) => return Ok(Vec::new()),
             Some(Value::Array(items)) => items,
@@ -633,35 +765,88 @@ impl JellyfinClient {
         Ok(seasons)
     }
 
+    /// [`seasons`](Self::seasons), with an error when some are left out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_seasons(&self, series_id: &str) -> Result<Vec<Item>, JfError> {
+        whole(&self.seasons_body(series_id).await?)
+    }
+
+    async fn seasons_body(&self, series_id: &str) -> Result<Map<String, Value>, JfError> {
+        self.get(
+            &format!("/Shows/{series_id}/Seasons"),
+            &[
+                ("userId", self.user()),
+                ("EnableUserData", String::from("true")),
+                ("Fields", String::from("ProviderIds,Overview")),
+            ],
+        )
+        .await
+    }
+
     /// `getEpisodes(seriesId, seasonId)`: a missing `Items` throws there.
     ///
     /// # Errors
     ///
     /// When the call fails or the answer is unusual.
     pub async fn episodes(&self, series_id: &str, season_id: &str) -> Result<Vec<Item>, JfError> {
-        let path = format!("/Shows/{series_id}/Episodes");
         let body = self
-            .get(
-                &path,
-                &[
-                    ("seasonId", season_id.to_owned()),
-                    ("userId", self.user()),
-                    ("EnableUserData", String::from("true")),
-                    ("Fields", String::from("ProviderIds,Overview")),
-                ],
-            )
+            .episodes_body(series_id, season_id, "ProviderIds,Overview")
             .await?;
-        match body.get("Items") {
-            None | Some(Value::Null) => Err(failed(None, String::from("Items is missing"))),
-            // Some servers answer with other seasons' episodes as well.
-            Some(_) => Ok(not_virtual(items_or_empty(&body)?)
-                .into_iter()
-                .filter(|item| {
-                    item.str("SeasonId")
-                        .is_none_or(|id| id.is_empty() || id == season_id)
-                })
-                .collect()),
-        }
+        listed_episodes(&body, season_id)
+    }
+
+    /// [`episodes`](Self::episodes) with their versions.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails or the answer is unusual.
+    pub async fn episodes_and_versions(
+        &self,
+        series_id: &str,
+        season_id: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .episodes_body(series_id, season_id, "ProviderIds,Overview,MediaSources")
+            .await?;
+        listed_episodes(&body, season_id)
+    }
+
+    /// [`episodes`](Self::episodes) with their versions, and an error when
+    /// some are left out.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails, or the answer is unusual or incomplete.
+    pub async fn whole_episodes(
+        &self,
+        series_id: &str,
+        season_id: &str,
+    ) -> Result<Vec<Item>, JfError> {
+        let body = self
+            .episodes_body(series_id, season_id, "MediaSources,ProviderIds,Overview")
+            .await?;
+        Ok(of_season(whole(&body)?, season_id))
+    }
+
+    async fn episodes_body(
+        &self,
+        series_id: &str,
+        season_id: &str,
+        fields: &str,
+    ) -> Result<Map<String, Value>, JfError> {
+        self.get(
+            &format!("/Shows/{series_id}/Episodes"),
+            &[
+                ("seasonId", season_id.to_owned()),
+                ("userId", self.user()),
+                ("EnableUserData", String::from("true")),
+                ("Fields", fields.to_owned()),
+            ],
+        )
+        .await
     }
 
     /// `getSeriesEpisodes(seriesId)`.
@@ -920,6 +1105,7 @@ impl JellyfinClient {
                     ("quality", String::from("90")),
                 ],
                 "image/*",
+                LIBRARY_TIMEOUT,
             )
             .await?;
         let status = response.status().as_u16();

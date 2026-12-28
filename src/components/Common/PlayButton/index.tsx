@@ -60,6 +60,7 @@ const PlayButton = ({ links }: PlayButtonProps) => {
             <ButtonWithDropdown.Item
               key={`play-button-dropdown-item-${i}`}
               buttonType="ghost"
+              className="min-h-11"
               href={link.url}
               target="_blank"
               {...renderLink(link)}

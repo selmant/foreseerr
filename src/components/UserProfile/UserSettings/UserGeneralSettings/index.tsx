@@ -10,7 +10,10 @@ import RequestTargetsEdit, {
   lacksTarget,
 } from '@app/components/RequestTargetsEdit';
 import { availableLanguages } from '@app/context/LanguageContext';
-import { useHasLabelledServices } from '@app/hooks/useLabelledServices';
+import {
+  useHasLabelledServices,
+  useVersionNames,
+} from '@app/hooks/useLabelledServices';
 import useLocale from '@app/hooks/useLocale';
 import useRouteQuery from '@app/hooks/useRouteQuery';
 import useSettings from '@app/hooks/useSettings';
@@ -22,6 +25,7 @@ import defineMessages from '@app/utils/defineMessages';
 import { STANDARD_ONLY } from '@app/utils/serviceRequestStatus';
 import { ArrowDownOnSquareIcon } from '@heroicons/react/24/outline';
 import { ApiErrorCode } from '@shared/constants/error';
+import { MediaServerType } from '@shared/constants/server';
 import type { UserSettingsGeneralResponse } from '@shared/interfaces/api/userSettingsInterfaces';
 import type { MainSettings } from '@shared/lib/settings';
 import type { AvailableLocale } from '@shared/types/languages';
@@ -81,6 +85,10 @@ const messages = defineMessages(
       'Automatically request series on your <PlexWatchlistSupportLink>Plex Watchlist</PlexWatchlistSupportLink>',
     autoCompleteSkippedEpisodeEndings: 'Auto-Complete Skipped Episode Endings',
     libraryPlayback: 'Library Playback',
+    playVersion: 'Version to Play First',
+    playVersionTip:
+      'For titles with several versions. A version you have started resumes, and the menu beside the play button has the others.',
+    playVersionLibrary: 'As the library orders them',
     autoCompleteSkippedEpisodeEndingsTip:
       'When you have started a later episode, leftover paused episodes at or above the minimum progress are marked watched in both Jellyfin and Trakt the next time Library loads.',
     autoCompleteSkippedEpisodeEndingsWarning:
@@ -124,6 +132,7 @@ const UserGeneralSettings = () => {
   );
 
   const hasLabelledServices = useHasLabelledServices();
+  const versionNames = useVersionNames();
   const canEditTargets =
     hasLabelledServices && currentHasPermission(Permission.MANAGE_USERS);
   // Only answered to an admin; others can still override the default.
@@ -203,6 +212,10 @@ const UserGeneralSettings = () => {
     return <ErrorPage statusCode={500} />;
   }
 
+  const canChooseVersion =
+    data.playVersion !== undefined &&
+    currentSettings.mediaServerType === MediaServerType.JELLYFIN;
+
   return (
     <>
       <PageTitle
@@ -236,6 +249,7 @@ const UserGeneralSettings = () => {
             data?.autoCompleteSkippedEpisodeThreshold ?? 50,
           watchAheadEpisodeCount: data?.watchAheadEpisodeCount ?? 10,
           showAdultContent: data?.showAdultContent === true,
+          playVersion: data?.playVersion ?? '',
           requestTargets: {
             movie: data?.requestTargets?.movie ?? null,
             tv: data?.requestTargets?.tv ?? null,
@@ -268,6 +282,9 @@ const UserGeneralSettings = () => {
               ),
               watchAheadEpisodeCount: Number(values.watchAheadEpisodeCount),
               showAdultContent: values.showAdultContent,
+              playVersion: canChooseVersion
+                ? values.playVersion || null
+                : undefined,
               requestTargets: canEditTargets
                 ? changedTargets(
                     {
@@ -280,6 +297,13 @@ const UserGeneralSettings = () => {
             });
             if (canEditTargets && currentUser?.id === user?.id) {
               mutate('/api/v1/auth/me');
+            }
+            if (canChooseVersion && currentUser?.id === user?.id) {
+              // The library answers in the order that was chosen.
+              mutate(
+                (key) =>
+                  typeof key === 'string' && key.startsWith('/api/v1/library/')
+              );
             }
 
             if (currentUser?.id === user?.id && setLocale) {
@@ -789,6 +813,33 @@ const UserGeneralSettings = () => {
                   {intl.formatMessage(messages.libraryPlayback)}
                 </h3>
               </div>
+              {canChooseVersion && (
+                <div className="form-row">
+                  <label htmlFor="playVersion" className="text-label">
+                    <span>{intl.formatMessage(messages.playVersion)}</span>
+                    <span className="label-tip">
+                      {intl.formatMessage(messages.playVersionTip)}
+                    </span>
+                  </label>
+                  <div className="form-input-area">
+                    <div className="form-input-field">
+                      <Field as="select" id="playVersion" name="playVersion">
+                        <option value="">
+                          {intl.formatMessage(messages.playVersionLibrary)}
+                        </option>
+                        <option value="standard">
+                          {intl.formatMessage(globalMessages.standardversion)}
+                        </option>
+                        {versionNames.map((name) => (
+                          <option key={name} value={name}>
+                            {name}
+                          </option>
+                        ))}
+                      </Field>
+                    </div>
+                  </div>
+                </div>
+              )}
               <div className="form-row">
                 <label
                   htmlFor="autoCompleteSkippedEpisodeEndings"

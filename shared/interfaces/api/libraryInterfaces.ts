@@ -23,13 +23,22 @@ export interface LibraryBrowseQuery {
   skip?: number;
 }
 
+/** One version of a movie or an episode. */
+export interface LibraryVersion {
+  /** Version ID. Jellyfin Web may still select a partially watched copy. */
+  jellyfinItemId: string;
+  /** Left out for the standard version when nothing in its file names it. */
+  name?: string;
+  mediaUrl?: string;
+}
+
 export interface LibraryTitle {
   mediaId?: number;
   tmdbId?: number;
   mediaType: 'movie' | 'tv';
   /** Primary Jellyfin id (movie, episode, or series depending on shelf row). */
   jellyfinItemId: string;
-  /** What Play should send. For series rows this is the resolved episode id. */
+  /** Fallback when versions is absent. For series rows this is the resolved episode ID. */
   playItemId?: string;
   /** Series id when the row is a series or an episode. Used to open the panel. */
   jellyfinSeriesId?: string;
@@ -57,6 +66,9 @@ export interface LibraryTitle {
   unplayedItemCount?: number;
   /** Episodes currently present in the Jellyfin library. Set on series rows. */
   availableEpisodeCount?: number;
+  /** Every version of what Play starts, the first one to play first. Left out
+   * when there is only one or it isn't known. */
+  versions?: LibraryVersion[];
 }
 
 export interface LibraryShelf {
@@ -110,6 +122,8 @@ export interface LibraryItemInspectorResponse {
   tmdbId?: number;
   status?: MediaStatus;
   seasons?: LibrarySeriesSeason[];
+  /** As in LibraryTitle. */
+  versions?: LibraryVersion[];
   code?:
     | 'not_linked'
     | 'server_unreachable'
@@ -134,6 +148,8 @@ export interface LibrarySeriesDetailResponse {
   subtitle?: string;
   startPositionTicks?: number;
   seasons: LibrarySeriesSeason[];
+  /** As in LibraryTitle. */
+  versions?: LibraryVersion[];
   code?:
     | 'not_linked'
     | 'server_unreachable'
@@ -142,6 +158,8 @@ export interface LibrarySeriesDetailResponse {
 }
 
 export interface LibraryEpisode {
+  /** All copies belong to named servers, so the standard episode can still be requested. */
+  namedOnly?: boolean;
   jellyfinItemId: string;
   name: string;
   indexNumber?: number;
@@ -153,6 +171,8 @@ export interface LibraryEpisode {
   /** Concrete Jellyfin episode URL for ordinary-browser playback. */
   mediaUrl?: string;
   watched?: boolean;
+  /** As in LibraryTitle. */
+  versions?: LibraryVersion[];
 }
 
 export interface LibrarySeasonEpisodesResponse {

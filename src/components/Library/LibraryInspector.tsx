@@ -5,7 +5,11 @@ import LinkButton from '@app/components/Common/LinkButton';
 import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import SlideOver from '@app/components/Common/SlideOver';
 import LibraryEpisodeList from '@app/components/Library/LibraryEpisodeList';
-import { handleLibraryPlayClick } from '@app/components/Library/libraryPlayAction';
+import {
+  handleLibraryPlayClick,
+  playFirst,
+} from '@app/components/Library/libraryPlayAction';
+import PlayVersions from '@app/components/Library/PlayVersions';
 import MediaActionDetailBar from '@app/components/MediaActions/MediaActionDetailBar';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
 import { Permission, useUser } from '@app/hooks/useUser';
@@ -234,6 +238,11 @@ const LibraryInspector = ({
         ? messages.playNext
         : messages.play
   );
+  const first = playFirst(
+    data?.versions,
+    data?.playItemId,
+    data?.playUrl ?? data?.mediaUrl
+  );
   const canPlay = Boolean(
     data?.playItemId &&
     (data.playUrl || data.mediaUrl) &&
@@ -248,27 +257,33 @@ const LibraryInspector = ({
         ) : null}
         <div className="flex flex-wrap gap-2">
           {canPlay && data ? (
-            <Button
-              as="a"
-              href={data.playUrl ?? data.mediaUrl}
-              buttonType="primary"
-              className="min-h-11 w-full justify-center sm:w-auto"
-              aria-label={intl.formatMessage(messages.playTitle, {
-                action: playAction,
-                title: [title, data.subtitle].filter(Boolean).join(' · '),
-              })}
-              onClick={(event) =>
-                playTarget(
-                  event,
-                  data.playItemId as string,
-                  data.subtitle || title,
-                  (data.playUrl ?? data.mediaUrl) as string
-                )
-              }
+            <PlayVersions
+              versions={data.versions}
+              title={title}
+              className="w-full sm:w-auto"
             >
-              <PlayIcon />
-              <span>{playAction}</span>
-            </Button>
+              <Button
+                as="a"
+                href={first.url}
+                buttonType="primary"
+                className="min-h-11 w-full justify-center sm:w-auto"
+                aria-label={intl.formatMessage(messages.playTitle, {
+                  action: playAction,
+                  title: [title, data.subtitle].filter(Boolean).join(' · '),
+                })}
+                onClick={(event) =>
+                  playTarget(
+                    event,
+                    first.itemId as string,
+                    data.subtitle || title,
+                    first.url as string
+                  )
+                }
+              >
+                <PlayIcon />
+                <span>{playAction}</span>
+              </Button>
+            </PlayVersions>
           ) : null}
           {detailsHref ? (
             <LinkButton
@@ -457,14 +472,19 @@ const LibraryInspector = ({
                 episodesKey={episodesKey}
                 tmdbId={tmdbId}
                 playItemId={data.playItemId}
-                onPlay={(event, episode) =>
+                onPlay={(event, episode) => {
+                  const { itemId, url } = playFirst(
+                    episode.versions,
+                    episode.jellyfinItemId,
+                    episode.mediaUrl
+                  );
                   playTarget(
                     event,
-                    episode.jellyfinItemId,
+                    itemId,
                     `${title} ${episode.subtitle ?? episode.name}`,
-                    episode.mediaUrl as string
-                  )
-                }
+                    url as string
+                  );
+                }}
               />
             )}
           </div>

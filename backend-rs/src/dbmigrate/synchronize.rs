@@ -222,4 +222,5 @@ pub(super) const STATEMENTS: &[&str] = &[
     "ALTER TABLE \"user\" ADD \"requestTargets\" text",
     "ALTER TABLE \"media_request\" ADD \"requestGroup\" varchar",
     "CREATE INDEX \"IDX_media_request_requestGroup\" ON \"media_request\" (\"requestGroup\")",
+    "ALTER TABLE \"user_settings\" ADD \"playVersion\" varchar",
 ];

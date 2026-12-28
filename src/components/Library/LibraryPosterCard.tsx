@@ -6,6 +6,8 @@ import {
   libraryWatchMark,
   overlayTitleActionWatched,
 } from '@app/components/Library/libraryPosterWatchMark';
+import { playFirst } from '@app/components/Library/libraryPlayAction';
+import PlayVersions from '@app/components/Library/PlayVersions';
 import useLibraryPlay from '@app/components/Library/useLibraryPlay';
 import { useTitleCardBatch } from '@app/components/TitleCard/TitleCardBatchContext';
 import { useIsTouch } from '@app/hooks/useIsTouch';
@@ -47,6 +49,7 @@ const LibraryPosterCard = ({
   const batch = useTitleCardBatch();
   const mode = surface ?? (compact ? 'browse' : 'overview');
   const isBrowse = mode === 'browse';
+  const playUrl = playFirst(item.versions, item.playItemId, item.mediaUrl).url;
   const progress = item.progressPercent ?? 0;
   const isResume = progress > 0 && progress < 95;
   const isEpisodePoster = isLibraryEpisodePoster(item);
@@ -173,7 +176,7 @@ const LibraryPosterCard = ({
           <div
             className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-gray-900 via-gray-900/70 to-transparent px-2 pb-2 pt-8 ${
               showOverviewHover
-                ? 'transition-opacity group-focus-within:opacity-0 group-hover:opacity-0'
+                ? 'transition-opacity group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-open]]:opacity-0'
                 : ''
             }`}
           >
@@ -187,7 +190,7 @@ const LibraryPosterCard = ({
         ) : null}
         {showOverviewHover ? (
           <div
-            className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-end p-2 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+            className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-end p-2 opacity-0 transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 has-[[data-open]]:pointer-events-auto has-[[data-open]]:opacity-100"
             style={{
               background:
                 'linear-gradient(180deg, rgba(45, 55, 72, 0.4) 0%, rgba(45, 55, 72, 0.9) 100%)',
@@ -224,28 +227,34 @@ const LibraryPosterCard = ({
                 {watchLabel}
               </p>
             ) : (
-              <Button
-                as="a"
-                href={item.mediaUrl}
-                buttonType="primary"
-                buttonSize="sm"
+              <PlayVersions
+                versions={item.versions}
+                title={item.title}
                 className="w-full"
-                data-testid="library-overview-play"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (!item.mediaUrl) {
-                    event.preventDefault();
-                  }
-                  void playItem(event, item, onOpen);
-                }}
               >
-                <PlayIcon />
-                <span>
-                  {intl.formatMessage(
-                    isResume ? messages.resume : messages.play
-                  )}
-                </span>
-              </Button>
+                <Button
+                  as="a"
+                  href={playUrl}
+                  buttonType="primary"
+                  buttonSize="sm"
+                  className="w-full"
+                  data-testid="library-overview-play"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (!playUrl) {
+                      event.preventDefault();
+                    }
+                    void playItem(event, item, onOpen);
+                  }}
+                >
+                  <PlayIcon />
+                  <span>
+                    {intl.formatMessage(
+                      isResume ? messages.resume : messages.play
+                    )}
+                  </span>
+                </Button>
+              </PlayVersions>
             )}
           </div>
         ) : null}
