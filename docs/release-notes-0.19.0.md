@@ -22,7 +22,7 @@ Foreseerr now distinguishes named versions in a shared Jellyfin library. Set **V
 
 ## Fixes and support
 
-- Upcoming Sonarr shows can now be requested when Sonarr returns an empty season list.
+- Sonarr scans now keep approved requests for monitored shows when Sonarr has no seasons listed yet ([#112](https://github.com/selmant/foreseerr/issues/112)). If a previous scan already declined your request, submit it again after upgrading.
 - Language checks for named versions preserve Watch Ahead for the original version. Removing a server and adding another no longer reuses its request identity.
 - Find **Report a Bug** and the [Foreseerr Discord](https://discord.gg/rtdrm3kj9q) in **About**.
 
