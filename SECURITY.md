@@ -53,4 +53,4 @@ Security updates and advisories will be published on our [GitHub Security Adviso
 For general questions and support (non-security related):
 
 - [GitHub Discussions](../../discussions)
-- [Discord](https://discord.gg/seerr)
+- [Discord](https://discord.gg/rtdrm3kj9q)
