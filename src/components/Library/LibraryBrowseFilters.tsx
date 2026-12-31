@@ -1,3 +1,4 @@
+import { audioLanguageChoices } from '@app/components/Library/audioLanguageChoices';
 import Alert from '@app/components/Common/Alert';
 import Button from '@app/components/Common/Button';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
@@ -106,13 +107,11 @@ const LibraryBrowseFilters = ({
 }: LibraryBrowseFiltersProps) => {
   const intl = useIntl();
   const languageName = useLanguageName();
-  // A chosen language stays here when this media type has none in it, or it
-  // couldn't be taken away again.
-  const languages = [
-    ...new Set([...(audioLanguages ?? []), ...(state.audioLanguage ?? [])]),
-  ]
-    .map((code) => ({ code, name: languageName(code) }))
-    .sort((a, b) => a.name.localeCompare(b.name, intl.locale));
+  const languages = audioLanguageChoices(
+    audioLanguages ?? [],
+    state.audioLanguage ?? [],
+    languageName
+  ).sort((a, b) => a.name.localeCompare(b.name, intl.locale));
   const activeFilterCount = countActiveLibraryBrowseFilters(state);
   const [yearFrom, setYearFrom] = useState(String(state.yearFrom ?? ''));
   const [yearTo, setYearTo] = useState(String(state.yearTo ?? ''));
@@ -278,19 +277,11 @@ const LibraryBrowseFilters = ({
               {intl.formatMessage(messages.audioLanguages)}
             </h3>
             <div className="flex flex-wrap gap-2">
-              {languages.map(({ code, name }) => (
+              {languages.map(({ name, active, next }) => (
                 <FilterPill
-                  key={code}
-                  active={Boolean(state.audioLanguage?.includes(code))}
-                  onClick={() =>
-                    onChange({
-                      audioLanguage: toggleLibraryBrowseValue(
-                        state.audioLanguage,
-                        code
-                      ),
-                      skip: 0,
-                    })
-                  }
+                  key={name}
+                  active={active}
+                  onClick={() => onChange({ audioLanguage: next, skip: 0 })}
                 >
                   {name}
                 </FilterPill>
