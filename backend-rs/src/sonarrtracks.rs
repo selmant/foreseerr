@@ -132,6 +132,16 @@ pub fn canonical(code: &str) -> String {
         .map_or_else(|| base.to_owned(), |(_, b)| (*b).to_owned())
 }
 
+/// Every code a file may have for a language: its [`canonical`] one and
+/// those that mean the same.
+#[must_use]
+pub fn spellings(code: &str) -> Vec<String> {
+    let canonical = canonical(code);
+    let others = ALIASES.iter().filter(|(_, b)| *b == canonical);
+    let others: Vec<_> = others.map(|(alias, _)| (*alias).to_owned()).collect();
+    std::iter::once(canonical).chain(others).collect()
+}
+
 /// English names for the messages; the code itself otherwise.
 const NAMES: &[(&str, &str)] = &[
     ("ara", "Arabic"),
@@ -350,6 +360,9 @@ mod tests {
         assert_eq!(canonical("en-US"), "eng");
         assert_eq!(canonical("jpn"), "jpn");
         assert_eq!(canonical("xyz"), "xyz");
+        assert_eq!(spellings("deu"), ["ger", "de", "deu"]);
+        assert_eq!(spellings("tur"), ["tur", "tr"]);
+        assert_eq!(spellings("xyz"), ["xyz"]);
     }
 
     #[test]

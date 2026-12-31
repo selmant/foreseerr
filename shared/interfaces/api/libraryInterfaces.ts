@@ -15,6 +15,7 @@ export interface LibraryBrowseQuery {
   mediaType?: 'movie' | 'tv';
   watched?: LibraryWatchedFilter;
   genre?: string[];
+  audioLanguage?: string[];
   yearFrom?: number;
   yearTo?: number;
   sort?: LibraryBrowseSort;
@@ -94,6 +95,8 @@ export interface LibraryBrowseResponse extends PaginatedResponse {
 
 export interface LibraryFacetsResponse {
   genres: string[];
+  /** Languages of the soundtracks, one code for each. */
+  audioLanguages?: string[];
   yearMin?: number;
   yearMax?: number;
   code?: 'not_linked' | 'server_unreachable' | 'unsupported_media_server';

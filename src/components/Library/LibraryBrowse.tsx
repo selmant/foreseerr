@@ -78,6 +78,7 @@ const LibraryBrowse = () => {
     applyPatch({
       watched: undefined,
       genre: undefined,
+      audioLanguage: undefined,
       yearFrom: undefined,
       yearTo: undefined,
     });
@@ -88,6 +89,7 @@ const LibraryBrowse = () => {
       mediaType: undefined,
       watched: undefined,
       genre: undefined,
+      audioLanguage: undefined,
       yearFrom: undefined,
       yearTo: undefined,
     });
@@ -265,6 +267,7 @@ const LibraryBrowse = () => {
             onClose={() => setFiltersOpen(false)}
             state={state}
             genres={facets?.genres ?? []}
+            audioLanguages={facets?.audioLanguages}
             yearMin={facets?.yearMin}
             yearMax={facets?.yearMax}
             resultCount={total}

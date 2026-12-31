@@ -1,5 +1,6 @@
 import Button from '@app/components/Common/Button';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
+import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
 import {
   BarsArrowDownIcon,
@@ -78,6 +79,7 @@ const LibraryBrowseToolbar = ({
   onResetFilters,
 }: LibraryBrowseToolbarProps) => {
   const intl = useIntl();
+  const languageName = useLanguageName();
   const filterButton = useRef<HTMLButtonElement>(null);
   const watchStatusId = useId();
   const sortValue = `${state.sort}:${state.order}`;
@@ -105,6 +107,13 @@ const LibraryBrowseToolbar = ({
       id: `genre:${genre}`,
       label: genre,
       patch: { genre: state.genre?.filter((value) => value !== genre) },
+    })),
+    ...(state.audioLanguage ?? []).map((code) => ({
+      id: `audioLanguage:${code}`,
+      label: languageName(code),
+      patch: {
+        audioLanguage: state.audioLanguage?.filter((value) => value !== code),
+      },
     })),
     ...(state.yearFrom != null
       ? [

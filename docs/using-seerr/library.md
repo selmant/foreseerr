@@ -79,8 +79,9 @@ open the title without choosing a version.
 ## Browse
 
 **Library → Browse** searches and filters the Jellyfin library: watch status
-(unwatched, in progress, watched), genres, and year range. Results stay in
-Foreseerr so you can play, inspect, or manage a title without leaving the app.
+(unwatched, in progress, watched), genres, audio languages, and year range.
+Results stay in Foreseerr so you can play, inspect, or manage a title without
+leaving the app.
 The [media management panel](media-management.md) provides release comparison
 and manual import for mapped Radarr and Sonarr titles.
 
@@ -89,12 +90,17 @@ for keyboard navigation. It moves focus to the first newly loaded title. The
 count below the grid shows how much of the catalog is loaded. If another page
 fails, loaded titles remain usable and **Retry** resumes loading.
 
-Watch status is available directly in the toolbar. Active genre, year, and
-watch-status filters appear as removable chips. **Clear filters** keeps your
+**Audio Languages** in the filter panel finds titles with a soundtrack in any of
+the chosen languages, such as every film with a dub. A series counts as soon as
+one episode has it. The languages come from the files' own labels, and the filter
+needs Jellyfin 12 or later.
+
+Watch status is available directly in the toolbar. Active genre, language, year,
+and watch-status filters appear as removable chips. **Clear filters** keeps your
 search and movie/series selection; the reset action on an empty result clears
 both the search and filters. The filter panel updates results as you choose
-and keeps **Show titles** visible while you scroll. Watch status and genres
-update immediately. Enter complete four-digit years, then choose **Apply year
+and keeps **Show titles** visible while you scroll. Watch status, genres
+and languages update immediately. Enter complete four-digit years, then choose **Apply year
 range**, or use **Show results** to apply the range and close the panel. A
 reversed range stays editable with an explanation. **Clear filters** also
 clears any year range you are still typing.

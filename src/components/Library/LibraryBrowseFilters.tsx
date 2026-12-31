@@ -2,14 +2,15 @@ import Alert from '@app/components/Common/Alert';
 import Button from '@app/components/Common/Button';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
 import SlideOver from '@app/components/Common/SlideOver';
+import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
 import { XCircleIcon } from '@heroicons/react/24/outline';
 import {
   countActiveLibraryBrowseFilters,
-  toggleLibraryBrowseGenre,
+  toggleLibraryBrowseValue,
   type ParsedLibraryBrowseQuery,
 } from '@shared/lib/libraryBrowseQuery';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useIntl } from 'react-intl';
 
 const messages = defineMessages('components.Library.LibraryBrowseFilters', {
@@ -23,11 +24,12 @@ const messages = defineMessages('components.Library.LibraryBrowseFilters', {
   played: 'Watched',
   genres: 'Genres',
   noGenres: 'No genres available.',
+  audioLanguages: 'Audio Languages',
   releaseYear: 'Release Year',
   yearFrom: 'From',
   yearTo: 'To',
   reset: 'Clear filters',
-  hint: 'Watch status and genres update immediately. Apply a year range to narrow your results further.',
+  hint: 'Your choices show at once. Apply a year range to narrow your results further.',
   applyYears: 'Apply year range',
   invalidYear: 'Enter a four-digit year.',
   invalidRange: 'From must be earlier than or equal to To.',
@@ -44,6 +46,8 @@ interface LibraryBrowseFiltersProps {
   show: boolean;
   state: ParsedLibraryBrowseQuery;
   genres: string[];
+  /** Undefined or empty when the server can't filter by them. */
+  audioLanguages?: string[];
   yearMin?: number;
   yearMax?: number;
   resultCount?: number;
@@ -61,10 +65,34 @@ const parseYear = (value: string) => {
   return /^\d{4}$/.test(value.trim()) && year >= 1000 ? year : undefined;
 };
 
+const FilterPill = ({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) => (
+  <button
+    type="button"
+    aria-pressed={active}
+    className={`min-h-11 rounded-full px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+      active
+        ? 'bg-indigo-600 text-white hover:bg-indigo-700'
+        : 'bg-gray-700 text-gray-200 hover:bg-gray-600'
+    }`}
+    onClick={onClick}
+  >
+    {children}
+  </button>
+);
+
 const LibraryBrowseFilters = ({
   show,
   state,
   genres,
+  audioLanguages,
   yearMin,
   yearMax,
   resultCount,
@@ -77,6 +105,14 @@ const LibraryBrowseFilters = ({
   onClose,
 }: LibraryBrowseFiltersProps) => {
   const intl = useIntl();
+  const languageName = useLanguageName();
+  // A chosen language stays here when this media type has none in it, or it
+  // couldn't be taken away again.
+  const languages = [
+    ...new Set([...(audioLanguages ?? []), ...(state.audioLanguage ?? [])]),
+  ]
+    .map((code) => ({ code, name: languageName(code) }))
+    .sort((a, b) => a.name.localeCompare(b.name, intl.locale));
   const activeFilterCount = countActiveLibraryBrowseFilters(state);
   const [yearFrom, setYearFrom] = useState(String(state.yearFrom ?? ''));
   const [yearTo, setYearTo] = useState(String(state.yearTo ?? ''));
@@ -210,29 +246,20 @@ const LibraryBrowseFilters = ({
           ) : null}
           {genres.length ? (
             <div className="flex flex-wrap gap-2">
-              {genres.map((genre) => {
-                const active = Boolean(state.genre?.includes(genre));
-                return (
-                  <button
-                    key={genre}
-                    type="button"
-                    aria-pressed={active}
-                    className={`min-h-11 rounded-full px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                      active
-                        ? 'bg-indigo-600 text-white hover:bg-indigo-700'
-                        : 'bg-gray-700 text-gray-200 hover:bg-gray-600'
-                    }`}
-                    onClick={() =>
-                      onChange({
-                        genre: toggleLibraryBrowseGenre(state.genre, genre),
-                        skip: 0,
-                      })
-                    }
-                  >
-                    {genre}
-                  </button>
-                );
-              })}
+              {genres.map((genre) => (
+                <FilterPill
+                  key={genre}
+                  active={Boolean(state.genre?.includes(genre))}
+                  onClick={() =>
+                    onChange({
+                      genre: toggleLibraryBrowseValue(state.genre, genre),
+                      skip: 0,
+                    })
+                  }
+                >
+                  {genre}
+                </FilterPill>
+              ))}
             </div>
           ) : genresLoading ? (
             <p role="status" className="text-sm text-gray-400">
@@ -244,6 +271,33 @@ const LibraryBrowseFilters = ({
             </p>
           ) : null}
         </div>
+
+        {languages.length ? (
+          <div>
+            <h3 className="mb-2 text-lg font-semibold">
+              {intl.formatMessage(messages.audioLanguages)}
+            </h3>
+            <div className="flex flex-wrap gap-2">
+              {languages.map(({ code, name }) => (
+                <FilterPill
+                  key={code}
+                  active={Boolean(state.audioLanguage?.includes(code))}
+                  onClick={() =>
+                    onChange({
+                      audioLanguage: toggleLibraryBrowseValue(
+                        state.audioLanguage,
+                        code
+                      ),
+                      skip: 0,
+                    })
+                  }
+                >
+                  {name}
+                </FilterPill>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
         <form
           onSubmit={(event) => {

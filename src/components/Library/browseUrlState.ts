@@ -62,6 +62,7 @@ export const browseStateFromParams = (params: URLSearchParams) =>
   browseStateFromQuery({
     ...Object.fromEntries(params),
     genre: params.getAll('genre'),
+    audioLanguage: params.getAll('audioLanguage'),
   });
 
 export const serializeBrowseState = (

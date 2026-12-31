@@ -16,6 +16,7 @@ export interface ParsedLibraryBrowseQuery {
   mediaType?: 'movie' | 'tv';
   watched?: LibraryWatchedFilter;
   genre?: string[];
+  audioLanguage?: string[];
   yearFrom?: number;
   yearTo?: number;
   sort: LibraryBrowseSort;
@@ -60,13 +61,13 @@ const asInt = (value: unknown): number | undefined => {
   return Number.isFinite(parsed) ? parsed : undefined;
 };
 
-const asGenres = (value: unknown): string[] | undefined => {
+const asList = (value: unknown): string[] | undefined => {
   if (value == null || value === '') {
     return undefined;
   }
   const list = Array.isArray(value) ? value : [value];
-  const genres = list.map((entry) => String(entry).trim()).filter(Boolean);
-  return genres.length ? genres : undefined;
+  const entries = list.map((entry) => String(entry).trim()).filter(Boolean);
+  return entries.length ? entries : undefined;
 };
 
 export const parseLibraryBrowseQuery = (
@@ -94,9 +95,13 @@ export const parseLibraryBrowseQuery = (
   if (watched) {
     parsed.watched = watched;
   }
-  const genre = asGenres(input.genre);
+  const genre = asList(input.genre);
   if (genre) {
     parsed.genre = genre;
+  }
+  const audioLanguage = asList(input.audioLanguage);
+  if (audioLanguage) {
+    parsed.audioLanguage = audioLanguage;
   }
   if (yearFrom != null) {
     parsed.yearFrom = yearFrom;
@@ -115,6 +120,7 @@ export const countActiveLibraryBrowseFilters = (
     count += 1;
   }
   count += query.genre?.length ?? 0;
+  count += query.audioLanguage?.length ?? 0;
   if (query.yearFrom != null) {
     count += 1;
   }
@@ -124,14 +130,15 @@ export const countActiveLibraryBrowseFilters = (
   return count;
 };
 
-export const toggleLibraryBrowseGenre = (
+/** Adds a genre or a language to the chosen ones, or takes it away. */
+export const toggleLibraryBrowseValue = (
   current: string[] | undefined,
-  genre: string
+  value: string
 ): string[] | undefined => {
   const selected = current ?? [];
-  const next = selected.includes(genre)
-    ? selected.filter((entry) => entry !== genre)
-    : [...selected, genre];
+  const next = selected.includes(value)
+    ? selected.filter((entry) => entry !== value)
+    : [...selected, value];
   return next.length ? next : undefined;
 };
 
@@ -150,6 +157,9 @@ export const serializeLibraryBrowseQuery = (
   }
   for (const genre of query.genre ?? []) {
     params.append('genre', genre);
+  }
+  for (const code of query.audioLanguage ?? []) {
+    params.append('audioLanguage', code);
   }
   if (query.yearFrom != null) {
     params.set('yearFrom', String(query.yearFrom));

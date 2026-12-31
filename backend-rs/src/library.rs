@@ -871,13 +871,17 @@ impl Lib<'_> {
             Link::Linked(linked) => linked,
         };
         match sure(linked.client.facets(media_type).await)? {
-            Ok((genres, min, max)) => {
+            Ok(facets) => {
                 let mut out = Map::new();
-                out.insert(String::from("genres"), json!(genres));
-                if let Some(min) = min {
+                out.insert(String::from("genres"), json!(facets.genres));
+                out.insert(
+                    String::from("audioLanguages"),
+                    json!(facets.audio_languages),
+                );
+                if let Some(min) = facets.year_min {
                     out.insert(String::from("yearMin"), num(min));
                 }
-                if let Some(max) = max {
+                if let Some(max) = facets.year_max {
                     out.insert(String::from("yearMax"), num(max));
                 }
                 Ok(Value::Object(out))
