@@ -20,6 +20,7 @@ import {
 } from '@app/components/Library/browseUrlState';
 import { useLibraryFetch } from '@app/components/Library/libraryFetch';
 import useLibraryInfiniteScroll from '@app/components/Library/useLibraryInfiniteScroll';
+import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
 import { buildPath } from '@app/utils/routing';
 import {
@@ -57,6 +58,7 @@ const messages = defineMessages('components.Library.LibraryBrowse', {
 
 const LibraryBrowse = () => {
   const intl = useIntl();
+  const languageName = useLanguageName();
   const libraryFetch = useLibraryFetch();
   const navigate = useNavigate();
   const location = useLocation();
@@ -79,6 +81,7 @@ const LibraryBrowse = () => {
     applyPatch({
       watched: undefined,
       genre: undefined,
+      audioLanguage: undefined,
       yearFrom: undefined,
       yearTo: undefined,
     });
@@ -89,6 +92,7 @@ const LibraryBrowse = () => {
       mediaType: undefined,
       watched: undefined,
       genre: undefined,
+      audioLanguage: undefined,
       yearFrom: undefined,
       yearTo: undefined,
     });
@@ -267,6 +271,7 @@ const LibraryBrowse = () => {
             onClose={() => setFiltersOpen(false)}
             state={state}
             genres={facets?.genres ?? []}
+            audioLanguages={facets?.audioLanguages}
             yearMin={facets?.yearMin}
             yearMax={facets?.yearMax}
             resultCount={total}
@@ -298,7 +303,7 @@ const LibraryBrowse = () => {
               hasFilters={Boolean(
                 state.q ||
                 state.mediaType ||
-                countActiveLibraryBrowseFilters(state)
+                countActiveLibraryBrowseFilters(state, languageName)
               )}
               discoverLink={discoverLink}
               onReset={resetBrowse}

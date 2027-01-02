@@ -3215,6 +3215,14 @@ components:
           type: array
           items:
             type: string
+        audioLanguages:
+          type: array
+          description: >
+            Languages of the soundtracks, one code for each. Empty before
+            Jellyfin 12.
+          items:
+            type: string
+            example: tur
         yearMin:
           type: number
         yearMax:
@@ -13244,6 +13252,22 @@ paths:
             type: array
             items:
               type: string
+        - in: query
+          name: audioLanguage
+          description: >
+            Only titles with a soundtrack in one of these languages, by the
+            codes `/library/facets` lists; files that spell the language in
+            another way (`tr` for `tur`) are found too. A series counts with
+            one episode. Needs Jellyfin 12.
+          style: form
+          explode: true
+          schema:
+            type: array
+            maxItems: 100
+            items:
+              type: string
+              pattern: '^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$'
+              example: tur
         - in: query
           name: yearFrom
           schema:

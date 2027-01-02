@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use super::blocklist::plain_integer;
 use super::{Outcome, Ready, Table};
 use crate::auth::CurrentUser;
-use crate::jellyfin::{js_trim, MAX_SAFE_INTEGER};
+use crate::jellyfin::{is_language_code, js_trim, MAX_SAFE_INTEGER};
 use crate::library::{ImageOutcome, Lib, Page, WatchNowFail};
 use crate::librarymap::{is_jellyfin_item_id, BrowseQuery};
 use crate::tmdb::js_numbers;
@@ -42,6 +42,8 @@ pub(super) const ROUTES: &Table = &[
 
 /// Most `genre` values taken here; more go to Node.
 const MAX_GENRES: usize = 20;
+/// The most `audioLanguage` values.
+const MAX_LANGUAGES: usize = 100;
 
 fn lib<'a>(ctx: &'a Ready<'a>, user: &CurrentUser) -> Lib<'a> {
     Lib {
@@ -161,6 +163,7 @@ fn parse_browse(raw: &str) -> Result<BrowseQuery, String> {
         media_type: None,
         watched: None,
         genre: None,
+        audio_language: Vec::new(),
         year_from: None,
         year_to: None,
         sort: "dateAdded",
@@ -178,6 +181,13 @@ fn parse_browse(raw: &str) -> Result<BrowseQuery, String> {
                 return Err(String::from("many genre values"));
             }
             genres.push(js_trim(&value).to_owned());
+            continue;
+        }
+        if key == "audioLanguage" {
+            if query.audio_language.len() == MAX_LANGUAGES || !is_language_code(&value) {
+                return Err(String::from("many language codes, or one that is none"));
+            }
+            query.audio_language.push(value);
             continue;
         }
         repeated(&mut seen, key)?;
@@ -290,6 +300,17 @@ fn browse_query(q: &Map<String, Value>, take: i64, skip: i64) -> Result<BrowseQu
     if genres.len() > MAX_GENRES {
         return Err(String::from("many genre values"));
     }
+    let languages = match q.get("audioLanguage") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    // The validator let only codes through.
+    let languages = languages.iter().filter_map(Value::as_str);
+    let audio_language: Vec<_> = languages.map(str::to_owned).collect();
+    if audio_language.len() > MAX_LANGUAGES {
+        return Err(String::from("many language codes"));
+    }
     Ok(BrowseQuery {
         q: first(q.get("q"))
             .map(|v| js_trim(&v).to_owned())
@@ -297,6 +318,7 @@ fn browse_query(q: &Map<String, Value>, take: i64, skip: i64) -> Result<BrowseQu
         media_type: as_enum("mediaType", &["movie", "tv"]),
         watched: as_enum("watched", &["unwatched", "inProgress", "played"]),
         genre: (!genres.is_empty()).then_some(genres),
+        audio_language,
         year_from: as_int(q.get("yearFrom")),
         year_to: as_int(q.get("yearTo")),
         sort: as_enum(
@@ -606,7 +628,7 @@ mod tests {
     #[test]
     fn browse_query() {
         let parsed = parse_browse(
-            "genre=Drama&genre=War%2C%20Politics&take=0&yearFrom=1990&sort=title&order=asc&q=%20x%20",
+            "genre=Drama&genre=War%2C%20Politics&audioLanguage=tur&audioLanguage=pt-BR&take=0&yearFrom=1990&sort=title&order=asc&q=%20x%20",
         );
         assert_eq!(
             parsed,
@@ -615,6 +637,7 @@ mod tests {
                 media_type: None,
                 watched: None,
                 genre: Some(vec![String::from("Drama"), String::from("War, Politics")]),
+                audio_language: vec![String::from("tur"), String::from("pt-BR")],
                 year_from: Some(1990),
                 year_to: None,
                 sort: "title",
@@ -629,6 +652,7 @@ mod tests {
             Ok((24, "dateAdded", "desc")),
             "defaults"
         );
+        assert!(parse_browse("audioLanguage=tur%2Ceng").is_err(), "a list");
         assert!(parse_browse("watched=all").is_err(), "enum");
         assert!(parse_browse("sort=title&sort=title").is_err(), "repeated");
     }

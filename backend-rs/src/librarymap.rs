@@ -807,6 +807,8 @@ pub struct BrowseQuery {
     pub watched: Option<&'static str>,
     /// `genre`.
     pub genre: Option<Vec<String>>,
+    /// `audioLanguage`: codes of [`crate::jellyfin::is_language_code`].
+    pub audio_language: Vec<String>,
     /// `yearFrom`.
     pub year_from: Option<i64>,
     /// `yearTo`.
@@ -912,6 +914,14 @@ pub fn browse_params(
     if let Some(genres) = query.genre.as_ref().filter(|g| !g.is_empty()) {
         // Jellyfin splits this list on `|`; genre names may hold a comma.
         params.push(("Genres", genres.join("|")));
+    }
+    if !query.audio_language.is_empty() {
+        // Jellyfin finds only the very code it is asked for.
+        let codes = query.audio_language.iter();
+        let codes: Vec<_> = codes
+            .flat_map(|code| crate::jellyfin::language_spellings(code))
+            .collect();
+        params.push(("audioLanguages", codes.join(",")));
     }
     if let Some(years) = production_years(query.year_from, query.year_to, current_year)? {
         params.push(("Years", years));
@@ -1096,6 +1106,7 @@ mod tests {
             media_type: Some("tv"),
             watched: Some("inProgress"),
             genre: Some(vec![String::from("Drama"), String::from("War, Politics")]),
+            audio_language: vec![String::from("tur"), String::from("jpn")],
             year_from: Some(2001),
             year_to: Some(1999),
             sort: "title",
@@ -1107,7 +1118,7 @@ mod tests {
         let text: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(
             text.join("&"),
-            "userId=u1&IncludeItemTypes=Series&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount,MediaSources&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&Years=1999,2000,2001",
+            "userId=u1&IncludeItemTypes=Series&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount,MediaSources&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&audioLanguages=tur,tr,jpn,ja&Years=1999,2000,2001",
             "params"
         );
         assert_eq!(

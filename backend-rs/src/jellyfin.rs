@@ -1003,12 +1003,17 @@ impl JellyfinClient {
     }
 
     /// `getLibraryGenres(mediaType)`: `Filters2`, then `Filters`, then
-    /// `Genres`, each tried while the previous gave nothing.
+    /// `Genres`, each tried while the previous gave nothing. With them the
+    /// audio languages, which only `Filters2` of Jellyfin 12 and later has.
     ///
     /// # Errors
     ///
     /// When the last call fails or an answer is unusual.
-    pub async fn genres(&self, media_type: Option<&str>) -> Result<Vec<String>, JfError> {
+    async fn genres(
+        &self,
+        media_type: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<String>), JfError> {
+        let mut languages = Vec::new();
         let params = [
             ("userId", self.user()),
             ("IncludeItemTypes", String::from(include_types(media_type))),
@@ -1016,9 +1021,10 @@ impl JellyfinClient {
         ];
         match self.get("/Items/Filters2", &params).await {
             Ok(body) => {
+                languages = audio_languages(body.get("AudioLanguages"));
                 let genres = unique_sorted_genres(named(body.get("Genres"))?);
                 if !genres.is_empty() {
-                    return Ok(genres);
+                    return Ok((genres, languages));
                 }
             }
             Err(JfError::Failed { message, .. }) => {
@@ -1045,7 +1051,7 @@ impl JellyfinClient {
                 };
                 let genres = unique_sorted_genres(names);
                 if !genres.is_empty() {
-                    return Ok(genres);
+                    return Ok((genres, languages));
                 }
             }
             Err(JfError::Failed { message, .. }) => {
@@ -1054,7 +1060,10 @@ impl JellyfinClient {
             Err(unsure @ JfError::Unsure(_)) => return Err(unsure),
         }
         match self.get("/Genres", &params).await {
-            Ok(body) => Ok(unique_sorted_genres(named(body.get("Items"))?)),
+            Ok(body) => {
+                let genres = unique_sorted_genres(named(body.get("Items"))?);
+                Ok((genres, languages))
+            }
             Err(e) => {
                 if let JfError::Failed { message, .. } = &e {
                     tracing::error!(
@@ -1107,31 +1116,30 @@ impl JellyfinClient {
         }
     }
 
-    /// `getLibraryFacets(mediaType)`: genres and the year bounds, all at
-    /// once; any failure fails the lot.
+    /// `getLibraryFacets(mediaType)`: genres, audio languages and the year
+    /// bounds, all at once; any failure fails the lot.
     ///
     /// # Errors
     ///
     /// When a call fails or an answer is unusual.
-    pub async fn facets(
-        &self,
-        media_type: Option<&str>,
-    ) -> Result<(Vec<String>, Option<f64>, Option<f64>), JfError> {
-        let (genres, min, max) = tokio::join!(
+    pub async fn facets(&self, media_type: Option<&str>) -> Result<Facets, JfError> {
+        let (names, min, max) = tokio::join!(
             self.genres(media_type),
             self.year_bound("Ascending", media_type),
             self.year_bound("Descending", media_type)
         );
-        for result in [
-            genres.as_ref().err(),
-            min.as_ref().err(),
-            max.as_ref().err(),
-        ] {
+        for result in [names.as_ref().err(), min.as_ref().err(), max.as_ref().err()] {
             if let Some(unsure @ JfError::Unsure(_)) = result {
                 return Err(unsure.clone());
             }
         }
-        Ok((genres?, min?, max?))
+        let (genres, audio_languages) = names?;
+        Ok(Facets {
+            genres,
+            audio_languages,
+            year_min: min?,
+            year_max: max?,
+        })
     }
 
     /// `getItemImage(id, imageType)`: the bytes and content type, or none
@@ -1184,6 +1192,67 @@ impl JellyfinClient {
             .map_err(|e| failed(None, crate::outbound::describe_any(&e)))?;
         Ok(Some((bytes.into(), content_type)))
     }
+}
+
+/// What a library can be filtered by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facets {
+    /// Genre names.
+    pub genres: Vec<String>,
+    /// The languages of its audio tracks, one code for each.
+    pub audio_languages: Vec<String>,
+    /// The first production year.
+    pub year_min: Option<f64>,
+    /// The last one.
+    pub year_max: Option<f64>,
+}
+
+/// The languages in `Filters2.AudioLanguages`, one code for each however the
+/// files spell it.
+///
+/// Files also hold codes for "undetermined" and "no speech", and plain
+/// mistakes such as `kr` with a space. Jellyfin compares the exact code, so
+/// one that isn't well formed is left out rather than repaired.
+fn audio_languages(list: Option<&Value>) -> Vec<String> {
+    let entries = list.and_then(Value::as_array).into_iter().flatten();
+    let codes = entries.filter_map(|entry| entry.get("Value")?.as_str());
+    let mut languages = Vec::new();
+    for code in codes.filter(|code| is_language_code(code)) {
+        let none = NO_LANGUAGE.iter().any(|n| n.eq_ignore_ascii_case(code));
+        let language = language_spellings(code).swap_remove(0);
+        if !none && !languages.contains(&language) {
+            languages.push(language);
+        }
+    }
+    languages
+}
+
+/// The codes to ask Jellyfin for to find a language, the usual one first.
+///
+/// There is always one. A code with a region or in capitals stands for
+/// itself, as no other spelling would find it.
+#[must_use]
+pub fn language_spellings(code: &str) -> Vec<String> {
+    if code.bytes().all(|b| b.is_ascii_lowercase()) {
+        crate::sonarrtracks::spellings(code)
+    } else {
+        vec![code.to_owned()]
+    }
+}
+
+/// Codes for a track that isn't in one known language.
+const NO_LANGUAGE: [&str; 4] = ["und", "mis", "mul", "zxx"];
+
+/// Whether this looks like `tur`, `tr` or `pt-BR`.
+#[must_use]
+pub fn is_language_code(code: &str) -> bool {
+    let mut parts = code.split('-');
+    let language = parts.next().unwrap_or_default();
+    (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 /// `list.map(x => x.Name)` for `Filters2.Genres` and `Genres.Items`;
@@ -1244,6 +1313,22 @@ pub fn unique_sorted_genres(names: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_languages_are_offered() {
+        let of = |v: Value| audio_languages(Some(&v));
+        let entry = |code: &str| json!({"Name": "x", "Value": code});
+        let codes = [
+            "tur", "tr", "pt-BR", "deu", "kr ", "", "und", "UND", "zxx", "a,b", "engl", "-",
+        ];
+        let list: Vec<_> = codes.iter().map(|code| entry(code)).collect();
+        assert_eq!(of(json!(list)), ["tur", "pt-BR", "ger"], "once each");
+        assert_eq!(language_spellings("TUR"), ["TUR"], "as the file has it");
+        let odd = json!([null, 1, {}, {"Value": null}, entry("jpn")]);
+        assert_eq!(of(odd), ["jpn"], "odd entries are left out");
+        assert!(of(json!({})).is_empty(), "no list");
+        assert!(audio_languages(None).is_empty(), "before Jellyfin 12");
+    }
 
     #[test]
     fn builds_urls_like_axios() {
