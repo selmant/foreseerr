@@ -25,15 +25,32 @@ export const isLibraryEpisodePoster = (item: {
   item.jellyfinItemId !== item.jellyfinSeriesId;
 
 /**
- * Title-level Trakt/AniList watched is keyed by TMDB show/movie id.
- * Episode posters share the show's TMDB id, so overlaying that flag would
- * mark newly added episodes watched whenever any episode of the show is.
+ * Browse filters use Jellyfin playback state. Use external tracking only
+ * when a movie has no Jellyfin state, never to override an explicit false.
+ * Episodes and series share the same TMDB id and need their own progress.
  */
 export const overlayTitleActionWatched = (item: {
+  watched?: boolean;
   mediaType?: 'movie' | 'tv';
   jellyfinItemId?: string;
   jellyfinSeriesId?: string;
-}): boolean => item.mediaType === 'movie' && !isLibraryEpisodePoster(item);
+}): boolean =>
+  item.watched == null &&
+  item.mediaType === 'movie' &&
+  !isLibraryEpisodePoster(item);
+
+/** Jellyfin can supply a nonzero resume position before progress rounds to 1%. */
+export const canResumeLibraryItem = (item: {
+  watched?: boolean;
+  progressPercent?: number;
+  startPositionTicks?: number;
+}) => {
+  const percent = item.progressPercent ?? 0;
+  return (
+    !item.watched &&
+    ((item.startPositionTicks ?? 0) > 0 || (percent > 0 && percent < 100))
+  );
+};
 
 export const libraryWatchMark = (item: {
   mediaType?: 'movie' | 'tv';
@@ -42,6 +59,7 @@ export const libraryWatchMark = (item: {
   watched?: boolean;
   inProgress?: boolean;
   progressPercent?: number;
+  startPositionTicks?: number;
   unplayedItemCount?: number;
   availableEpisodeCount?: number;
   lastPlayedAt?: string;
@@ -62,7 +80,7 @@ export const libraryWatchMark = (item: {
         return 'watched';
       }
       if (unplayed >= available) {
-        return 'unplayed';
+        return item.inProgress ? 'progress' : 'unplayed';
       }
       return 'partial';
     }
@@ -71,16 +89,12 @@ export const libraryWatchMark = (item: {
     // external show-level status turn a partially watched series into a
     // completed one in that case.
     if (item.watched) return 'watched';
+    if (item.inProgress) return unplayed ? 'partial' : 'progress';
     return 'unplayed';
   }
 
-  const progress = item.progressPercent ?? 0;
-  if (item.inProgress || (progress > 0 && progress < 95)) {
-    return 'progress';
-  }
-  if (item.watched) {
-    return 'watched';
-  }
+  if (item.watched) return 'watched';
+  if (item.inProgress || canResumeLibraryItem(item)) return 'progress';
   return 'unplayed';
 };
 
@@ -94,15 +108,13 @@ export const libraryMediaActionRefs = (
     tmdbId?: number;
     title?: string;
     year?: number;
+    watched?: boolean;
     jellyfinItemId?: string;
     jellyfinSeriesId?: string;
   }[]
 ) =>
   items.flatMap((item) => {
-    if (!item.tmdbId) return [];
-    // Episode rows share the show TMDB id; title-level watched/rating status
-    // must not be batched for them (Recently Added Episodes slider).
-    if (isLibraryEpisodePoster(item)) return [];
+    if (!item.tmdbId || !overlayTitleActionWatched(item)) return [];
     return [
       {
         mediaType: item.mediaType,

@@ -89,7 +89,12 @@ const TAIL: [Param; 3] = [
     ("hideUnmapped", Kind::Bool),
 ];
 
-const RECS: [Param; 2] = [
+const RECS: [Param; 4] = [
+    ("page", Kind::Int),
+    (
+        "type",
+        Kind::Enum(&["upcoming", "movie", "tv", "all", "anime"]),
+    ),
     ("ignoreCollected", Kind::Bool),
     ("ignoreWatchlisted", Kind::Bool),
 ];
@@ -120,6 +125,7 @@ const SEARCH: [Param; 1] = [("query", Kind::Str)];
 /// `TraktBrowseMediaType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Browse {
+    Upcoming,
     Movie,
     Tv,
     Anime,
@@ -130,6 +136,7 @@ impl Browse {
     /// `parseTraktMediaTypeQuery`.
     fn parse(query: &Query) -> Self {
         match query.get("type").and_then(Value::as_str) {
+            Some("upcoming") => Self::Upcoming,
             Some("movie") => Self::Movie,
             Some("tv") => Self::Tv,
             Some("anime") => Self::Anime,
@@ -142,12 +149,13 @@ impl Browse {
         match self {
             Self::Movie => FetchType::Movie,
             Self::Tv => FetchType::Tv,
-            Self::Anime | Self::All => FetchType::All,
+            Self::Upcoming | Self::Anime | Self::All => FetchType::All,
         }
     }
 
     pub(super) const fn as_str(self) -> &'static str {
         match self {
+            Self::Upcoming => "upcoming",
             Self::Movie => "movie",
             Self::Tv => "tv",
             Self::Anime => "anime",
@@ -694,8 +702,8 @@ fn anticipated<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
 fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     const FALLBACK: &str = "Unable to retrieve Trakt recommendations.";
     Box::pin(async move {
-        let params: [&[Param]; 5] = [&PAGE_TYPE, &RECS, &BROWSE, &RATING_PARAMS, &TAIL];
-        let defaults = [("page", Value::from(1)), ("type", Value::from("all"))];
+        let params: [&[Param]; 4] = [&RECS, &BROWSE, &RATING_PARAMS, &TAIL];
+        let defaults = [("page", Value::from(1)), ("type", Value::from("upcoming"))];
         let start = match start(ctx, &params, &defaults, true).await {
             Ok(start) => start,
             Err(why) => return Outcome::forward(why),
@@ -716,8 +724,7 @@ fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
             extended,
         };
         let result = async {
-            let first = recommendation_page(&run, &options, page, ITEMS_PER_PAGE).await?;
-            let (items, has_more) = if needs_post_filters(&run, true) {
+            if needs_post_filters(&run, true) {
                 let paged = post_filtered(
                     &run,
                     &Upstream::Recommendations(options),
@@ -727,12 +734,13 @@ fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
                     None,
                 )
                 .await?;
-                (paged.items, paged.has_more)
-            } else {
-                (first.items, first.has_more)
-            };
-            let results = map_filtered(&run, items).await?;
-            let mut body = page_body(page, has_more, results);
+                // The unfiltered pool's totals do not describe this page.
+                let results = map_filtered(&run, paged.items).await?;
+                return Ok(Value::Object(page_body(page, paged.has_more, results)));
+            }
+            let first = recommendation_page(&run, &options, page, ITEMS_PER_PAGE).await?;
+            let results = map_filtered(&run, first.items).await?;
+            let mut body = page_body(page, first.has_more, results);
             if let Some(total) = first.total_pages {
                 body.insert(String::from("totalPages"), Value::from(total));
             }

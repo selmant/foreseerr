@@ -297,6 +297,45 @@ pub fn normalize_list_items(payload: Option<&Value>) -> Result<Vec<Value>, Strin
     Ok(items)
 }
 
+/// The personalized upcoming feed wraps each title in either `movie` or
+/// `show` without a type tag.
+///
+/// Rank before deduplicating and keep Trakt's order for equal scores.
+/// The personal score is separate from the rating.
+///
+/// # Errors
+///
+/// Fails on an answer of an unexpected shape.
+pub fn normalize_upcoming_recommendations(payload: &Value) -> Result<Vec<Value>, String> {
+    let mut rows: Vec<&Value> = payload
+        .as_array()
+        .ok_or_else(|| String::from("expected a list of upcoming Trakt recommendations"))?
+        .iter()
+        .collect();
+    let score = |row: &Value| {
+        row.get("score")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::NEG_INFINITY)
+    };
+    rows.sort_by(|a, b| score(b).total_cmp(&score(a)));
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let item = if let Some(movie) = row.get("movie").filter(|m| m.is_object()) {
+            normalize_media_item(Some(movie), "movie")?
+        } else {
+            normalize_media_item(row.get("show"), "tv")?
+        };
+        if let Some(item) = item {
+            let item = Value::Object(item);
+            if seen.insert(item_key(&item)) {
+                items.push(item);
+            }
+        }
+    }
+    Ok(items)
+}
+
 /// `normalizeRecommendationItems`.
 ///
 /// # Errors

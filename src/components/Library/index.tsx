@@ -7,6 +7,7 @@ import LoadingSpinner from '@app/components/Common/LoadingSpinner';
 import PageTitle from '@app/components/Common/PageTitle';
 import LibraryPlayCard from '@app/components/Library/LibraryPlayCard';
 import LibraryTitlePanels from '@app/components/Library/LibraryTitlePanels';
+import { useLibraryFetch } from '@app/components/Library/libraryFetch';
 import { libraryMediaActionRefs } from '@app/components/Library/libraryPosterWatchMark';
 import useLibrarySeeMorePosters from '@app/components/Library/useLibrarySeeMorePosters';
 import Slider from '@app/components/Slider';
@@ -116,6 +117,7 @@ const LibraryShelfSlider = ({
 
 const Library = () => {
   const intl = useIntl();
+  const libraryFetch = useLibraryFetch();
   const [inspectorItem, setInspectorItem] = useState<LibraryTitle | null>(null);
   const refreshRef = useRef<HTMLButtonElement>(null);
 
@@ -124,9 +126,14 @@ const Library = () => {
     error: watchNowError,
     mutate: revalidateWatchNow,
     isValidating,
-  } = useSWR<LibraryWatchNowResponse>('/api/v1/library/watch-now', {
-    revalidateOnFocus: true,
-  });
+  } = useSWR<LibraryWatchNowResponse>(
+    '/api/v1/library/watch-now',
+    libraryFetch<LibraryWatchNowResponse>,
+    {
+      shouldRetryOnError: false,
+      revalidateOnFocus: true,
+    }
+  );
   useHashNavigation(Boolean(watchNow));
   const shelves = (watchNow?.shelves ?? []).filter(
     (shelf) => shelf.items.length
@@ -220,7 +227,7 @@ const Library = () => {
     }
     if (
       (watchNow?.code === 'server_unreachable' && !shelves.length) ||
-      (watchNowError && !watchNow?.shelves.length)
+      (watchNowError && !shelves.length)
     ) {
       return {
         icon: ExclamationTriangleIcon,
@@ -237,7 +244,7 @@ const Library = () => {
         ),
       };
     }
-    if (watchNow && !watchNow.shelves.length && !watchNowError) {
+    if (watchNow && !shelves.length && !watchNowError) {
       return {
         icon: RectangleStackIcon,
         title: intl.formatMessage(messages.emptyShelvesTitle),

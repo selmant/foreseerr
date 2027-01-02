@@ -6,7 +6,7 @@
 //! (episodes marked watched on Trakt, played on Jellyfin), is not replayed:
 //! once it has run, [`Lib::watch_now`] reports [`WatchNowFail::Failed`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use serde_json::{json, Map, Value};
@@ -14,11 +14,10 @@ use serde_json::{json, Map, Value};
 use crate::db::Bind;
 use crate::jellyfin::{authorization, hostname, join_all, Item, JellyfinClient, JfError, Job};
 use crate::librarymap::{
-    apply_play_target, filter_playable, has_play_target, hydrate_forgotten, library_item_image_url,
+    apply_play_target, filter_playable, has_play_target, hydrate_library_titles,
     media_url_for_item, next_up_target, num, progress_from_item, quick_targets,
     resolve_series_play_target, resumable, safe_integer, series_of, sxe, title_from_item,
-    tmdb_from_providers, tmdb_from_raw, versions_of, with_versions, BrowseQuery, Chosen, JsObj,
-    MediaInfo, MEDIA_COLUMNS,
+    tmdb_from_providers, versions_of, with_versions, BrowseQuery, JsObj, MediaInfo, MEDIA_COLUMNS,
 };
 use crate::libraryversions::PlayOrder;
 use crate::mediaactions::Env;
@@ -42,6 +41,7 @@ type EpisodeLookup<'a> = (usize, &'a str, Result<Vec<Item>, JfError>);
 
 /// `PLAY_TARGET_CONCURRENCY`.
 const PLAY_TARGET_CONCURRENCY: usize = 4;
+const SHELF_SIZE: usize = 16;
 
 /// `watchNowCleanupLock`: one watch-now build at a time per user while the
 /// skipped-episode cleanup can write.
@@ -323,6 +323,9 @@ impl Lib<'_> {
         lists: Option<(&[Item], &[Item])>,
         resolve_missing: bool,
     ) -> Result<Enriched, String> {
+        if titles.iter().all(has_play_target) {
+            return Ok((titles, Vec::new()));
+        }
         let fetched;
         let (resume, next_up): (&[Item], &[Item]) = if let Some(lists) = lists {
             lists
@@ -418,7 +421,7 @@ impl Lib<'_> {
     /// `buildForgottenRequestsShelf(userId, limit)`.
     async fn forgotten_requests(&self, limit: usize) -> Result<Vec<JsObj>, String> {
         let sql = format!(
-            r#"SELECT r."is4k" AS "is4k", {MEDIA_COLUMNS} FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" WHERE r."requestedById" = ?1 AND r."isServiceRequest" = false AND r."status" IN (2, 5) AND m."status" IN (5, 4) AND (m."jellyfinMediaId" IS NOT NULL OR m."jellyfinMediaId4k" IS NOT NULL) ORDER BY r."updatedAt" DESC, r."id" ASC LIMIT {}"#,
+            r#"SELECT r."is4k" AS "is4k", m."status4k" AS "status4k", {MEDIA_COLUMNS} FROM "media_request" r LEFT JOIN "media" m ON m."id" = r."mediaId" WHERE r."requestedById" = ?1 AND r."isServiceRequest" = false AND r."status" IN (2, 5) AND ((NOT r."is4k" AND m."status" IN (5, 4) AND m."jellyfinMediaId" IS NOT NULL) OR (r."is4k" AND m."status4k" IN (5, 4) AND m."jellyfinMediaId4k" IS NOT NULL)) ORDER BY r."updatedAt" DESC, r."id" ASC LIMIT {}"#,
             limit * 2
         );
         let rows = self
@@ -465,21 +468,13 @@ impl Lib<'_> {
             );
             // A movie plays its own item; a series gets an episode in `enrich`.
             title.set("playItemId", movie.then(|| Value::from(item_id.as_str())));
-            title.put("title", Value::from(if movie { "Movie" } else { "Series" }));
-            let url = if is4k {
-                &media.media_url4k
-            } else {
-                &media.media_url
-            };
-            title.set("mediaUrl", url.clone().map(Value::from));
-            title.put("status", Value::from(media.status));
             title.put(
-                "posterUrl",
-                Value::from(library_item_image_url(&item_id, "primary")),
-            );
-            title.put(
-                "backdropUrl",
-                Value::from(library_item_image_url(&item_id, "backdrop")),
+                "status",
+                if is4k {
+                    row.get("status4k").cloned().unwrap_or_default()
+                } else {
+                    Value::from(media.status)
+                },
             );
             titles.push(title);
             if titles.len() >= limit {
@@ -546,10 +541,10 @@ impl Lib<'_> {
             Box::pin(client.next_up(48, None)),
         ];
         if libraries.is_empty() {
-            jobs.push(Box::pin(client.latest_episodes(32, None)));
+            jobs.push(Box::pin(client.latest_episodes(SHELF_SIZE, None)));
         } else {
             for id in libraries {
-                jobs.push(Box::pin(client.latest_episodes(32, Some(id))));
+                jobs.push(Box::pin(client.latest_episodes(SHELF_SIZE, Some(id))));
             }
         }
         let mut lists = Vec::new();
@@ -606,9 +601,9 @@ impl Lib<'_> {
         let next_up = lists.next().flatten().unwrap_or_default();
         let latest_episodes = latest_episodes(lists.flatten())?;
         let (continuing, recent, recent_episodes, forgotten) = tokio::join!(
-            self.map_titles(&resume, &linked.order),
+            self.episode_titles(linked, &resume),
             self.recently_added(linked, &latest, &resume, &next_up),
-            self.recent_episodes(linked, &latest_episodes),
+            self.episode_titles(linked, &latest_episodes),
             self.ready_to_watch(linked, &resume, &next_up)
         );
         let shelves: Vec<Value> = [
@@ -625,8 +620,8 @@ impl Lib<'_> {
         .filter(|(_, _, items)| !items.is_empty())
         .map(|(id, title, items)| json!({"id": id, "title": title, "items": values(&items)}))
         .collect();
-        if shelves.is_empty() && !failures.is_empty() {
-            return Ok(json!({"shelves": [], "code": "server_unreachable"}));
+        if !failures.is_empty() {
+            return Ok(json!({"shelves": shelves, "code": "server_unreachable"}));
         }
         Ok(json!({ "shelves": shelves }))
     }
@@ -643,7 +638,7 @@ impl Lib<'_> {
             .await
     }
 
-    async fn recent_episodes(
+    async fn episode_titles(
         &self,
         Linked { client, order, .. }: &Linked,
         episodes: &[Item],
@@ -663,34 +658,16 @@ impl Lib<'_> {
         if series_ids.is_empty() {
             return Ok(titles);
         }
-        let jobs: Vec<Job<'_, Result<Option<Item>, JfError>>> = series_ids
-            .iter()
-            .map(|id| {
-                let job: Job<'_, _> = Box::pin(client.item_data(id));
-                job
-            })
-            .collect();
-        let mut tmdb_by_series: Vec<(String, i64)> = Vec::new();
-        for (id, result) in series_ids.iter().zip(join_all(jobs).await) {
-            let Ok(Some(item)) = sure(result)? else {
-                continue;
-            };
-            let raw = item
-                .provider("Tmdb")
-                .or_else(|| item.provider("TheMovieDb"));
-            if let Some(tmdb_id) = tmdb_from_raw(raw)? {
-                tmdb_by_series.push((id.clone(), tmdb_id));
-            }
-        }
+        let parents = sure(client.items_data(&series_ids).await)?.unwrap_or_default();
         for title in &mut titles {
             if truthy(title.get("tmdbId")) {
                 continue;
             }
-            let Some(series) = title.str("jellyfinSeriesId").map(str::to_owned) else {
-                continue;
-            };
-            if let Some((_, tmdb_id)) = tmdb_by_series.iter().find(|(s, _)| *s == series) {
-                title.put("tmdbId", Value::from(*tmdb_id));
+            if let Some(parent) = parents
+                .iter()
+                .find(|item| Some(item.id()) == title.str("jellyfinSeriesId"))
+            {
+                title.set("tmdbId", tmdb_from_providers(parent)?.map(Value::from));
             }
         }
         Ok(titles)
@@ -702,19 +679,32 @@ impl Lib<'_> {
         resume: &[Item],
         next_up: &[Item],
     ) -> Result<Vec<JsObj>, String> {
-        let base = self.forgotten_requests(16).await?;
-        let (base, unread) = self
-            .enrich(linked, base, Some((resume, next_up)), true)
+        let base = self.forgotten_requests(SHELF_SIZE * 2).await?;
+        let mut titles = self
+            .hydrate_playable(linked, base, Some((resume, next_up)))
             .await?;
-        let base = filter_playable(base);
-        let mut ids: Vec<String> = base
+        titles.truncate(SHELF_SIZE);
+        Ok(titles)
+    }
+
+    async fn hydrate_playable(
+        &self,
+        linked: &Linked,
+        titles: Vec<JsObj>,
+        lists: Option<(&[Item], &[Item])>,
+    ) -> Result<Vec<JsObj>, String> {
+        // Resolve playback first so a single batch can fetch both the
+        // catalog metadata and any episode versions missing from the lists.
+        let (titles, unread) = self.enrich(linked, titles, lists, true).await?;
+        let titles = filter_playable(titles);
+        let ids = titles
             .iter()
             .filter_map(|t| t.str("jellyfinItemId").map(str::to_owned))
-            .collect();
-        ids.extend(unread);
+            .chain(unread)
+            .collect::<Vec<_>>();
         let items = self.read_items(&linked.client, &ids).await?;
-        let titles = with_versions(base, &items, &linked.order, self.settings);
-        Ok(hydrate_forgotten(titles, &items))
+        let titles = hydrate_library_titles(titles, &items, self.settings);
+        Ok(with_versions(titles, &items, &linked.order, self.settings))
     }
 
     /// `listAvailableLibrary`.
@@ -732,14 +722,14 @@ impl Lib<'_> {
         let query = query
             .map(crate::jellyfin::js_trim)
             .filter(|q| !q.is_empty());
+        let linked = match self.link().await? {
+            Link::Code(code) => return Ok(Page::empty(code)),
+            Link::Linked(linked) => linked,
+        };
+        let client = &linked.client;
         let numeric = query.filter(|q| q.bytes().all(|b| b.is_ascii_digit()));
         if let (Some(q), None) = (query, numeric) {
-            let linked = match self.link().await? {
-                Link::Code(code) => return Ok(Page::empty(code)),
-                Link::Linked(linked) => linked,
-            };
-            let client = &linked.client;
-            let items = match sure(client.search(q, take, skip, media_type).await)? {
+            let (items, total) = match sure(client.search(q, take, skip, media_type).await)? {
                 Ok(items) => items,
                 Err(failure) => {
                     tracing::error!("Failed to search Jellyfin library: {}", failure.message);
@@ -749,13 +739,13 @@ impl Lib<'_> {
             let titles = self.map_titles(&items, &linked.order).await?;
             let mapped = self.enrich_whole(&linked, titles, None).await?;
             return Ok(Page {
-                total: to_f64(i64::try_from(mapped.len()).unwrap_or(i64::MAX)),
+                total,
                 results: values(&mapped),
                 code: None,
             });
         }
         let mut filter = String::from(
-            r#"m."status" IN (5, 4) AND (m."jellyfinMediaId" IS NOT NULL OR m."jellyfinMediaId4k" IS NOT NULL)"#,
+            r#"((m."status" IN (5, 4) AND m."jellyfinMediaId" IS NOT NULL) OR (m."status4k" IN (5, 4) AND m."jellyfinMediaId4k" IS NOT NULL))"#,
         );
         let mut binds = Vec::new();
         if let Some(media_type) = media_type {
@@ -782,7 +772,7 @@ impl Lib<'_> {
         let rows = db
             .rows(
                 &format!(
-                    r#"SELECT {MEDIA_COLUMNS} FROM "media" m WHERE {filter} ORDER BY m."mediaAddedAt" DESC NULLS LAST, m."updatedAt" DESC LIMIT {take} OFFSET {skip}"#
+                    r#"SELECT m."status4k" AS "status4k", {MEDIA_COLUMNS} FROM "media" m WHERE {filter} ORDER BY m."mediaAddedAt" DESC NULLS LAST, m."updatedAt" DESC, m."id" DESC LIMIT {take} OFFSET {skip}"#
                 ),
                 &binds,
             )
@@ -791,11 +781,13 @@ impl Lib<'_> {
         let mut titles = Vec::new();
         for row in &rows {
             let media = MediaInfo::from_row(row, self.settings)?;
-            let item_id = media
-                .jellyfin_media_id
-                .clone()
-                .or_else(|| media.jellyfin_media_id4k.clone())
-                .unwrap_or_default();
+            let standard = matches!(media.status, 4 | 5) && media.jellyfin_media_id.is_some();
+            let item_id = if standard {
+                media.jellyfin_media_id
+            } else {
+                media.jellyfin_media_id4k
+            }
+            .unwrap_or_default();
             let movie = media.media_type == "movie";
             let mut title = JsObj::default();
             title.put("mediaId", Value::from(media.id));
@@ -808,26 +800,20 @@ impl Lib<'_> {
             );
             // A movie plays its own item; a series gets an episode in `enrich`.
             title.set("playItemId", movie.then(|| Value::from(item_id.as_str())));
-            title.put("title", Value::from(if movie { "Movie" } else { "Series" }));
-            title.set(
-                "mediaUrl",
-                media.media_url.or(media.media_url4k).map(Value::from),
+            title.put(
+                "status",
+                if standard {
+                    Value::from(media.status)
+                } else {
+                    row.get("status4k").cloned().unwrap_or_default()
+                },
             );
-            title.put("status", Value::from(media.status));
             titles.push(title);
         }
-        let total = to_f64(total);
-        if let Link::Linked(linked) = self.link().await? {
-            let enriched = self.enrich_whole(&linked, titles, None).await?;
-            return Ok(Page {
-                results: values(&enriched),
-                total,
-                code: None,
-            });
-        }
+        let enriched = self.hydrate_playable(&linked, titles, None).await?;
         Ok(Page {
-            results: values(&titles),
-            total,
+            results: values(&enriched),
+            total: to_f64(total),
             code: None,
         })
     }
@@ -844,9 +830,24 @@ impl Lib<'_> {
         };
         let year = crate::clock::Utc::now().year;
         let params = crate::librarymap::browse_params(query, linked.client.user_id(), year)?;
-        match sure(linked.client.browse(&params).await)? {
+        let mut activity = HashMap::new();
+        let result = if query.sort == "lastPlayed" && query.media_type != Some("movie") {
+            activity_page(&linked.client, params, query, &mut activity).await
+        } else {
+            linked.client.browse(&params).await
+        };
+        match sure(result)? {
             Ok((items, total)) => {
-                let titles = self.map_titles(&items, &linked.order).await?;
+                let mut titles = self.map_titles(&items, &linked.order).await?;
+                for (item, title) in items.iter().zip(&mut titles) {
+                    if let Some(date) = activity.get(item.id()) {
+                        title.put("lastPlayedAt", Value::from(date.as_str()));
+                    }
+                    // A paused first episode has no completed episodes yet.
+                    if query.watched == Some("inProgress") && item.is("Series") {
+                        title.put("inProgress", Value::Bool(true));
+                    }
+                }
                 Ok(Page {
                     results: values(&titles),
                     total,
@@ -944,7 +945,27 @@ impl Lib<'_> {
                 self.series_detail(&series_id)
             );
             let (mapped, series) = (mapped?, series?);
-            let title = mapped.first().cloned().unwrap_or_default();
+            let mut title = mapped.first().cloned().unwrap_or_default();
+            if series.get("playItemId").is_some() {
+                title.set("progressPercent", series.get("progressPercent").cloned());
+                title.set(
+                    "startPositionTicks",
+                    series.get("startPositionTicks").cloned(),
+                );
+                title.put(
+                    "inProgress",
+                    Value::Bool(
+                        series
+                            .get("startPositionTicks")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|ticks| ticks > 0.0)
+                            || series
+                                .get("progressPercent")
+                                .and_then(Value::as_f64)
+                                .is_some_and(|pct| pct > 0.0 && pct < 100.0),
+                    ),
+                );
+            }
             let extras = Extras {
                 seasons: series.get("seasons").cloned(),
                 play_item_id: series.get("playItemId").cloned(),
@@ -1003,9 +1024,7 @@ impl Lib<'_> {
             sure(resume)?,
             sure(series_item)?,
         );
-        let (Ok(seasons), Ok(next_up), Ok(resume), Ok(series_item)) =
-            (seasons, next_up, resume, series_item)
-        else {
+        let (Ok(seasons), Ok(series_item)) = (seasons, series_item) else {
             tracing::error!("Failed to load library series detail {series_id}");
             return Ok(stub("server_unreachable"));
         };
@@ -1031,22 +1050,26 @@ impl Lib<'_> {
                 out.to_value()
             })
             .collect();
+        let Some(series_item) = series_item.filter(|item| item.is("Series")) else {
+            return Ok(stub("not_found"));
+        };
         let series_title = series_item
-            .as_ref()
-            .and_then(|item| item.str("Name"))
+            .str("Name")
             .filter(|n| !n.is_empty())
             .unwrap_or("Series")
             .to_owned();
         let episodes;
-        let mut target: Option<Chosen<'_>> = next_up.first().map(next_up_target);
-        if target.is_none() {
-            let hit = resume
-                .iter()
-                .find(|e| e.str("SeriesId") == Some(series_id) && e.is("Episode") && resumable(e));
-            if let Some(hit) = hit {
-                target = resolve_series_play_target(series_id, &[hit], &[hit]);
-            }
-        }
+        let resume = resume.unwrap_or_default();
+        let next_up = next_up.unwrap_or_default();
+        let mut target = resume
+            .iter()
+            .find(|e| e.str("SeriesId") == Some(series_id) && e.is("Episode") && resumable(e))
+            .or_else(|| {
+                next_up
+                    .iter()
+                    .find(|e| e.str("SeriesId") == Some(series_id))
+            })
+            .map(next_up_target);
         if target.is_none() {
             match sure(client.series_episodes(series_id).await)? {
                 Ok(all) => {
@@ -1076,17 +1099,17 @@ impl Lib<'_> {
             None => None,
         };
         let target = target.map(|(target, _)| target);
-        let fake = Item::parse(
-            &json!({"Id": series_id, "Type": "Series", "ProviderIds": {}}),
-            true,
-        )
-        .map_err(|e| format!("{e:?}"))?;
-        let media = self.media_rows(&[fake]).await?;
+        let media = self.media_rows(std::slice::from_ref(&series_item)).await?;
+        let tmdb_id = media
+            .get(series_id)
+            .map(|m| m.tmdb_id)
+            .or(tmdb_from_providers(&series_item)?);
         let mut out = JsObj::default();
         out.put("jellyfinSeriesId", Value::from(series_id));
+        out.set("tmdbId", tmdb_id.map(Value::from));
         out.set(
-            "tmdbId",
-            media.get(series_id).map(|m| Value::from(m.tmdb_id)),
+            "progressPercent",
+            target.as_ref().and_then(|t| t.progress).map(num),
         );
         out.put("title", Value::from(series_title));
         out.set(
@@ -1220,21 +1243,100 @@ impl Lib<'_> {
     }
 }
 
+/// Jellyfin stores `LastPlayedDate` on episodes, leaving it empty on series.
+/// Read lightweight IDs and dates before paging so movies and shows share
+/// one timeline. Only hydrate metadata for the page the user requested.
+async fn activity_page(
+    client: &JellyfinClient,
+    mut params: Vec<(&str, String)>,
+    query: &BrowseQuery,
+    activity: &mut HashMap<String, String>,
+) -> Result<(Vec<Item>, f64), JfError> {
+    params.retain(|(name, _)| {
+        !matches!(
+            *name,
+            "Fields" | "SortBy" | "SortOrder" | "StartIndex" | "Limit"
+        )
+    });
+    params.extend([
+        ("SortBy", String::from("SortName")),
+        ("EnableImages", String::from("false")),
+        ("Limit", String::from("500")),
+    ]);
+    let mut ids = Vec::new();
+    let mut dates = HashMap::new();
+    let catalog = client.visit_items(params, |item| {
+        if let Some(date) = item.user_raw("LastPlayedDate").and_then(Value::as_str) {
+            dates.insert(item.id().to_owned(), date.to_owned());
+        }
+        ids.push(item.id().to_owned());
+        true
+    });
+    let history = client.visit_items(
+        vec![
+            ("userId", client.user_id().to_owned()),
+            ("IncludeItemTypes", String::from("Episode")),
+            ("Recursive", String::from("true")),
+            ("EnableUserData", String::from("true")),
+            ("EnableImages", String::from("false")),
+            ("SortBy", String::from("DatePlayed")),
+            ("SortOrder", String::from("Descending")),
+            ("Limit", String::from("256")),
+        ],
+        |episode| {
+            let Some(date) = episode.user_raw("LastPlayedDate").and_then(Value::as_str) else {
+                return false;
+            };
+            if let Some(series) = episode.str("SeriesId") {
+                activity
+                    .entry(series.to_owned())
+                    .or_insert_with(|| date.to_owned());
+            }
+            true
+        },
+    );
+    tokio::try_join!(catalog, history)?;
+    for (id, date) in dates {
+        activity.entry(id).or_insert(date);
+    }
+    let total = to_f64(i64::try_from(ids.len()).unwrap_or(i64::MAX));
+    order_by_activity(&mut ids, activity, query.order == "asc");
+    let ids = ids
+        .into_iter()
+        .skip(usize::try_from(query.skip).unwrap_or(usize::MAX))
+        .take(usize::try_from(query.take).unwrap_or(0))
+        .collect::<Vec<_>>();
+    let mut items = client
+        .items_data(&ids)
+        .await?
+        .into_iter()
+        .map(|item| (item.id().to_owned(), item))
+        .collect::<HashMap<_, _>>();
+    Ok((
+        ids.iter().filter_map(|id| items.remove(id)).collect(),
+        total,
+    ))
+}
+
+fn order_by_activity(ids: &mut [String], dates: &HashMap<String, String>, ascending: bool) {
+    ids.sort_by_cached_key(|id| {
+        let date = dates
+            .get(id)
+            .and_then(|s| crate::clock::parse_date_millis(s));
+        // Leave titles with no activity at the end in either direction.
+        (
+            date.is_none(),
+            date.map(|ms| if ascending { ms } else { ms.saturating_neg() }),
+        )
+    });
+}
+
 /// `latestEpisodes` of `loadWatchNowSources`: the first episode per series
 /// across the lists, newest `DateCreated` first, at most 16.
 fn latest_episodes(lists: impl Iterator<Item = Vec<Item>>) -> Result<Vec<Item>, String> {
-    let mut by_series: Vec<(String, Item)> = Vec::new();
-    for items in lists {
-        for item in items {
-            let key = item.str("SeriesId").unwrap_or_else(|| item.id()).to_owned();
-            if !by_series.iter().any(|(k, _)| *k == key) {
-                by_series.push((key, item));
-            }
-        }
-    }
-    let mut keyed = by_series
-        .into_iter()
-        .map(|(_, item)| {
+    let mut keyed = lists
+        .flatten()
+        .map(|item| {
             let ms = match item.str("DateCreated").filter(|d| !d.is_empty()) {
                 None => 0,
                 Some(date) => crate::clock::parse_date_millis(date)
@@ -1244,7 +1346,13 @@ fn latest_episodes(lists: impl Iterator<Item = Vec<Item>>) -> Result<Vec<Item>, 
         })
         .collect::<Result<Vec<_>, String>>()?;
     keyed.sort_by_key(|k| std::cmp::Reverse(k.0));
-    Ok(keyed.into_iter().take(16).map(|(_, item)| item).collect())
+    let mut seen = HashSet::new();
+    Ok(keyed
+        .into_iter()
+        .map(|(_, item)| item)
+        .filter(|item| seen.insert(item.str("SeriesId").unwrap_or_else(|| item.id()).to_owned()))
+        .take(SHELF_SIZE)
+        .collect())
 }
 
 /// The extras `toInspectorResponse` takes.
@@ -1331,8 +1439,8 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["b1", "a1", "c1"],
-            "first per series, newest first"
+            vec!["a2", "b1", "c1"],
+            "newest per series, newest first"
         );
         Ok(())
     }

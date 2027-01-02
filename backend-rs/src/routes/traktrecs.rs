@@ -94,7 +94,8 @@ fn cache_key(user_id: i64, options: &RecsOptions) -> String {
     )
 }
 
-/// `fetchRawTraktRecommendations`: one type, or both interleaved.
+/// Use Trakt's mixed score ranking for upcoming picks. The regular feeds
+/// only provide separate rankings, interleaved for All and Anime.
 async fn fetch_raw(run: &Run<'_>, options: &RecsOptions) -> Result<Vec<Value>, Fail> {
     let fetch = |kind: &'static str| {
         run.client.recommendations(
@@ -105,6 +106,10 @@ async fn fetch_raw(run: &Run<'_>, options: &RecsOptions) -> Result<Vec<Value>, F
         )
     };
     match options.media {
+        Browse::Upcoming => Ok(run
+            .client
+            .upcoming_recommendations(options.ignore_collected, options.ignore_watchlisted)
+            .await?),
         Browse::Movie => Ok(fetch("movie").await?),
         Browse::Tv => Ok(fetch("tv").await?),
         Browse::Anime | Browse::All => {
@@ -139,19 +144,19 @@ async fn pool_for(run: &Run<'_>, options: &RecsOptions, key: &str) -> Result<Sha
         return Ok(pool);
     }
     let raw = fetch_raw(run, options).await?;
-    let pool = if matches!(options.media, Browse::Movie | Browse::All) {
-        Pool {
-            kept: raw.clone(),
-            cursor: raw.len(),
-            raw,
-            complete: true,
-        }
-    } else {
+    let pool = if options.media == Browse::Anime {
         Pool {
             complete: raw.is_empty(),
             raw,
             kept: Vec::new(),
             cursor: 0,
+        }
+    } else {
+        Pool {
+            kept: raw.clone(),
+            cursor: raw.len(),
+            raw,
+            complete: true,
         }
     };
     let snapshot = Pool {
@@ -170,12 +175,11 @@ async fn pool_for(run: &Run<'_>, options: &RecsOptions, key: &str) -> Result<Sha
 async fn advance(
     run: &Run<'_>,
     pool: &mut Pool,
-    media: Browse,
     needed: usize,
     key: &str,
     shared: &SharedPool,
 ) -> Result<(), Fail> {
-    if pool.complete || pool.kept.len() >= needed || matches!(media, Browse::Movie | Browse::All) {
+    if pool.complete || pool.kept.len() >= needed {
         return Ok(());
     }
     while !pool.complete && pool.kept.len() < needed {
@@ -191,7 +195,7 @@ async fn advance(
             break;
         }
         let len = chunk.len();
-        let kept = anime_filter(run, chunk, media == Browse::Anime).await?;
+        let kept = anime_filter(run, chunk, true).await?;
         pool.kept.extend(kept);
         pool.cursor += len;
         if pool.cursor >= pool.raw.len() {
@@ -235,7 +239,7 @@ pub(super) async fn recommendation_page(
     let mut visible = visible_of(&pool.kept);
     while visible.len() < needed && !pool.complete {
         let target = needed.max(pool.kept.len() + CLASSIFY_CHUNK);
-        advance(run, &mut pool, options.media, target, &key, &shared).await?;
+        advance(run, &mut pool, target, &key, &shared).await?;
         visible = visible_of(&pool.kept);
     }
     let complete = pool.complete;
@@ -281,7 +285,7 @@ mod tests {
             complete: false,
         }));
         let mut pool = shared.lock().await;
-        let down = advance(&run, &mut pool, Browse::Anime, 20, key, &shared).await;
+        let down = advance(&run, &mut pool, 20, key, &shared).await;
         assert!(down.is_err(), "the page says so");
         assert_eq!((pool.cursor, pool.complete), (0, false), "not walked past");
         assert!(pool_get(key).is_none(), "nothing stored");
@@ -293,7 +297,7 @@ mod tests {
                 json!({"results": [{"id": keyword}]}),
             );
         }
-        let up = advance(&run, &mut pool, Browse::Anime, 20, key, &shared).await;
+        let up = advance(&run, &mut pool, 20, key, &shared).await;
         assert!(up.is_ok(), "TMDB is back");
         assert_eq!(pool.kept, [show(990_102)], "the anime is found");
         assert!(pool.complete, "all classified");

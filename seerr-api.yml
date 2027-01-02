@@ -10597,20 +10597,19 @@ paths:
             default: 1
         - in: query
           name: type
+          description: Upcoming ranks unreleased movies and shows together by personal relevance. All interleaves the regular movie and show recommendations. TV includes anime.
           schema:
             type: string
-            enum: [movie, tv, all, anime]
-            default: all
+            enum: [upcoming, movie, tv, all, anime]
+            default: upcoming
         - in: query
           name: ignoreCollected
           schema:
             type: boolean
-            default: false
         - in: query
           name: ignoreWatchlisted
           schema:
             type: boolean
-            default: false
         - $ref: '#/components/parameters/DiscoverGenre'
         - $ref: '#/components/parameters/DiscoverLanguage'
         - $ref: '#/components/parameters/DiscoverPrimaryReleaseDateGte'

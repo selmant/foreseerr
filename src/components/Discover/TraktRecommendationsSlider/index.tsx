@@ -5,9 +5,8 @@ import { useIntl } from 'react-intl';
 const messages = defineMessages(
   'components.Discover.TraktRecommendationsSlider',
   {
-    traktrecommendations: 'Trakt Recommendations',
-    empty:
-      'Personalized Trakt recommendations will appear here after you link your account.',
+    traktrecommendations: 'Trakt Upcoming Recommendations',
+    empty: 'No upcoming Trakt recommendations yet.',
   }
 );
 

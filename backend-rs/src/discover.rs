@@ -27,7 +27,11 @@ const RETIRED: [i64; 6] = [1017, 1018, 1019, 1020, 1021, 1022];
 
 /// `builtInSliderTitles` and `fixedEndpoints`, by type.
 const FIXED: [(i64, &str, &str); 17] = [
-    (1001, "Trakt Recommendations", "trakt/recommendations"),
+    (
+        1001,
+        "Trakt Upcoming Recommendations",
+        "trakt/recommendations",
+    ),
     (1002, "Trakt Watchlist", "trakt/watchlist"),
     (1004, "Trakt History", "trakt/history"),
     (1005, "AniList Trending", "anilist/trending"),

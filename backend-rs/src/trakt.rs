@@ -6,7 +6,7 @@
 //! write and sync-cache invalidation
 //! ([`crate::routes::procstate::traktrefresh`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,8 @@ use crate::tmdb::{axios_encode, js_numbers};
 use crate::traktitems::{
     chart_entries, item_key, js_number, merge_and_paginate, normalize_liked_lists,
     normalize_list_items, normalize_list_metadata, normalize_recommendation_items,
-    normalize_search_lists, normalize_user_lists, num_value, paginate_sorted, NativeSort, Paged,
-    SortBy,
+    normalize_search_lists, normalize_upcoming_recommendations, normalize_user_lists, num_value,
+    paginate_sorted, NativeSort, Paged, SortBy,
 };
 
 pub mod actions;
@@ -1154,6 +1154,80 @@ impl TraktClient {
         }
     }
 
+    /// The mixed upcoming endpoint only accepts pagination. Apply optional
+    /// account exclusions by Trakt ID within each media type instead.
+    async fn upcoming_exclusions(
+        &self,
+        tv: bool,
+        ignore_collected: bool,
+        ignore_watchlisted: bool,
+    ) -> Result<HashSet<i64>, TraktError> {
+        let mut excluded = HashSet::new();
+        if ignore_collected {
+            let path = if tv {
+                "/sync/collection/minimal/shows"
+            } else {
+                "/sync/collection/minimal/movies"
+            };
+            let collection = self.request(path, &[]).await?;
+            let ids = collection
+                .as_object()
+                .ok_or_else(|| other(String::from("expected a Trakt collection by ID")))?;
+            excluded.extend(ids.keys().filter_map(|key| key.parse::<i64>().ok()));
+        }
+        if ignore_watchlisted {
+            let key = if tv {
+                "/show/ids/trakt"
+            } else {
+                "/movie/ids/trakt"
+            };
+            let watchlist = self.sync_list("watchlist", tv).await?;
+            excluded.extend(
+                watchlist
+                    .iter()
+                    .filter_map(|row| row.pointer(key).and_then(Value::as_i64)),
+            );
+        }
+        Ok(excluded)
+    }
+
+    /// Personalized upcoming movies and shows, ranked together by Trakt.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Trakt request or response error.
+    pub async fn upcoming_recommendations(
+        &self,
+        ignore_collected: bool,
+        ignore_watchlisted: bool,
+    ) -> Result<Vec<Value>, TraktError> {
+        // Trakt caps this feed at 100 total. Paginate locally after filtering.
+        let payload = self
+            .request(
+                "/media/recommendations/anticipated",
+                &[("limit", Value::from(100))],
+            )
+            .await?;
+        let mut items = normalize_upcoming_recommendations(&payload).map_err(other)?;
+        if !items.is_empty() && (ignore_collected || ignore_watchlisted) {
+            let (movies, shows) = tokio::try_join!(
+                self.upcoming_exclusions(false, ignore_collected, ignore_watchlisted),
+                self.upcoming_exclusions(true, ignore_collected, ignore_watchlisted)
+            )?;
+            items.retain(|item| {
+                let ids = if item.get("mediaType").and_then(Value::as_str) == Some("movie") {
+                    &movies
+                } else {
+                    &shows
+                };
+                item.get("traktId")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|id| !ids.contains(&id))
+            });
+        }
+        Ok(items)
+    }
+
     /// `getRecommendations(mediaType, { limit: 500, ... })`.
     ///
     /// # Errors
@@ -1191,6 +1265,60 @@ impl TraktClient {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn upcoming_rank_and_exclusions_are_media_aware() -> Result<(), TraktError> {
+        crate::install_tls_provider();
+        let client = TraktClient::with_tokens(
+            reqwest::Client::new(),
+            String::from("id"),
+            String::from("test-upcoming-recommendations"),
+            String::new(),
+            0.0,
+        );
+        let seed = |path: &str, params: &[(&str, Value)], value: Value| {
+            cache_set(client.scoped_key(path, params), value, GET_CACHE_TTL);
+        };
+        seed(
+            "/media/recommendations/anticipated",
+            &[("limit", json!(100))],
+            json!([
+                {"movie":{"ids":{"trakt":7,"tmdb":5},"title":"Movie"},"score":12},
+                {"show":{"ids":{"trakt":7,"tmdb":5},"title":"Show","rating":8.5},"movie":null,"score":78},
+                {"movie":{"ids":{"trakt":8},"title":"Other"},"score":78},
+                {"show":{"ids":{"trakt":7,"tmdb":5},"title":"Duplicate"},"score":2},
+                {"movie":null,"show":null,"score":90}
+            ]),
+        );
+        seed(
+            "/sync/collection/minimal/movies",
+            &[],
+            json!({"7":"2026-01-01"}),
+        );
+        seed("/sync/collection/minimal/shows", &[], json!({}));
+        let page = [("page", json!(1)), ("limit", json!(250))];
+        seed(
+            "/sync/watchlist/movies",
+            &page,
+            json!([{"movie":{"ids":{"trakt":8}}}]),
+        );
+        seed("/sync/watchlist/shows", &page, json!([]));
+        let all = client.upcoming_recommendations(false, false).await?;
+        assert_eq!(
+            all.iter()
+                .filter_map(|row| row.get("title").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            ["Show", "Other", "Movie"],
+            "sort by score with stable ties and deduplicate within a media type"
+        );
+        let filtered = client.upcoming_recommendations(true, true).await?;
+        assert_eq!(
+            filtered,
+            [json!({"mediaType":"tv","title":"Show","traktId":7,"tmdbId":5,"traktCommunityRating":8.5})],
+            "exclude collected and watchlisted movies without removing the show or changing its community rating"
+        );
+        Ok(())
+    }
 
     #[test]
     fn app_credentials_need_only_a_client_id() -> anyhow::Result<()> {

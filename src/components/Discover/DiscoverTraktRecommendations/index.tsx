@@ -1,4 +1,6 @@
+import { traktMediaType } from '@app/components/Discover/TraktDiscoverFilters/traktDiscoverOptions';
 import TraktDiscoverPage from '@app/components/Discover/TraktDiscoverPage';
+import useRouteQuery from '@app/hooks/useRouteQuery';
 import defineMessages from '@app/utils/defineMessages';
 import { useIntl } from 'react-intl';
 import { Link } from 'react-router';
@@ -7,6 +9,8 @@ const messages = defineMessages(
   'components.Discover.DiscoverTraktRecommendations',
   {
     title: 'Trakt Recommendations',
+    upcomingHint:
+      'Trakt ranks upcoming movies and shows together for you. Choose All to see your regular movie and TV recommendations.',
     linkAccount:
       'Link your Trakt account in Linked Accounts to browse personalized recommendations.',
     yourLists: 'Browse your Trakt lists',
@@ -15,6 +19,7 @@ const messages = defineMessages(
 
 const DiscoverTraktRecommendations = () => {
   const intl = useIntl();
+  const { type } = useRouteQuery();
 
   return (
     <TraktDiscoverPage
@@ -25,12 +30,19 @@ const DiscoverTraktRecommendations = () => {
       showRecommendationFilters
       registerHideWatched
       subtext={
-        <Link
-          to="/discover/trakt/lists"
-          className="text-indigo-400 transition hover:text-indigo-300 hover:underline"
-        >
-          {intl.formatMessage(messages.yourLists)}
-        </Link>
+        <>
+          {traktMediaType(type, true) === 'upcoming' && (
+            <span className="block">
+              {intl.formatMessage(messages.upcomingHint)}
+            </span>
+          )}
+          <Link
+            to="/discover/trakt/lists"
+            className="text-indigo-400 transition hover:text-indigo-300 hover:underline"
+          >
+            {intl.formatMessage(messages.yourLists)}
+          </Link>
+        </>
       }
     />
   );

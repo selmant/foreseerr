@@ -13,6 +13,7 @@ import {
   sortAvailability,
 } from '@app/components/Discover/listSort';
 import { mergeFilterDefaults } from '@app/components/Discover/mergeFilterDefaults';
+import { traktMediaType } from '@app/components/Discover/TraktDiscoverFilters/traktDiscoverOptions';
 import type { TraktListSort } from '@app/components/Discover/TraktDiscoverFilters/traktListOptions';
 import {
   countTraktFilters,
@@ -37,6 +38,7 @@ import useSWR from 'swr';
 
 const messages = defineMessages('components.Discover.TraktDiscoverFilters', {
   anime: 'Anime',
+  upcoming: 'Upcoming',
   watchlistAdded: 'Date Added (Newest First)',
   watchlistReleased: 'Release Date (Newest First)',
   needsVip: '{label} (needs Trakt VIP)',
@@ -81,7 +83,6 @@ const sortMessages: Record<TraktListSort, keyof typeof messages> = {
   collected: 'sortCollected',
 };
 
-type TraktMediaType = 'all' | 'movie' | 'tv' | 'anime';
 type TraktAccount = { linked: boolean; vip: boolean | null };
 
 interface TraktDiscoverFiltersProps {
@@ -109,10 +110,8 @@ const TraktDiscoverFilters = ({
     user?.id
   );
 
-  const currentType: TraktMediaType =
-    query.type === 'movie' || query.type === 'tv' || query.type === 'anime'
-      ? query.type
-      : 'all';
+  const currentType = traktMediaType(query.type, showRecommendationFilters);
+  const defaultType = showRecommendationFilters ? 'upcoming' : 'all';
 
   const filterType: 'movie' | 'tv' = currentType === 'tv' ? 'tv' : 'movie';
   const genreType: 'movie' | 'tv' | 'all' =
@@ -185,10 +184,18 @@ const TraktDiscoverFilters = ({
             className="min-h-[44px] w-full"
             value={currentType}
             onChange={(e) => {
-              const value = e.target.value as TraktMediaType;
-              updateQueryParams('type', value === 'all' ? undefined : value);
+              const value = e.target.value;
+              updateQueryParams(
+                'type',
+                value === defaultType ? undefined : value
+              );
             }}
           >
+            {showRecommendationFilters && (
+              <option value="upcoming">
+                {intl.formatMessage(messages.upcoming)}
+              </option>
+            )}
             <option value="all">
               {intl.formatMessage(globalMessages.all)}
             </option>
