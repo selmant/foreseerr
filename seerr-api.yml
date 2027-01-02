@@ -10597,20 +10597,19 @@ paths:
             default: 1
         - in: query
           name: type
+          description: Recommended uses Trakt's personalized ranking across movies and shows. All alternates between the full movie and show lists. TV includes anime. Upcoming is a separate ranking of unreleased titles.
           schema:
             type: string
-            enum: [movie, tv, all, anime]
-            default: all
+            enum: [recommended, all, movie, tv, anime, upcoming]
+            default: recommended
         - in: query
           name: ignoreCollected
           schema:
             type: boolean
-            default: false
         - in: query
           name: ignoreWatchlisted
           schema:
             type: boolean
-            default: false
         - $ref: '#/components/parameters/DiscoverGenre'
         - $ref: '#/components/parameters/DiscoverLanguage'
         - $ref: '#/components/parameters/DiscoverPrimaryReleaseDateGte'

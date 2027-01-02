@@ -17,4 +17,15 @@ describe('Library browse URL state', () => {
       '/api/v1/library/browse?genre=War%2C%20Politics&genre=Drama&take=24&skip=0'
     );
   });
+  it('opens Recently Added using the default descending date-added browse query', () => {
+    const state = browseStateFromParams(
+      new URLSearchParams('sort=dateAdded&order=desc')
+    );
+    assert.equal(state.sort, 'dateAdded');
+    assert.equal(state.order, 'desc');
+    assert.equal(
+      libraryBrowseApiPath(state),
+      '/api/v1/library/browse?take=24&skip=0'
+    );
+  });
 });

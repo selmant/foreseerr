@@ -88,6 +88,13 @@ Built-in rows (hidden until the user is linked):
 - Watchlist
 - History
 
+**Trakt Recommendations** and the Discover row open on **For You**.
+Trakt ranks movies and shows together for your account. **Movies** and
+**TV Shows** each open the full list for that type in Trakt's order.
+**All** alternates between those two lists, starting with a movie.
+**TV Shows** includes anime. **Anime** shows anime picks from both lists.
+Choose **Upcoming** for Trakt's separate ranking of unreleased titles.
+
 Custom **Trakt List** sliders accept a public `trakt.tv` URL, `username/slug`,
 or a list from search. Linked users can also pick their own or liked lists.
 

@@ -10,6 +10,12 @@ import {
   playFirst,
 } from '@app/components/Library/libraryPlayAction';
 import PlayVersions from '@app/components/Library/PlayVersions';
+import { useLibraryFetch } from '@app/components/Library/libraryFetch';
+import {
+  libraryInspectorSeason,
+  libraryInspectorTarget,
+} from '@app/components/Library/libraryInspectorTarget';
+import { canResumeLibraryItem } from '@app/components/Library/libraryPosterWatchMark';
 import MediaActionDetailBar from '@app/components/MediaActions/MediaActionDetailBar';
 import { usePlayInApp } from '@app/context/foreseerrPlayer';
 import { Permission, useUser } from '@app/hooks/useUser';
@@ -71,15 +77,19 @@ const LibraryInspector = ({
   onManage,
 }: LibraryInspectorProps) => {
   const intl = useIntl();
+  const libraryFetch = useLibraryFetch();
   const play = usePlayInApp();
   const { hasPermission } = useUser();
   const show = Boolean(item);
   // Keep rendering the last title while the panel slides out.
   const [shownItem, setShownItem] = useState<LibraryTitle | null>(item);
-  const [selectedSeasonId, setSelectedSeasonId] = useState<string | null>(null);
+  const [chosenSeasonId, setChosenSeasonId] = useState<string | null>(null);
   const [overviewExpanded, setOverviewExpanded] = useState(false);
 
-  useEffect(() => setOverviewExpanded(false), [item?.jellyfinItemId]);
+  useEffect(() => {
+    setOverviewExpanded(false);
+    setChosenSeasonId(null);
+  }, [item?.jellyfinItemId]);
 
   useEffect(() => {
     if (item) {
@@ -101,28 +111,19 @@ const LibraryInspector = ({
     error,
     mutate: mutateInspector,
     isValidating: refreshingInspector,
-  } = useSWR<LibraryItemInspectorResponse>(inspectorKey || null);
+  } = useSWR<LibraryItemInspectorResponse>(
+    show && inspectorKey ? inspectorKey : null,
+    libraryFetch<LibraryItemInspectorResponse>,
+    { keepPreviousData: !show, shouldRetryOnError: false }
+  );
 
   const seriesId =
     data?.mediaType === 'tv'
       ? (data.jellyfinSeriesId ?? data.jellyfinItemId)
       : undefined;
 
-  useEffect(() => {
-    const seasons = data?.seasons;
-    if (!seasons?.length) {
-      setSelectedSeasonId(null);
-      return;
-    }
-    setSelectedSeasonId((selected) => {
-      if (selected && seasons.some((s) => s.jellyfinSeasonId === selected)) {
-        return selected;
-      }
-      const preferred =
-        seasons.find((s) => (s.indexNumber ?? 0) >= 1) ?? seasons[0];
-      return preferred.jellyfinSeasonId;
-    });
-  }, [data]);
+  const selectedSeason = libraryInspectorSeason(current, data, chosenSeasonId);
+  const selectedSeasonId = selectedSeason?.jellyfinSeasonId;
 
   const episodesKey =
     seriesId && selectedSeasonId
@@ -134,7 +135,11 @@ const LibraryInspector = ({
     error: episodesError,
     mutate: mutateEpisodes,
     isValidating: refreshingEpisodes,
-  } = useSWR<LibrarySeasonEpisodesResponse>(episodesKey || null);
+  } = useSWR<LibrarySeasonEpisodesResponse>(
+    show && episodesKey ? episodesKey : null,
+    libraryFetch<LibrarySeasonEpisodesResponse>,
+    { keepPreviousData: !show, shouldRetryOnError: false }
+  );
 
   useEffect(() => {
     if (!show || !inspectorKey) {
@@ -148,10 +153,10 @@ const LibraryInspector = ({
     });
   }, [episodesKey, inspectorKey, mutateEpisodes, mutateInspector, show]);
 
-  const mediaType = data?.mediaType ?? current?.mediaType;
+  const mediaType = current?.mediaType ?? data?.mediaType;
   const tmdbId = data?.tmdbId ?? current?.tmdbId;
   const { data: managedTitle } = useSWR<MovieDetails | TvDetails>(
-    tmdbId && mediaType && hasPermission(Permission.MANAGE_REQUESTS)
+    show && tmdbId && mediaType && hasPermission(Permission.MANAGE_REQUESTS)
       ? `/api/v1/${mediaType}/${tmdbId}`
       : null
   );
@@ -176,8 +181,9 @@ const LibraryInspector = ({
     });
   };
 
-  const title = data?.title || current?.title || '';
-  const progress = data?.progressPercent ?? current?.progressPercent ?? 0;
+  const title = (data && !data.code && data.title) || current?.title || '';
+  const target = libraryInspectorTarget(current, data, episodes?.episodes);
+  const { progressPercent: progress } = target;
   const detailsHref = tmdbId
     ? `/${mediaType === 'movie' ? 'movie' : 'tv'}/${tmdbId}`
     : undefined;
@@ -204,9 +210,6 @@ const LibraryInspector = ({
   )?.response?.status;
   const inspectorNotFound =
     data?.code === 'not_found' || inspectorErrorStatus === 404;
-  const selectedSeason = data?.seasons?.find(
-    (season) => season.jellyfinSeasonId === selectedSeasonId
-  );
   const retry = (scope: 'title' | 'episodes') => {
     const refreshing =
       scope === 'title' ? refreshingInspector : refreshingEpisodes;
@@ -232,33 +235,28 @@ const LibraryInspector = ({
     );
   };
   const playAction = intl.formatMessage(
-    progress > 0 && progress < 100
+    canResumeLibraryItem(target)
       ? messages.resume
-      : mediaType === 'tv'
+      : mediaType === 'tv' &&
+          !target.episode &&
+          !target.subtitle?.startsWith('Rewatch ')
         ? messages.playNext
         : messages.play
   );
-  const first = playFirst(
-    data?.versions,
-    data?.playItemId,
-    data?.playUrl ?? data?.mediaUrl
-  );
+  const first = playFirst(target.versions, target.playItemId, target.playUrl);
   const canPlay = Boolean(
-    data?.playItemId &&
-    (data.playUrl || data.mediaUrl) &&
-    !data.code &&
-    !inspectorNotFound
+    target.playItemId && first.url && data && !data.code && !inspectorNotFound
   );
   const footer =
     canPlay || detailsHref || (canManage && managedTitle) ? (
       <div className="space-y-3">
-        {canPlay && data?.subtitle ? (
-          <p className="text-sm font-medium text-gray-300">{data.subtitle}</p>
+        {canPlay && target.subtitle ? (
+          <p className="text-sm font-medium text-gray-300">{target.subtitle}</p>
         ) : null}
         <div className="flex flex-wrap gap-2">
           {canPlay && data ? (
             <PlayVersions
-              versions={data.versions}
+              versions={target.versions}
               title={title}
               className="w-full sm:w-auto"
             >
@@ -269,13 +267,13 @@ const LibraryInspector = ({
                 className="min-h-11 w-full justify-center sm:w-auto"
                 aria-label={intl.formatMessage(messages.playTitle, {
                   action: playAction,
-                  title: [title, data.subtitle].filter(Boolean).join(' · '),
+                  title: [title, target.subtitle].filter(Boolean).join(' · '),
                 })}
                 onClick={(event) =>
                   playTarget(
                     event,
                     first.itemId as string,
-                    data.subtitle || title,
+                    target.subtitle || title,
                     first.url as string
                   )
                 }
@@ -420,7 +418,7 @@ const LibraryInspector = ({
                   aria-label={intl.formatMessage(messages.seasons)}
                   className="min-h-11 w-auto max-w-[60%] flex-none"
                   value={selectedSeasonId ?? ''}
-                  onChange={(event) => setSelectedSeasonId(event.target.value)}
+                  onChange={(event) => setChosenSeasonId(event.target.value)}
                 >
                   {data.seasons.map((season) => (
                     <option

@@ -18,8 +18,10 @@ search and filter the catalog.
 When your account is linked to Jellyfin, Overview can show:
 
 - **Continue Watching** — in-progress movies and series
-- **Recently Added** — newly available titles
-- **Recently Added Episodes** — new episodes
+- **Recently Added** — movies and series ordered by the date Jellyfin added them.
+  Linked accounts use the same date on Discover.
+- **Recently Added Episodes** — the newest episode file per series, for up to
+  16 series. Adding a whole season gives that show one spot.
 - **Ready to Watch** — your requested titles available in Jellyfin
 
 Use the shelf shortcuts to jump to Continue Watching, new titles, new episodes,
@@ -41,7 +43,9 @@ Open a poster for series/season details, resume, next-unwatched, or rewatch
 choices. Episode watched/unwatched toggles apply to Jellyfin (and to Trakt or
 Simkl when those providers are enabled for the user).
 
-The title panel highlights the next episode and shows your progress. Choose a
+Opening an episode card selects its season and keeps Play on that episode.
+Opening a series prioritizes your paused episode, then the next one to watch.
+The title panel shows playback progress for the selected episode. Choose a
 season, search by episode name or number, or use **Hide watched** to focus on
 what is left. Playback, **View Details**, and **Manage downloads** stay at the
 bottom of the panel while you browse episodes. If Jellyfin cannot refresh the
@@ -77,6 +81,9 @@ or in the list of episodes. Links in the calendar, the request list and issues
 open the title without choosing a version.
 
 ## Browse
+
+**Last Played** uses the most recent episode activity for each series so
+movies and shows appear together in viewing order.
 
 **Library → Browse** searches and filters the Jellyfin library: watch status
 (unwatched, in progress, watched), genres, and year range. Results stay in

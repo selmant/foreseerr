@@ -75,6 +75,24 @@ export const providerListFilters = {
   hideBlocklisted: false,
 };
 
+/** Movie and series IDs occupy separate TMDB namespaces. Keep the first
+ * occurrence of each title across pages, in the provider's order. */
+export function uniqueDiscoverTitles<T extends BaseMedia>(
+  pages: BaseSearchResult<T>[]
+): T[] {
+  const seen = new Set<string>();
+  const titles: T[] = [];
+  for (const page of pages) {
+    for (const result of page.results) {
+      const key = `${result.mediaType ?? ''}:${result.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      titles.push(result);
+    }
+  }
+  return titles;
+}
+
 const useDiscover = <
   T extends BaseMedia,
   S = Record<string, never>,
@@ -140,8 +158,6 @@ const useDiscover = <
     setSize(1);
   }, [endpoint, optionsKey, setSize]);
 
-  const resultIds: Set<number> = new Set<number>();
-
   const isLoadingInitialData = !data && !error;
   const isLoadingMore =
     isLoadingInitialData ||
@@ -154,18 +170,7 @@ const useDiscover = <
     setSize(size + 1);
   };
 
-  let titles = (data ?? []).reduce((a, v) => {
-    const results: T[] = [];
-
-    for (const result of v.results) {
-      if (!resultIds.has(result.id)) {
-        resultIds.add(result.id);
-        results.push(result);
-      }
-    }
-
-    return [...a, ...results];
-  }, [] as T[]);
+  let titles = uniqueDiscoverTitles<T>(data ?? []);
 
   if (settings.currentSettings.hideAvailable && hideAvailable) {
     titles = titles.filter(
