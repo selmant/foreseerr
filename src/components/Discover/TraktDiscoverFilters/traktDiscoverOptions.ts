@@ -2,17 +2,27 @@ import { prepareFilterValues } from '@app/components/Discover/constants';
 import { discoverDefaultsRequestExtras } from '@app/components/Discover/mergeFilterDefaults';
 import type { ParsedUrlQuery } from 'querystring';
 
+export const traktMediaType = (type: unknown, recommendations: boolean) => {
+  if (type === 'movie' || type === 'tv' || type === 'anime' || type === 'all') {
+    return type;
+  }
+  if (recommendations && type === 'upcoming') return 'upcoming';
+  return recommendations ? 'recommended' : 'all';
+};
+
 export function prepareTraktDiscoverOptions(
   query: ParsedUrlQuery,
   extraKeys: string[] = [],
-  userId?: number
+  userId?: number,
+  recommendations = false
 ): Record<string, string> {
   const options: Record<string, string> = {
     ...discoverDefaultsRequestExtras(userId),
   };
 
-  if (query.type === 'movie' || query.type === 'tv' || query.type === 'anime') {
-    options.type = query.type;
+  const type = traktMediaType(query.type, recommendations);
+  if (recommendations || type !== 'all') {
+    options.type = type;
   }
   if (query.ignoreCollected === 'true' || query.ignoreCollected === 'false') {
     options.ignoreCollected = query.ignoreCollected;

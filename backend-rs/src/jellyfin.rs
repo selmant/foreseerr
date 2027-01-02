@@ -6,6 +6,7 @@
 //! way that is hard to mirror are reported as [`JfError::Unsure`], so the
 //! caller hands the request to Node (all of these calls only read).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
@@ -542,6 +543,7 @@ impl JellyfinClient {
                 &[
                     ("userId", self.user()),
                     ("IncludeItemTypes", String::from("Movie,Series")),
+                    ("CollapseBoxSetItems", String::from("false")),
                     ("Recursive", String::from("true")),
                     ("SortBy", String::from("DateCreated")),
                     ("SortOrder", String::from("Descending")),
@@ -554,14 +556,15 @@ impl JellyfinClient {
         items_or_empty(&body)
     }
 
-    /// `getUserLatestEpisodes(limit, parentId)`.
+    /// Load enough distinct series for one shelf even after a season import.
+    /// Jellyfin paginates episodes before we can group them by series.
     ///
     /// # Errors
     ///
     /// When the call fails or the answer is unusual.
     pub async fn latest_episodes(
         &self,
-        limit: i64,
+        limit: usize,
         parent_id: Option<String>,
     ) -> Result<Vec<Item>, JfError> {
         let mut params = vec![
@@ -570,21 +573,56 @@ impl JellyfinClient {
             ("Recursive", String::from("true")),
             ("SortBy", String::from("DateCreated")),
             ("SortOrder", String::from("Descending")),
-            ("Limit", limit.to_string()),
+            ("Limit", String::from("64")),
             (
                 "Fields",
                 String::from("ProviderIds,Overview,DateCreated,PremiereDate,MediaSources"),
             ),
             ("EnableUserData", String::from("true")),
+            ("IsMissing", String::from("false")),
         ];
         if let Some(parent) = parent_id.filter(|p| !p.is_empty()) {
             params.push(("ParentId", parent));
         }
-        let body = self.get("/Items", &params).await?;
-        Ok(items_or_empty(&body)?
-            .into_iter()
-            .filter(|item| item.is("Episode"))
-            .collect())
+        let mut seen = HashSet::new();
+        let mut episodes = Vec::new();
+        self.visit_items(params, |item| {
+            if item.is("Episode")
+                && item.str("LocationType") != Some("Virtual")
+                && seen.insert(item.str("SeriesId").unwrap_or_else(|| item.id()).to_owned())
+            {
+                episodes.push(item);
+            }
+            episodes.len() < limit
+        })
+        .await?;
+        Ok(episodes)
+    }
+
+    /// Walk a sorted Jellyfin query in batches until the caller has enough
+    /// data. Advance by raw rows, including any rows the caller discarded.
+    pub(crate) async fn visit_items(
+        &self,
+        mut params: Vec<(&str, String)>,
+        mut visit: impl FnMut(Item) -> bool + Send,
+    ) -> Result<(), JfError> {
+        let mut offset = 0_u32;
+        let mut previous = None;
+        loop {
+            params.push(("StartIndex", offset.to_string()));
+            let (page, total) = self.browse(&params).await?;
+            params.pop();
+            let Some(first) = page.first() else { break };
+            if previous.as_deref() == Some(first.id()) {
+                break;
+            }
+            previous = Some(first.id().to_owned());
+            offset = offset.saturating_add(u32::try_from(page.len()).unwrap_or(u32::MAX));
+            if !page.into_iter().all(&mut visit) || f64::from(offset) >= total {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// `getNextUpEpisodes(limit, seriesId)`.
@@ -603,7 +641,7 @@ impl JellyfinClient {
             params.push(("SeriesId", series.to_owned()));
         }
         let body = self.get("/Shows/NextUp", &params).await?;
-        items_or_empty(&body)
+        Ok(not_virtual(items_or_empty(&body)?))
     }
 
     /// `getItemsData(ids)`. An id Jellyfin doesn't have is left out of its
@@ -758,7 +796,7 @@ impl JellyfinClient {
         let mut seasons = Vec::new();
         for value in raw.iter().filter(|v| !v.is_null()) {
             let season = Item::parse(value, false)?;
-            if !season.id().is_empty() {
+            if !season.id().is_empty() && season.str("LocationType") != Some("Virtual") {
                 seasons.push(season);
             }
         }
@@ -914,23 +952,19 @@ impl JellyfinClient {
         limit: i64,
         start_index: i64,
         media_type: Option<&str>,
-    ) -> Result<Vec<Item>, JfError> {
-        let body = self
-            .get(
-                "/Items",
-                &[
-                    ("SearchTerm", query.to_owned()),
-                    ("Recursive", String::from("true")),
-                    ("StartIndex", start_index.max(0).to_string()),
-                    ("Limit", limit.to_string()),
-                    ("Fields", String::from(BROWSE_ITEM_FIELDS)),
-                    ("IncludeItemTypes", String::from(include_types(media_type))),
-                    ("EnableUserData", String::from("true")),
-                    ("userId", self.user()),
-                ],
-            )
-            .await?;
-        items_or_empty(&body)
+    ) -> Result<(Vec<Item>, f64), JfError> {
+        self.browse(&[
+            ("SearchTerm", query.to_owned()),
+            ("CollapseBoxSetItems", String::from("false")),
+            ("Recursive", String::from("true")),
+            ("StartIndex", start_index.max(0).to_string()),
+            ("Limit", limit.to_string()),
+            ("Fields", String::from(BROWSE_ITEM_FIELDS)),
+            ("IncludeItemTypes", String::from(include_types(media_type))),
+            ("EnableUserData", String::from("true")),
+            ("userId", self.user()),
+        ])
+        .await
     }
 
     /// `browseLibraryItems(params)`: the items and `TotalRecordCount ?? 0`.
@@ -939,13 +973,33 @@ impl JellyfinClient {
     ///
     /// When the call fails or the answer is unusual.
     pub async fn browse(&self, params: &[(&str, String)]) -> Result<(Vec<Item>, f64), JfError> {
+        // Jellyfin caps search candidates relative to Limit before applying
+        // StartIndex. A small UI page would otherwise silently lose matches.
+        let mut search = Vec::new();
+        let mut take = usize::MAX;
+        let params = if params.iter().any(|(name, _)| *name == "SearchTerm") {
+            search.extend_from_slice(params);
+            for (name, value) in &mut search {
+                if *name == "Limit" {
+                    take = value.parse().unwrap_or(usize::MAX);
+                    if take < 50 {
+                        *value = String::from("50");
+                    }
+                }
+            }
+            search.as_slice()
+        } else {
+            params
+        };
         let body = self.get("/Items", params).await?;
         let total = match body.get("TotalRecordCount") {
             None | Some(Value::Null) => 0.0,
             Some(v) if finite(v) => v.as_f64().unwrap_or(0.0),
             Some(_) => return Err(JfError::unsure("a TotalRecordCount that isn't a number")),
         };
-        Ok((items_or_empty(&body)?, total))
+        let mut items = items_or_empty(&body)?;
+        items.truncate(take);
+        Ok((items, total))
     }
 
     /// `getLibraryGenres(mediaType)`: `Filters2`, then `Filters`, then

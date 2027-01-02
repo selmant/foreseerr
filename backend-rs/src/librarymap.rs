@@ -308,6 +308,10 @@ impl MediaInfo {
 /// A fractional or huge id, which JavaScript would carry on with, goes to
 /// Node.
 pub fn tmdb_from_providers(item: &Item) -> Result<Option<i64>, String> {
+    // An episode provider ID identifies the episode, never its parent show.
+    if item.is("Episode") {
+        return Ok(None);
+    }
     let raw = item
         .provider("Tmdb")
         .or_else(|| item.provider("TheMovieDb"));
@@ -357,12 +361,12 @@ pub fn subtitle_for_item(item: &Item) -> Option<String> {
     if !item.is("Episode") {
         return None;
     }
-    let series = item.str("SeriesName");
+    let episode = item.str("Name");
     sxe(item).map_or_else(
-        || series.map(str::to_owned),
+        || episode.map(str::to_owned),
         |code| {
             Some(
-                series
+                episode
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| code.clone(), |name| format!("{code} · {name}")),
             )
@@ -415,9 +419,14 @@ pub fn display_fields(title: &mut JsObj, item: &Item) {
     let played = item.played();
     let percentage = item.user_num("PlayedPercentage");
     let is_series = item.is("Series");
-    let in_progress = !is_series
-        && !played
-        && (percentage.is_some_and(|p| p > 0.0 && p < 95.0)
+    let partial_series = is_series
+        && item
+            .num("RecursiveItemCount")
+            .zip(item.user_num("UnplayedItemCount"))
+            .is_some_and(|(total, left)| left > 0.0 && left < total);
+    let in_progress = !played
+        && (partial_series
+            || percentage.is_some_and(|p| p > 0.0 && p < if is_series { 100.0 } else { 95.0 })
             || item.user_num("PlaybackPositionTicks").unwrap_or(0.0) > 0.0);
     let episode_series = if item.is("Episode") {
         item.str("SeriesId").filter(|s| !s.is_empty())
@@ -497,9 +506,8 @@ pub fn title_from_item(
         None
     };
     let play_item = (item.is("Movie") || item.is("Episode")).then(|| item.id());
-    let media_url = media
-        .and_then(|m| m.media_url.clone())
-        .or_else(|| media_url_for_item(settings, item.id()));
+    let media_url =
+        media_url_for_item(settings, item.id()).or_else(|| media.and_then(|m| m.media_url.clone()));
     let mut title = JsObj::default();
     title.set("mediaId", media.map(|m| Value::from(m.id)));
     title.set("tmdbId", tmdb_id.map(Value::from));
@@ -566,16 +574,6 @@ fn sort_episodes<'a>(episodes: &[&'a Item]) -> Vec<&'a Item> {
     sorted
 }
 
-fn up_next(episode: &Item) -> Chosen<'_> {
-    let target = PlayTarget {
-        play_item_id: episode.id().to_owned(),
-        subtitle: format!("Up next {}", format_sxe(episode)),
-        progress: episode.user_num("PlayedPercentage").map(percent),
-        start: episode.user_raw("PlaybackPositionTicks").cloned(),
-    };
-    (target, episode)
-}
-
 /// `resolveSeriesPlayTarget`: in progress, then next unwatched, then the
 /// first non-special episode to rewatch.
 #[must_use]
@@ -590,15 +588,22 @@ pub fn resolve_series_play_target<'a>(
     };
     let ordered = sort_episodes(&episodes.iter().copied().filter(belongs).collect::<Vec<_>>());
     let first = *ordered.first()?;
-    let resumed = sort_episodes(&resume.iter().copied().filter(belongs).collect::<Vec<_>>());
-    if let Some(hit) = resumed.into_iter().find(|e| in_progress_episode(e)) {
-        return Some(up_next(hit));
+    if let Some(hit) = resume
+        .iter()
+        .copied()
+        .filter(belongs)
+        .find(|e| in_progress_episode(e))
+    {
+        return Some(next_up_target(hit));
     }
     if let Some(hit) = ordered.iter().find(|e| in_progress_episode(e)) {
-        return Some(up_next(hit));
+        return Some(next_up_target(hit));
     }
-    if let Some(hit) = ordered.iter().find(|e| !watched_episode(e)) {
-        return Some(up_next(hit));
+    if let Some(hit) = ordered
+        .iter()
+        .find(|e| e.int("ParentIndexNumber") != Some(0) && !watched_episode(e))
+    {
+        return Some(next_up_target(hit));
     }
     let rewatch = ordered
         .iter()
@@ -614,8 +619,7 @@ pub fn resolve_series_play_target<'a>(
     Some((target, rewatch))
 }
 
-/// The next-up episode as a play target (`progressFromItem` here, not the
-/// percentage-only variant).
+/// The next-up episode as a play target, including its own playback progress.
 #[must_use]
 pub fn next_up_target(item: &Item) -> Chosen<'_> {
     let target = PlayTarget {
@@ -637,27 +641,31 @@ pub fn apply_play_target(
     let Some((target, episode)) = target else {
         return;
     };
-    let subtitle = title
-        .get("subtitle")
-        .cloned()
-        .or_else(|| Some(Value::from(target.subtitle)));
-    let progress = title
-        .get("progressPercent")
-        .cloned()
-        .or_else(|| target.progress.map(num));
-    let start = title.get("startPositionTicks").cloned().or(target.start);
-    title.put("playItemId", Value::from(target.play_item_id));
-    title.set("subtitle", subtitle);
-    title.set("progressPercent", progress);
-    title.set("startPositionTicks", start);
+    // Series user data describes the whole show. Playback must use the
+    // episode's position, even when the series reports a zero position.
+    if target.progress.is_some_and(|p| p > 0.0 && p < 100.0)
+        || target
+            .start
+            .as_ref()
+            .and_then(Value::as_f64)
+            .is_some_and(|ticks| ticks > 0.0)
+    {
+        title.put("inProgress", Value::Bool(true));
+    }
     title.set("versions", versions_of(episode, order, settings));
+    if let Some(url) = media_url_for_item(settings, &target.play_item_id) {
+        title.put("mediaUrl", Value::from(url));
+    }
+    title.put("playItemId", Value::from(target.play_item_id));
+    title.put("subtitle", Value::from(target.subtitle));
+    title.set("progressPercent", target.progress.map(num));
+    title.set("startPositionTicks", target.start);
 }
 
 /// An episode started and not nearly finished, as the resume lookups test.
 #[must_use]
 pub fn resumable(item: &Item) -> bool {
-    let pct = item.user_num("PlayedPercentage").unwrap_or(0.0);
-    item.user_num("PlaybackPositionTicks").unwrap_or(0.0) > 0.0 || (pct > 0.0 && pct < 95.0)
+    in_progress_episode(item)
 }
 
 fn by_series(items: &[Item], keep: impl Fn(&Item) -> bool) -> Vec<(&str, &Item)> {
@@ -750,35 +758,40 @@ pub fn with_versions(
         .collect()
 }
 
-/// `hydrateForgottenLibraryTitles`.
+/// Enrich mapped database rows in their original order. Omit deleted or
+/// inaccessible items instead of returning a placeholder with a broken link.
 #[must_use]
-pub fn hydrate_forgotten(titles: Vec<JsObj>, items: &[Item]) -> Vec<JsObj> {
+pub fn hydrate_library_titles(
+    titles: Vec<JsObj>,
+    items: &[Item],
+    settings: &Settings,
+) -> Vec<JsObj> {
     titles
         .into_iter()
-        .map(|mut title| {
-            let id = title.str("jellyfinItemId").unwrap_or("").to_owned();
-            match items.iter().rev().find(|item| item.id() == id) {
-                None => {
-                    for (key, kind) in [("posterUrl", "primary"), ("backdropUrl", "backdrop")] {
-                        let value = title
-                            .get(key)
-                            .cloned()
-                            .unwrap_or_else(|| Value::from(library_item_image_url(&id, kind)));
-                        title.put(key, value);
-                    }
-                }
-                Some(item) => {
-                    let overview = item
-                        .raw("Overview")
-                        .or_else(|| title.get("overview"))
-                        .cloned();
-                    title.set("title", title_for_item(item).map(Value::from));
-                    title.set("subtitle", subtitle_for_item(item).map(Value::from));
-                    title.set("overview", overview);
-                    display_fields(&mut title, item);
-                }
+        .filter_map(|mut title| {
+            let id = title.str("jellyfinItemId")?;
+            let item = items.iter().find(|item| item.id() == id)?;
+            title.put("title", Value::from(title_for_item(item)?));
+            title.set("overview", item.raw("Overview").cloned());
+            // Series targets already carry the selected episode's position
+            // and URL. Aggregate series metadata must not replace either.
+            if item.is("Movie") {
+                title.set(
+                    "mediaUrl",
+                    media_url_for_item(settings, item.id()).map(Value::from),
+                );
+                title.set("progressPercent", progress_from_item(item).map(num));
+                title.set(
+                    "startPositionTicks",
+                    item.user_raw("PlaybackPositionTicks").cloned(),
+                );
             }
-            title
+            let resuming = truthy(title.get("inProgress"));
+            display_fields(&mut title, item);
+            if resuming {
+                title.put("inProgress", Value::Bool(true));
+            }
+            Some(title)
         })
         .collect()
 }
@@ -863,6 +876,7 @@ pub fn browse_params(
             String::from(crate::jellyfin::include_types(query.media_type)),
         ),
         ("Recursive", String::from("true")),
+        ("CollapseBoxSetItems", String::from("false")),
         ("EnableUserData", String::from("true")),
         ("SortBy", String::from(sort_by)),
         (
@@ -1007,7 +1021,7 @@ mod tests {
         let title = title_from_item(&episode, None, &PlayOrder::default(), &settings()?)?;
         assert_eq!(
             crate::tmdb::js_numbers(title.to_value()).to_string(),
-            r#"{"tmdbId":77,"mediaType":"tv","jellyfinItemId":"ep","playItemId":"ep","jellyfinSeriesId":"ser","title":"Show","subtitle":"S1E2 · Show","mediaUrl":"http://jf:8096/web/index.html#!/details?id=ep&context=home&serverId=srv%20id","progressPercent":33,"startPositionTicks":9000000000,"watched":false,"inProgress":true,"posterUrl":"/api/v1/library/items/ser/images/primary","runtimeMinutes":45,"inspectorItemId":"ser"}"#,
+            r#"{"mediaType":"tv","jellyfinItemId":"ep","playItemId":"ep","jellyfinSeriesId":"ser","title":"Show","subtitle":"S1E2 · Pilot","mediaUrl":"http://jf:8096/web/index.html#!/details?id=ep&context=home&serverId=srv%20id","progressPercent":33,"startPositionTicks":9000000000,"watched":false,"inProgress":true,"posterUrl":"/api/v1/library/items/ser/images/primary","runtimeMinutes":45,"inspectorItemId":"ser"}"#,
             "episode title"
         );
         Ok(())
@@ -1079,7 +1093,7 @@ mod tests {
         );
         assert_eq!(
             title.to_value().to_string(),
-            r#"{"mediaType":"tv","subtitle":"Up next S1E1","posterUrl":"p","playItemId":"x"}"#,
+            r#"{"mediaType":"tv","subtitle":"Up next S1E1","posterUrl":"p","mediaUrl":"http://jf:8096/web/index.html#!/details?id=x&context=home&serverId=srv%20id","playItemId":"x"}"#,
             "subtitle keeps its place"
         );
         Ok(())
@@ -1104,7 +1118,7 @@ mod tests {
         let text: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(
             text.join("&"),
-            "userId=u1&IncludeItemTypes=Series&Recursive=true&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount,MediaSources&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&audioLanguages=tur,tr,jpn,ja&Years=1999,2000,2001",
+            "userId=u1&IncludeItemTypes=Series&Recursive=true&CollapseBoxSetItems=false&EnableUserData=true&SortBy=SortName&SortOrder=Ascending&StartIndex=48&Limit=24&Fields=ProviderIds,Overview,Genres,ProductionYear,DateCreated,PremiereDate,RunTimeTicks,RecursiveItemCount,MediaSources&SearchTerm=star&Filters=IsResumable&Genres=Drama|War, Politics&audioLanguages=tur,tr,jpn,ja&Years=1999,2000,2001",
             "params"
         );
         assert_eq!(

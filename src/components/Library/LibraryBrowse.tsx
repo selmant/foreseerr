@@ -14,11 +14,11 @@ import {
   libraryBrowseApiPath,
   libraryBrowsePath,
   restoreBrowseScroll,
-  serializeBrowseApiQuery,
   storeBrowseScroll,
   storeDensity,
   type LibraryBrowsePageState,
 } from '@app/components/Library/browseUrlState';
+import { useLibraryFetch } from '@app/components/Library/libraryFetch';
 import useLibraryInfiniteScroll from '@app/components/Library/useLibraryInfiniteScroll';
 import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
@@ -59,6 +59,7 @@ const messages = defineMessages('components.Library.LibraryBrowse', {
 const LibraryBrowse = () => {
   const intl = useIntl();
   const languageName = useLanguageName();
+  const libraryFetch = useLibraryFetch();
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
@@ -108,7 +109,6 @@ const LibraryBrowse = () => {
     }`
   );
 
-  const scopeKey = serializeBrowseApiQuery({ ...state, skip: 0 }).toString();
   const {
     data: pages,
     error,
@@ -130,15 +130,17 @@ const LibraryBrowse = () => {
         skip: pageIndex * LIBRARY_PAGE_SIZE,
       });
     },
-    { revalidateFirstPage: false }
+    libraryFetch<LibraryBrowseResponse>,
+    {
+      revalidateFirstPage: false,
+      revalidateOnMount: true,
+      shouldRetryOnError: false,
+    }
   );
 
-  useEffect(() => {
-    setSize(1);
-  }, [scopeKey, setSize]);
-
   const items = pages?.flatMap((page) => page.results) ?? [];
-  const code = pages?.[0]?.code ?? facets?.code;
+  // A genre lookup failure must not replace the browse results or their retry action.
+  const code = pages?.[0]?.code;
   const pageError = Boolean(
     error || pages?.some((page) => page.code === 'server_unreachable')
   );
@@ -163,14 +165,14 @@ const LibraryBrowse = () => {
   );
 
   useEffect(() => {
-    const scrollY = restoreBrowseScroll();
+    const scrollY = restoreBrowseScroll(location.key);
     if (scrollY != null) {
       window.scrollTo(0, scrollY);
     }
-  }, []);
+  }, [location.key]);
 
   const openDetails = (item: LibraryTitle) => {
-    storeBrowseScroll(window.scrollY);
+    storeBrowseScroll(location.key, window.scrollY);
     setInspectorItem(item);
   };
 
@@ -209,7 +211,7 @@ const LibraryBrowse = () => {
             title: intl.formatMessage(messages.unsupportedTitle),
             description: intl.formatMessage(messages.unsupported),
           }
-        : code === 'server_unreachable' && !items.length
+        : (code === 'server_unreachable' || (error && !pages)) && !items.length
           ? {
               icon: ExclamationTriangleIcon,
               title: intl.formatMessage(messages.unreachable),

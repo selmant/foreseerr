@@ -100,23 +100,30 @@ export const libraryBrowsePath = (state: LibraryBrowsePageState): string => {
 
 export const LIBRARY_SCROLL_KEY = 'foreseer.library.browse.scroll';
 
-export const storeBrowseScroll = (scrollY: number) => {
+export const storeBrowseScroll = (locationKey: string, scrollY: number) => {
   try {
-    window.sessionStorage.setItem(LIBRARY_SCROLL_KEY, String(scrollY));
+    window.sessionStorage.setItem(
+      LIBRARY_SCROLL_KEY,
+      JSON.stringify({ locationKey, scrollY })
+    );
   } catch {
     // ignore
   }
 };
 
-export const restoreBrowseScroll = (): number | undefined => {
+export const restoreBrowseScroll = (
+  locationKey: string
+): number | undefined => {
   try {
     const raw = window.sessionStorage.getItem(LIBRARY_SCROLL_KEY);
     if (!raw) {
       return undefined;
     }
     window.sessionStorage.removeItem(LIBRARY_SCROLL_KEY);
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : undefined;
+    const saved = JSON.parse(raw);
+    return saved?.locationKey === locationKey && Number.isFinite(saved.scrollY)
+      ? saved.scrollY
+      : undefined;
   } catch {
     return undefined;
   }

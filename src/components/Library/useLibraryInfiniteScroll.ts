@@ -6,7 +6,11 @@ const useLibraryInfiniteScroll = (
   enabled: boolean
 ) => {
   useEffect(() => {
-    if (!enabled || !sentinel.current) {
+    if (
+      !enabled ||
+      !sentinel.current ||
+      typeof IntersectionObserver === 'undefined'
+    ) {
       return undefined;
     }
     const node = sentinel.current;

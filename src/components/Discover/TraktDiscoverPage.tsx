@@ -112,7 +112,12 @@ const TraktDiscoverPage = ({
     mutate,
   } = useDiscover<WatchlistItem, { title?: string }>(
     canLoad ? endpoint : '',
-    prepareTraktDiscoverOptions(routeQuery, queryExcludes, user?.id),
+    prepareTraktDiscoverOptions(
+      routeQuery,
+      queryExcludes,
+      user?.id,
+      showRecommendationFilters
+    ),
     providerListFilters
   );
   useRegisterHideWatchedRevalidation(mutate, registerHideWatched);

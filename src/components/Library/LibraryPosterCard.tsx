@@ -1,6 +1,7 @@
 import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import {
+  canResumeLibraryItem,
   isLibraryEpisodePoster,
   isLibrarySeriesPoster,
   libraryWatchMark,
@@ -51,7 +52,6 @@ const LibraryPosterCard = ({
   const isBrowse = mode === 'browse';
   const playUrl = playFirst(item.versions, item.playItemId, item.mediaUrl).url;
   const progress = item.progressPercent ?? 0;
-  const isResume = progress > 0 && progress < 95;
   const isEpisodePoster = isLibraryEpisodePoster(item);
   const typeLabel = intl.formatMessage(
     item.mediaType === 'movie'
@@ -64,14 +64,16 @@ const LibraryPosterCard = ({
   // Episodes share the show TMDB id with title-level Trakt/AniList watched.
   // Never overlay that onto Jellyfin episode play state.
   const actionWatched =
-    !isEpisodePoster && overlayTitleActionWatched(item) && item.tmdbId != null
+    overlayTitleActionWatched(item) && item.tmdbId != null
       ? batch?.getStatus(item.mediaType, item.tmdbId)?.watched
       : undefined;
   const watchMark = libraryWatchMark({
     ...item,
-    watched: Boolean(item.watched) || Boolean(actionWatched),
+    watched: item.watched ?? actionWatched,
   });
-  const showProgressBar = progress > 0 && !isSeriesPoster;
+  const isResume = watchMark !== 'watched' && canResumeLibraryItem(item);
+  const showProgressBar =
+    progress > 0 && !isSeriesPoster && watchMark === 'progress';
   const showOverviewHover = !isBrowse && !isTouch;
 
   const openInspector = () => {
@@ -89,11 +91,13 @@ const LibraryPosterCard = ({
             })
           : watchMark === 'unavailable'
             ? intl.formatMessage(messages.unavailable)
-            : progress > 0
-              ? intl.formatMessage(messages.progress, {
-                  percent: Math.round(progress),
-                })
-              : undefined;
+            : watchMark === 'progress' && !progress
+              ? intl.formatMessage(messages.resume)
+              : progress > 0
+                ? intl.formatMessage(messages.progress, {
+                    percent: Math.round(progress),
+                  })
+                : undefined;
   const posterLabel = [item.title, watchLabel].filter(Boolean).join(', ');
 
   return (
@@ -198,7 +202,7 @@ const LibraryPosterCard = ({
           >
             <button
               type="button"
-              className="mb-2 w-full text-left text-white"
+              className="mb-2 flex w-full flex-1 flex-col justify-end text-left text-white"
               onClick={openInspector}
             >
               {item.year ? (

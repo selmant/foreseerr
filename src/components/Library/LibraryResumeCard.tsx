@@ -2,6 +2,7 @@ import Button from '@app/components/Common/Button';
 import CachedImage from '@app/components/Common/CachedImage';
 import { playFirst } from '@app/components/Library/libraryPlayAction';
 import PlayVersions from '@app/components/Library/PlayVersions';
+import { canResumeLibraryItem } from '@app/components/Library/libraryPosterWatchMark';
 import useLibraryPlay from '@app/components/Library/useLibraryPlay';
 import defineMessages from '@app/utils/defineMessages';
 import { PlayIcon } from '@heroicons/react/24/solid';
@@ -27,7 +28,8 @@ const LibraryResumeCard = ({ item, onOpen }: LibraryResumeCardProps) => {
   const intl = useIntl();
   const { playItem } = useLibraryPlay();
   const playUrl = playFirst(item.versions, item.playItemId, item.mediaUrl).url;
-  const progress = item.progressPercent ?? 0;
+  const isResume = canResumeLibraryItem(item);
+  const progress = isResume ? (item.progressPercent ?? 0) : 0;
   const artwork = item.backdropUrl || item.posterUrl;
   const remainingMinutes =
     item.runtimeMinutes && progress > 0 && progress < 100
@@ -97,7 +99,7 @@ const LibraryResumeCard = ({ item, onOpen }: LibraryResumeCardProps) => {
               className="min-h-11"
               data-testid="library-resume-play"
               aria-label={intl.formatMessage(
-                progress > 0 ? messages.resumeTitle : messages.playTitle,
+                isResume ? messages.resumeTitle : messages.playTitle,
                 {
                   title: item.title,
                   episode: item.subtitle ? ` · ${item.subtitle}` : '',
@@ -112,9 +114,7 @@ const LibraryResumeCard = ({ item, onOpen }: LibraryResumeCardProps) => {
             >
               <PlayIcon />
               <span>
-                {intl.formatMessage(
-                  progress > 0 ? messages.resume : messages.play
-                )}
+                {intl.formatMessage(isResume ? messages.resume : messages.play)}
               </span>
             </Button>
           </PlayVersions>

@@ -663,4 +663,159 @@ mod tests {
         assert_eq!(parse_facets("mediaType=movie"), Ok(Some("movie")), "movie");
         assert!(parse_facets("q=x").is_err(), "unknown key");
     }
+
+    use serde_json::json;
+
+    // A bulk import, a partially watched show with a different episode
+    // queued next, and a 4K-only request. The catalog returns movie first.
+    fn jellyfin_response(uri: &axum::http::Uri) -> Value {
+        let query = uri.query().unwrap_or_default();
+        let series = json!({"Id":"show", "Type":"Series", "Name":"Series name",
+            "ProviderIds":{"Tmdb":"42"}, "UserData":{"PlayedPercentage":60,"PlaybackPositionTicks":0}});
+        let movie = json!({"Id":"movie","Type":"Movie","Name":"Movie name",
+            "UserData":{"LastPlayedDate":"2026-01-01T00:00:00Z"}});
+        let ep = json!({"Id":"ep","SeriesId":"show","SeriesName":"Series name",
+            "Name":"Pilot","Type":"Episode","ProviderIds":{"Tmdb":"999"},
+            "ParentIndexNumber":1,"IndexNumber":1,"DateCreated":"2026-01-02T00:00:00Z",
+            "UserData":{"PlayedPercentage":20,"PlaybackPositionTicks":1234,
+                "LastPlayedDate":"2026-01-02T00:00:00Z"}});
+        let items = match uri.path() {
+            "/Users/user/Items/Resume" => vec![ep],
+            "/Shows/NextUp" => vec![json!({"Id":"later","SeriesId":"show","Type":"Episode"})],
+            "/Items" if query.contains("ids=") => [movie, series]
+                .into_iter()
+                .filter(|x| {
+                    x.get("Id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| query.contains(id))
+                })
+                .collect(),
+            "/Items" if query.contains("IncludeItemTypes=Episode") => {
+                if query.contains("StartIndex=64") {
+                    return json!({"TotalRecordCount":65,"Items":[{"Id":"ep2","Type":"Episode","SeriesId":"second"}]});
+                }
+                return json!({"TotalRecordCount":65,"Items":vec![ep;64]});
+            }
+            "/Items" if query.contains("SearchTerm=") => {
+                return json!({"Items":[movie],"TotalRecordCount":38})
+            }
+            "/Items" => vec![movie, series],
+            _ => vec![],
+        };
+        json!({"Items":items,"TotalRecordCount":items.len()})
+    }
+
+    #[tokio::test]
+    async fn linked_library_shelves_and_paging() -> anyhow::Result<()> {
+        use crate::dbtx::scratch;
+        use crate::routes::testkit::Kit;
+        let scratch = scratch::sqlite("library-shelves").await?;
+        scratch::run(&scratch.db, &[
+            r#"INSERT INTO "user" ("id","email","avatar","permissions","jellyfinUserId","jellyfinAuthToken","jellyfinDeviceId") VALUES (1,'test@example.test','',2,'user','token','device')"#,
+            r#"INSERT INTO "media" ("id","mediaType","tmdbId","status","status4k","jellyfinMediaId4k") VALUES (1,'movie',123,1,5,'movie')"#,
+            r#"INSERT INTO "media_request" ("status","type","mediaId","requestedById","is4k") VALUES (5,'movie',1,1,true)"#,
+        ]).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let kit = Kit::new(
+            "library-shelves",
+            scratch.db.clone(),
+            json!({"main":{"mediaServerType":2},
+            "jellyfin":{"ip":"127.0.0.1","port":listener.local_addr()?.port(),"urlBase":"","libraries":[]}}),
+        )?;
+        let app =
+            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
+                axum::Json(jellyfin_response(&uri))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let lib = Lib {
+            state: &kit.state,
+            settings: &kit.settings,
+            user_id: 1,
+        };
+        let watch = lib
+            .watch_now()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_library_shelves(&watch);
+        let inspector = lib.inspector("show").await.map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            inspector.get("playItemId"),
+            Some(&json!("ep")),
+            "resume takes priority over next up"
+        );
+        assert_eq!(
+            inspector.get("progressPercent").and_then(Value::as_f64),
+            Some(20.0),
+            "episode progress"
+        );
+        let page = lib
+            .available(1, 0, None, Some("Movie"))
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            page_json(page, 1, 0).pointer("/pageInfo/pages"),
+            Some(&json!(38)),
+            "search total"
+        );
+        let available = lib
+            .available(10, 0, None, None)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            available.results.first().and_then(|i| i.get("title")),
+            Some(&json!("Movie name")),
+            "available rows carry real titles"
+        );
+        let q = parse_browse("sort=lastPlayed&take=1").map_err(anyhow::Error::msg)?;
+        let page = lib.browse(&q).await.map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            page.results.first().and_then(|i| i.get("jellyfinItemId")),
+            Some(&json!("show")),
+            "order before slicing"
+        );
+        server.abort();
+        Ok(())
+    }
+
+    fn assert_library_shelves(watch: &Value) {
+        let shelf = |id: &str| {
+            watch
+                .get("shelves")
+                .and_then(Value::as_array)
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))
+                })
+                .and_then(|row| row.get("items"))
+        };
+        assert_eq!(
+            shelf("continue").and_then(|s| s.pointer("/0/tmdbId")),
+            Some(&json!(42)),
+            "episode resolves parent TMDB id"
+        );
+        assert_eq!(
+            shelf("recent-episodes")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2),
+            "reach the second series after 64 episodes"
+        );
+        assert_eq!(
+            shelf("recent").and_then(|s| s.pointer("/1/startPositionTicks")),
+            Some(&json!(1234)),
+            "resume wins over series zero"
+        );
+        assert!(
+            shelf("recent")
+                .and_then(|s| s.pointer("/1/mediaUrl"))
+                .and_then(Value::as_str)
+                .is_some_and(|url| url.contains("details?id=ep&")),
+            "browser plays the same episode"
+        );
+        assert_eq!(
+            shelf("forgotten").and_then(|s| s.pointer("/0/title")),
+            Some(&json!("Movie name")),
+            "4K-only request hydrated"
+        );
+    }
 }

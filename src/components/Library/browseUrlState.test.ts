@@ -39,4 +39,16 @@ describe('Library browse URL state', () => {
     assert.deepEqual(one, ['tur']);
     assert.equal(toggleLibraryBrowseValue(one, 'tur'), undefined);
   });
+
+  it('opens Recently Added using the default descending date-added browse query', () => {
+    const state = browseStateFromParams(
+      new URLSearchParams('sort=dateAdded&order=desc')
+    );
+    assert.equal(state.sort, 'dateAdded');
+    assert.equal(state.order, 'desc');
+    assert.equal(
+      libraryBrowseApiPath(state),
+      '/api/v1/library/browse?take=24&skip=0'
+    );
+  });
 });

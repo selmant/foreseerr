@@ -131,7 +131,7 @@ async fn upstream_page(run: &Run<'_>, upstream: &Upstream, trakt_page: i64) -> R
             items: anime_filter(run, page.items, false).await?,
             has_more: page.has_more,
         }),
-        Browse::Movie | Browse::All => Ok(page),
+        Browse::Recommended | Browse::Upcoming | Browse::Movie | Browse::All => Ok(page),
     }
 }
 
@@ -155,7 +155,9 @@ pub(super) async fn resolve_page(
     match run.media {
         Browse::Anime => filtered_pages(run, upstream, page, per_page, true, list_sort).await,
         Browse::Tv => filtered_pages(run, upstream, page, per_page, false, list_sort).await,
-        Browse::Movie | Browse::All => upstream_page(run, upstream, page).await,
+        Browse::Recommended | Browse::Upcoming | Browse::Movie | Browse::All => {
+            upstream_page(run, upstream, page).await
+        }
     }
 }
 
@@ -174,6 +176,7 @@ async fn filtered_pages(
     let (filtered, has_more, trakt_page) = fill_pages(
         needed,
         sort_by.is_none(),
+        MAX_UPSTREAM_PAGES,
         |n| upstream_page(run, upstream, n),
         |batch| anime_filter(run, batch, keep_anime),
     )
@@ -190,6 +193,7 @@ async fn filtered_pages(
 async fn fill_pages<F, FFut, G, GFut>(
     needed: usize,
     stop_when_full: bool,
+    page_limit: i64,
     mut fetch: F,
     mut filter: G,
 ) -> Result<(Vec<Value>, bool, i64), Fail>
@@ -202,7 +206,7 @@ where
     let mut filtered: Vec<Value> = Vec::new();
     let mut number = 1;
     let mut has_more = false;
-    while number <= MAX_UPSTREAM_PAGES {
+    while number <= page_limit {
         let fetched = fetch(number).await?;
         has_more = fetched.has_more;
         if !fetched.items.is_empty() {
@@ -245,14 +249,22 @@ pub(super) async fn post_filtered(
     let page = page.max(1);
     let per_page = per_page.max(1);
     let needed = usize::try_from(page.saturating_mul(per_page)).unwrap_or(usize::MAX);
+    // Recommendations page through a finite, already-fetched pool. The
+    // upstream request cap would hide every match beyond title 200.
+    let page_limit = if matches!(upstream, Upstream::Recommendations(_)) {
+        i64::MAX
+    } else {
+        MAX_UPSTREAM_PAGES
+    };
     let (filtered, has_more, upstream_number) = fill_pages(
         needed,
         sort_by.is_none(),
+        page_limit,
         |n| upstream_page(run, upstream, n),
         |items| filter_page_items(run, items, skip_watched),
     )
     .await?;
-    let extra = has_more && upstream_number < MAX_UPSTREAM_PAGES;
+    let extra = has_more && upstream_number < page_limit;
     Ok(page_of(&filtered, page, per_page, sort_by, extra))
 }
 
@@ -783,11 +795,12 @@ pub(super) mod tests {
 
     /// `fill_pages` over raw pages of `20` items each, `has_more` on all but
     /// the last, the filter keeping `kept[n - 1]` items of page `n`.
-    async fn fill(kept: &[usize], needed: usize) -> (usize, bool, i64) {
+    async fn fill_with_limit(kept: &[usize], needed: usize, limit: i64) -> (usize, bool, i64) {
         let last = i64::try_from(kept.len()).unwrap_or(i64::MAX);
         let (items, has_more, number) = fill_pages(
             needed,
             true,
+            limit,
             |n| async move {
                 let index = usize::try_from(n - 1).unwrap_or(usize::MAX);
                 let keep = kept.get(index).copied().unwrap_or(0);
@@ -806,6 +819,10 @@ pub(super) mod tests {
         .await
         .unwrap_or_default();
         (items.len(), has_more, number)
+    }
+
+    async fn fill(kept: &[usize], needed: usize) -> (usize, bool, i64) {
+        fill_with_limit(kept, needed, MAX_UPSTREAM_PAGES).await
     }
 
     #[tokio::test]
@@ -829,6 +846,11 @@ pub(super) mod tests {
             fill(&[0; 12], 20).await,
             (0, true, MAX_UPSTREAM_PAGES + 1),
             "the page cap still holds"
+        );
+        assert_eq!(
+            fill_with_limit(&[20; 13], 242, i64::MAX).await,
+            (260, false, 13),
+            "all pages of the finite recommendation pool are reachable"
         );
     }
 

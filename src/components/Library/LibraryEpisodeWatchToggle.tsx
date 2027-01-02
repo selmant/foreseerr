@@ -2,10 +2,7 @@ import Button from '@app/components/Common/Button';
 import { useMediaActionCapabilities } from '@app/hooks/useMediaActions';
 import useToasts from '@app/hooks/useToasts';
 import defineMessages from '@app/utils/defineMessages';
-import {
-  invalidateMediaActionCaches,
-  mediaActionSeasonStatusKey,
-} from '@app/utils/mediaActionInvalidation';
+import { invalidateMediaActionCaches } from '@app/utils/mediaActionInvalidation';
 import {
   failedProviderLabels,
   writeSucceeded,
@@ -16,8 +13,9 @@ import {
   CheckBadgeIcon as CheckBadgeOutline,
 } from '@heroicons/react/24/outline';
 import { CheckBadgeIcon as CheckBadgeSolid } from '@heroicons/react/24/solid';
+import type { LibrarySeasonEpisodesResponse } from '@shared/interfaces/api/libraryInterfaces';
 import axios from 'axios';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useIntl } from 'react-intl';
 import { mutate as globalMutate } from 'swr';
 
@@ -38,7 +36,7 @@ interface LibraryEpisodeWatchToggleProps {
   episodeNumber: number;
   watched: boolean;
   episodesKey: string;
-  onLocalChange?: (watched: boolean) => void;
+  onLocalChange: (watched: boolean | undefined) => void;
   episodeLabel?: string;
 }
 
@@ -56,20 +54,12 @@ const LibraryEpisodeWatchToggle = ({
   const { addToast } = useToasts();
   const { data: capabilities } = useMediaActionCapabilities();
   const [busy, setBusy] = useState(false);
-  const [localWatched, setLocalWatched] = useState(watched);
-
-  useEffect(() => {
-    setLocalWatched(watched);
-  }, [watched]);
-
   const toggle = useCallback(async () => {
     if (!capabilities?.episode.watched || busy) {
       return;
     }
-    const nextWatched = !localWatched;
-    const previous = localWatched;
-    setLocalWatched(nextWatched);
-    onLocalChange?.(nextWatched);
+    const nextWatched = !watched;
+    onLocalChange(nextWatched);
     setBusy(true);
     try {
       const action = nextWatched ? 'watched' : 'unwatched';
@@ -92,22 +82,45 @@ const LibraryEpisodeWatchToggle = ({
           }
         );
       }
-      await globalMutate(episodesKey);
+      // A partial write may have succeeded only on a tracking service.
+      // Keep Jellyfin as the authority for the Library episode list.
+      if (
+        response.data.providers.some((p) => p.provider === 'jellyfin' && p.ok)
+      ) {
+        await globalMutate<LibrarySeasonEpisodesResponse>(
+          episodesKey,
+          (season) =>
+            season && {
+              ...season,
+              episodes: season.episodes.map((episode) =>
+                episode.jellyfinItemId === jellyfinItemId
+                  ? {
+                      ...episode,
+                      watched: nextWatched,
+                      progressPercent: 0,
+                      startPositionTicks: 0,
+                    }
+                  : episode
+              ),
+            },
+          { revalidate: false }
+        );
+      }
+      // This already refreshes the season status, inspector and episode list.
+      // A failed refresh must not report a successful write as failed.
       await invalidateMediaActionCaches({
         mediaType: 'tv',
         tmdbId,
         tvId: tmdbId,
         seasonNumber,
-      });
-      await globalMutate(mediaActionSeasonStatusKey(tmdbId, seasonNumber));
+      }).catch(() => undefined);
     } catch {
-      setLocalWatched(previous);
-      onLocalChange?.(previous);
       addToast(intl.formatMessage(messages.actionFailed), {
         appearance: 'error',
         autoDismiss: true,
       });
     } finally {
+      onLocalChange(undefined);
       setBusy(false);
     }
   }, [
@@ -118,7 +131,7 @@ const LibraryEpisodeWatchToggle = ({
     episodesKey,
     intl,
     jellyfinItemId,
-    localWatched,
+    watched,
     onLocalChange,
     seasonNumber,
     tmdbId,
@@ -135,9 +148,9 @@ const LibraryEpisodeWatchToggle = ({
       className="min-h-11 min-w-11 shrink-0"
       aria-disabled={busy}
       aria-busy={busy}
-      aria-pressed={localWatched}
+      aria-pressed={watched}
       aria-label={[
-        localWatched
+        watched
           ? intl.formatMessage(messages.markUnwatched)
           : intl.formatMessage(messages.markWatched),
         episodeLabel,
@@ -151,7 +164,7 @@ const LibraryEpisodeWatchToggle = ({
           aria-hidden
           className="h-4 w-4 animate-spin motion-reduce:animate-none"
         />
-      ) : localWatched ? (
+      ) : watched ? (
         <CheckBadgeSolid className="h-4 w-4 text-emerald-400" />
       ) : (
         <CheckBadgeOutline className="h-4 w-4" />

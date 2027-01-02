@@ -2,6 +2,7 @@ import Button from '@app/components/Common/Button';
 import LibraryEpisodeWatchToggle from '@app/components/Library/LibraryEpisodeWatchToggle';
 import { playFirst } from '@app/components/Library/libraryPlayAction';
 import PlayVersions from '@app/components/Library/PlayVersions';
+import { canResumeLibraryItem } from '@app/components/Library/libraryPosterWatchMark';
 import defineMessages from '@app/utils/defineMessages';
 import {
   MagnifyingGlassIcon,
@@ -140,7 +141,7 @@ const LibraryEpisodeList = ({
               Math.min(100, episode.progressPercent ?? 0)
             );
             const action = intl.formatMessage(
-              progress > 0 && progress < 100 && !watched
+              canResumeLibraryItem({ ...episode, watched })
                 ? messages.resume
                 : messages.play
             );
@@ -212,12 +213,13 @@ const LibraryEpisodeList = ({
                           (nextControl ?? searchInput.current)?.focus();
                         }
                       }
-                      setWatchOverrides((overrides) =>
-                        new Map(overrides).set(
-                          episode.jellyfinItemId,
-                          nextWatched
-                        )
-                      );
+                      setWatchOverrides((overrides) => {
+                        const next = new Map(overrides);
+                        if (nextWatched === undefined)
+                          next.delete(episode.jellyfinItemId);
+                        else next.set(episode.jellyfinItemId, nextWatched);
+                        return next;
+                      });
                     }}
                   />
                 ) : null}
