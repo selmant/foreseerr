@@ -84,15 +84,16 @@ their account under **Linked Accounts** (or Better Trakt via Jellyfin).
 
 Built-in rows (hidden until the user is linked):
 
-- Upcoming Recommendations
+- Recommendations
 - Watchlist
 - History
 
-**Trakt Recommendations** opens on **Upcoming**, where Trakt ranks up to
-100 upcoming movies and shows together for you. Choose **Movies** or
-**TV Shows** for the regular recommendations in Trakt's order. TV Shows
-includes anime. **All** alternates between the two regular lists, starting
-with a movie. **Anime** shows anime picks from both lists.
+**Trakt Recommendations** and the Discover row open on **For You**.
+Trakt ranks movies and shows together for your account. **Movies** and
+**TV Shows** each open the full list for that type in Trakt's order.
+**All** alternates between those two lists, starting with a movie.
+**TV Shows** includes anime. **Anime** shows anime picks from both lists.
+Choose **Upcoming** for Trakt's separate ranking of unreleased titles.
 
 Custom **Trakt List** sliders accept a public `trakt.tv` URL, `username/slug`,
 or a list from search. Linked users can also pick their own or liked lists.

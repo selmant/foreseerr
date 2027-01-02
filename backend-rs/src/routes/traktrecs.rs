@@ -12,6 +12,7 @@ use super::discoverkit::watched_sets;
 use super::trakt::{Browse, Fail, Run};
 use super::traktpages::{anime_filter, filter_watched};
 use crate::sync::lock;
+use crate::trakt::MixedFeed;
 
 /// `TRAKT_RECOMMENDATIONS_CACHE_TTL_SECONDS`.
 const POOL_TTL: Duration = Duration::from_hours(1);
@@ -94,8 +95,8 @@ fn cache_key(user_id: i64, options: &RecsOptions) -> String {
     )
 }
 
-/// Use Trakt's mixed score ranking for upcoming picks. The regular feeds
-/// only provide separate rankings, interleaved for All and Anime.
+/// For You and Upcoming have their own mixed rankings. All and Anime
+/// draw from the longer, separate movie and show lists.
 async fn fetch_raw(run: &Run<'_>, options: &RecsOptions) -> Result<Vec<Value>, Fail> {
     let fetch = |kind: &'static str| {
         run.client.recommendations(
@@ -106,10 +107,17 @@ async fn fetch_raw(run: &Run<'_>, options: &RecsOptions) -> Result<Vec<Value>, F
         )
     };
     match options.media {
-        Browse::Upcoming => Ok(run
-            .client
-            .upcoming_recommendations(options.ignore_collected, options.ignore_watchlisted)
-            .await?),
+        Browse::Recommended | Browse::Upcoming => {
+            let feed = if options.media == Browse::Recommended {
+                MixedFeed::Recommended
+            } else {
+                MixedFeed::Upcoming
+            };
+            Ok(run
+                .client
+                .mixed_recommendations(feed, options.ignore_collected, options.ignore_watchlisted)
+                .await?)
+        }
         Browse::Movie => Ok(fetch("movie").await?),
         Browse::Tv => Ok(fetch("tv").await?),
         Browse::Anime | Browse::All => {

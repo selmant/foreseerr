@@ -297,7 +297,7 @@ pub fn normalize_list_items(payload: Option<&Value>) -> Result<Vec<Value>, Strin
     Ok(items)
 }
 
-/// The personalized upcoming feed wraps each title in either `movie` or
+/// Each personalized mixed feed wraps each title in either `movie` or
 /// `show` without a type tag.
 ///
 /// Rank before deduplicating and keep Trakt's order for equal scores.
@@ -306,10 +306,10 @@ pub fn normalize_list_items(payload: Option<&Value>) -> Result<Vec<Value>, Strin
 /// # Errors
 ///
 /// Fails on an answer of an unexpected shape.
-pub fn normalize_upcoming_recommendations(payload: &Value) -> Result<Vec<Value>, String> {
+pub fn normalize_mixed_recommendations(payload: &Value) -> Result<Vec<Value>, String> {
     let mut rows: Vec<&Value> = payload
         .as_array()
-        .ok_or_else(|| String::from("expected a list of upcoming Trakt recommendations"))?
+        .ok_or_else(|| String::from("expected a list of mixed Trakt recommendations"))?
         .iter()
         .collect();
     let score = |row: &Value| {

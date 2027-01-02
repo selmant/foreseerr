@@ -9,8 +9,10 @@ const messages = defineMessages(
   'components.Discover.DiscoverTraktRecommendations',
   {
     title: 'Trakt Recommendations',
+    recommendedHint:
+      'Trakt ranks movies and shows together for you. Choose All to browse both full lists.',
     upcomingHint:
-      'Trakt ranks upcoming movies and shows together for you. Choose All to see your regular movie and TV recommendations.',
+      'Upcoming shows unreleased picks. Choose For You to return to your main recommendations.',
     linkAccount:
       'Link your Trakt account in Linked Accounts to browse personalized recommendations.',
     yourLists: 'Browse your Trakt lists',
@@ -20,6 +22,7 @@ const messages = defineMessages(
 const DiscoverTraktRecommendations = () => {
   const intl = useIntl();
   const { type } = useRouteQuery();
+  const view = traktMediaType(type, true);
 
   return (
     <TraktDiscoverPage
@@ -31,7 +34,12 @@ const DiscoverTraktRecommendations = () => {
       registerHideWatched
       subtext={
         <>
-          {traktMediaType(type, true) === 'upcoming' && (
+          {view === 'recommended' && (
+            <span className="block">
+              {intl.formatMessage(messages.recommendedHint)}
+            </span>
+          )}
+          {view === 'upcoming' && (
             <span className="block">
               {intl.formatMessage(messages.upcomingHint)}
             </span>

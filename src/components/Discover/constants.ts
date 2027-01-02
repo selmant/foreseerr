@@ -88,7 +88,7 @@ export const sliderTitles = defineMessages('components.Discover', {
   tmdbsearch: 'TMDB Search',
   tmdbmoviestreamingservices: 'TMDB Movie Streaming Services',
   tmdbtvstreamingservices: 'TMDB TV Streaming Services',
-  traktrecommendations: 'Trakt Upcoming Recommendations',
+  traktrecommendations: 'Trakt Recommendations',
   traktwatchlist: 'Trakt Watchlist',
   traktlist: 'Trakt List',
   trakthistory: 'Trakt History',

@@ -93,7 +93,7 @@ const RECS: [Param; 4] = [
     ("page", Kind::Int),
     (
         "type",
-        Kind::Enum(&["upcoming", "movie", "tv", "all", "anime"]),
+        Kind::Enum(&["recommended", "all", "movie", "tv", "anime", "upcoming"]),
     ),
     ("ignoreCollected", Kind::Bool),
     ("ignoreWatchlisted", Kind::Bool),
@@ -125,6 +125,7 @@ const SEARCH: [Param; 1] = [("query", Kind::Str)];
 /// `TraktBrowseMediaType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Browse {
+    Recommended,
     Upcoming,
     Movie,
     Tv,
@@ -136,6 +137,7 @@ impl Browse {
     /// `parseTraktMediaTypeQuery`.
     fn parse(query: &Query) -> Self {
         match query.get("type").and_then(Value::as_str) {
+            Some("recommended") => Self::Recommended,
             Some("upcoming") => Self::Upcoming,
             Some("movie") => Self::Movie,
             Some("tv") => Self::Tv,
@@ -149,12 +151,13 @@ impl Browse {
         match self {
             Self::Movie => FetchType::Movie,
             Self::Tv => FetchType::Tv,
-            Self::Upcoming | Self::Anime | Self::All => FetchType::All,
+            Self::Recommended | Self::Upcoming | Self::Anime | Self::All => FetchType::All,
         }
     }
 
     pub(super) const fn as_str(self) -> &'static str {
         match self {
+            Self::Recommended => "recommended",
             Self::Upcoming => "upcoming",
             Self::Movie => "movie",
             Self::Tv => "tv",
@@ -703,7 +706,10 @@ fn recommendations<'a>(ctx: &'a Ready<'a>) -> Native<'a> {
     const FALLBACK: &str = "Unable to retrieve Trakt recommendations.";
     Box::pin(async move {
         let params: [&[Param]; 4] = [&RECS, &BROWSE, &RATING_PARAMS, &TAIL];
-        let defaults = [("page", Value::from(1)), ("type", Value::from("upcoming"))];
+        let defaults = [
+            ("page", Value::from(1)),
+            ("type", Value::from(Browse::Recommended.as_str())),
+        ];
         let start = match start(ctx, &params, &defaults, true).await {
             Ok(start) => start,
             Err(why) => return Outcome::forward(why),
@@ -1113,6 +1119,8 @@ mod tests {
     fn parses_media_types() {
         let q =
             |t: &str| Query::from_map(json!({"type": t}).as_object().cloned().unwrap_or_default());
+        assert_eq!(Browse::parse(&q("recommended")), Browse::Recommended);
+        assert_eq!(Browse::parse(&q("upcoming")), Browse::Upcoming);
         assert_eq!(Browse::parse(&q("anime")), Browse::Anime, "anime");
         assert_eq!(Browse::parse(&q("all")).fetch(), FetchType::All, "all");
         assert_eq!(Browse::Anime.fetch(), FetchType::All, "anime fetches both");

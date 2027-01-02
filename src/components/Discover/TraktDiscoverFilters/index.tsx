@@ -38,6 +38,7 @@ import useSWR from 'swr';
 
 const messages = defineMessages('components.Discover.TraktDiscoverFilters', {
   anime: 'Anime',
+  recommended: 'For You',
   upcoming: 'Upcoming',
   watchlistAdded: 'Date Added (Newest First)',
   watchlistReleased: 'Release Date (Newest First)',
@@ -111,7 +112,7 @@ const TraktDiscoverFilters = ({
   );
 
   const currentType = traktMediaType(query.type, showRecommendationFilters);
-  const defaultType = showRecommendationFilters ? 'upcoming' : 'all';
+  const defaultType = traktMediaType(undefined, showRecommendationFilters);
 
   const filterType: 'movie' | 'tv' = currentType === 'tv' ? 'tv' : 'movie';
   const genreType: 'movie' | 'tv' | 'all' =
@@ -192,8 +193,8 @@ const TraktDiscoverFilters = ({
             }}
           >
             {showRecommendationFilters && (
-              <option value="upcoming">
-                {intl.formatMessage(messages.upcoming)}
+              <option value="recommended">
+                {intl.formatMessage(messages.recommended)}
               </option>
             )}
             <option value="all">
@@ -206,6 +207,11 @@ const TraktDiscoverFilters = ({
               {intl.formatMessage(globalMessages.tvshows)}
             </option>
             <option value="anime">{intl.formatMessage(messages.anime)}</option>
+            {showRecommendationFilters && (
+              <option value="upcoming">
+                {intl.formatMessage(messages.upcoming)}
+              </option>
+            )}
           </select>
         </div>
         <div className="sm:order-3">

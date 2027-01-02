@@ -131,7 +131,7 @@ async fn upstream_page(run: &Run<'_>, upstream: &Upstream, trakt_page: i64) -> R
             items: anime_filter(run, page.items, false).await?,
             has_more: page.has_more,
         }),
-        Browse::Upcoming | Browse::Movie | Browse::All => Ok(page),
+        Browse::Recommended | Browse::Upcoming | Browse::Movie | Browse::All => Ok(page),
     }
 }
 
@@ -155,7 +155,9 @@ pub(super) async fn resolve_page(
     match run.media {
         Browse::Anime => filtered_pages(run, upstream, page, per_page, true, list_sort).await,
         Browse::Tv => filtered_pages(run, upstream, page, per_page, false, list_sort).await,
-        Browse::Upcoming | Browse::Movie | Browse::All => upstream_page(run, upstream, page).await,
+        Browse::Recommended | Browse::Upcoming | Browse::Movie | Browse::All => {
+            upstream_page(run, upstream, page).await
+        }
     }
 }
 

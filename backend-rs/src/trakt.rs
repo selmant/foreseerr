@@ -18,8 +18,8 @@ use crate::sync::lock;
 use crate::tmdb::{axios_encode, js_numbers};
 use crate::traktitems::{
     chart_entries, item_key, js_number, merge_and_paginate, normalize_liked_lists,
-    normalize_list_items, normalize_list_metadata, normalize_recommendation_items,
-    normalize_search_lists, normalize_upcoming_recommendations, normalize_user_lists, num_value,
+    normalize_list_items, normalize_list_metadata, normalize_mixed_recommendations,
+    normalize_recommendation_items, normalize_search_lists, normalize_user_lists, num_value,
     paginate_sorted, NativeSort, Paged, SortBy,
 };
 
@@ -372,6 +372,13 @@ fn scope(access: Option<&str>) -> String {
 
 const fn other(message: String) -> TraktError {
     TraktError::Other(message)
+}
+
+/// Trakt ranks these two mixed lists independently.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MixedFeed {
+    Recommended,
+    Upcoming,
 }
 
 impl TraktClient {
@@ -1154,9 +1161,9 @@ impl TraktClient {
         }
     }
 
-    /// The mixed upcoming endpoint only accepts pagination. Apply optional
+    /// The mixed feeds have no collection or watchlist flags. Apply optional
     /// account exclusions by Trakt ID within each media type instead.
-    async fn upcoming_exclusions(
+    async fn mixed_exclusions(
         &self,
         tv: bool,
         ignore_collected: bool,
@@ -1191,28 +1198,29 @@ impl TraktClient {
         Ok(excluded)
     }
 
-    /// Personalized upcoming movies and shows, ranked together by Trakt.
+    /// Personalized movies and shows, ranked together by Trakt.
     ///
     /// # Errors
     ///
     /// Returns the Trakt request or response error.
-    pub async fn upcoming_recommendations(
+    pub(crate) async fn mixed_recommendations(
         &self,
+        feed: MixedFeed,
         ignore_collected: bool,
         ignore_watchlisted: bool,
     ) -> Result<Vec<Value>, TraktError> {
-        // Trakt caps this feed at 100 total. Paginate locally after filtering.
-        let payload = self
-            .request(
-                "/media/recommendations/anticipated",
-                &[("limit", Value::from(100))],
-            )
-            .await?;
-        let mut items = normalize_upcoming_recommendations(&payload).map_err(other)?;
+        // Asking for another page repeats the first results. Fetch each
+        // feed at its own limit and paginate locally after exclusions.
+        let (path, limit) = match feed {
+            MixedFeed::Recommended => ("/media/recommendations", 250),
+            MixedFeed::Upcoming => ("/media/recommendations/anticipated", 100),
+        };
+        let payload = self.request(path, &[("limit", Value::from(limit))]).await?;
+        let mut items = normalize_mixed_recommendations(&payload).map_err(other)?;
         if !items.is_empty() && (ignore_collected || ignore_watchlisted) {
             let (movies, shows) = tokio::try_join!(
-                self.upcoming_exclusions(false, ignore_collected, ignore_watchlisted),
-                self.upcoming_exclusions(true, ignore_collected, ignore_watchlisted)
+                self.mixed_exclusions(false, ignore_collected, ignore_watchlisted),
+                self.mixed_exclusions(true, ignore_collected, ignore_watchlisted)
             )?;
             items.retain(|item| {
                 let ids = if item.get("mediaType").and_then(Value::as_str) == Some("movie") {
@@ -1267,12 +1275,12 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn upcoming_rank_and_exclusions_are_media_aware() -> Result<(), TraktError> {
+    async fn mixed_rank_and_exclusions_are_media_aware() -> Result<(), TraktError> {
         crate::install_tls_provider();
         let client = TraktClient::with_tokens(
             reqwest::Client::new(),
             String::from("id"),
-            String::from("test-upcoming-recommendations"),
+            String::from("test-mixed-recommendations"),
             String::new(),
             0.0,
         );
@@ -1303,7 +1311,28 @@ mod tests {
             json!([{"movie":{"ids":{"trakt":8}}}]),
         );
         seed("/sync/watchlist/shows", &page, json!([]));
-        let all = client.upcoming_recommendations(false, false).await?;
+        seed(
+            "/media/recommendations",
+            &[("limit", json!(250))],
+            json!([
+                {"movie":{"ids":{"trakt":7},"title":"Film"},"score":10},
+                {"show":{"ids":{"trakt":7},"title":"Series"},"score":25}
+            ]),
+        );
+        let regular = client
+            .mixed_recommendations(MixedFeed::Recommended, false, false)
+            .await?;
+        assert_eq!(
+            regular
+                .iter()
+                .filter_map(|row| row.get("title").and_then(Value::as_str))
+                .collect::<Vec<_>>(),
+            ["Series", "Film"],
+            "the regular feed ranks movies and shows together, independently of upcoming"
+        );
+        let all = client
+            .mixed_recommendations(MixedFeed::Upcoming, false, false)
+            .await?;
         assert_eq!(
             all.iter()
                 .filter_map(|row| row.get("title").and_then(Value::as_str))
@@ -1311,7 +1340,9 @@ mod tests {
             ["Show", "Other", "Movie"],
             "sort by score with stable ties and deduplicate within a media type"
         );
-        let filtered = client.upcoming_recommendations(true, true).await?;
+        let filtered = client
+            .mixed_recommendations(MixedFeed::Upcoming, true, true)
+            .await?;
         assert_eq!(
             filtered,
             [json!({"mediaType":"tv","title":"Show","traktId":7,"tmdbId":5,"traktCommunityRating":8.5})],

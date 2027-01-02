@@ -6,7 +6,8 @@ export const traktMediaType = (type: unknown, recommendations: boolean) => {
   if (type === 'movie' || type === 'tv' || type === 'anime' || type === 'all') {
     return type;
   }
-  return recommendations ? 'upcoming' : 'all';
+  if (recommendations && type === 'upcoming') return 'upcoming';
+  return recommendations ? 'recommended' : 'all';
 };
 
 export function prepareTraktDiscoverOptions(
