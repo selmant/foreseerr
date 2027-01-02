@@ -23,7 +23,7 @@ export const audioLanguageChoices = (
   return [...byName].map(([name, codes]) => {
     const active = codes.some((code) => chosen.includes(code));
     const others = chosen.filter((code) => !codes.includes(code));
-    const next = active ? others : [...others, codes[0]];
+    const next = active ? others : [...others, ...new Set(codes)];
     return { name, active, next: next.length ? next : undefined };
   });
 };

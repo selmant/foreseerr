@@ -1,5 +1,6 @@
 import Button from '@app/components/Common/Button';
 import SegmentedControl from '@app/components/Common/SegmentedControl';
+import { audioLanguageChoices } from '@app/components/Library/audioLanguageChoices';
 import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
 import {
@@ -83,7 +84,10 @@ const LibraryBrowseToolbar = ({
   const filterButton = useRef<HTMLButtonElement>(null);
   const watchStatusId = useId();
   const sortValue = `${state.sort}:${state.order}`;
-  const activeFilterCount = countActiveLibraryBrowseFilters(state);
+  const activeFilterCount = countActiveLibraryBrowseFilters(
+    state,
+    languageName
+  );
   const watchedLabels = {
     unwatched: intl.formatMessage(messages.unwatched),
     inProgress: intl.formatMessage(messages.inProgress),
@@ -108,13 +112,13 @@ const LibraryBrowseToolbar = ({
       label: genre,
       patch: { genre: state.genre?.filter((value) => value !== genre) },
     })),
-    ...(state.audioLanguage ?? []).map((code) => ({
-      id: `audioLanguage:${code}`,
-      label: languageName(code),
-      patch: {
-        audioLanguage: state.audioLanguage?.filter((value) => value !== code),
-      },
-    })),
+    ...audioLanguageChoices([], state.audioLanguage ?? [], languageName).map(
+      ({ name, next }) => ({
+        id: `audioLanguage:${name}`,
+        label: name,
+        patch: { audioLanguage: next },
+      })
+    ),
     ...(state.yearFrom != null
       ? [
           {

@@ -20,6 +20,7 @@ import {
   type LibraryBrowsePageState,
 } from '@app/components/Library/browseUrlState';
 import useLibraryInfiniteScroll from '@app/components/Library/useLibraryInfiniteScroll';
+import useLanguageName from '@app/hooks/useLanguageName';
 import defineMessages from '@app/utils/defineMessages';
 import { buildPath } from '@app/utils/routing';
 import {
@@ -57,6 +58,7 @@ const messages = defineMessages('components.Library.LibraryBrowse', {
 
 const LibraryBrowse = () => {
   const intl = useIntl();
+  const languageName = useLanguageName();
   const navigate = useNavigate();
   const location = useLocation();
   const [params] = useSearchParams();
@@ -299,7 +301,7 @@ const LibraryBrowse = () => {
               hasFilters={Boolean(
                 state.q ||
                 state.mediaType ||
-                countActiveLibraryBrowseFilters(state)
+                countActiveLibraryBrowseFilters(state, languageName)
               )}
               discoverLink={discoverLink}
               onReset={resetBrowse}

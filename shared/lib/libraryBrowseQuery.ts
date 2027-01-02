@@ -113,14 +113,15 @@ export const parseLibraryBrowseQuery = (
 };
 
 export const countActiveLibraryBrowseFilters = (
-  query: ParsedLibraryBrowseQuery
+  query: ParsedLibraryBrowseQuery,
+  languageName: (code: string) => string
 ): number => {
   let count = 0;
   if (query.watched) {
     count += 1;
   }
   count += query.genre?.length ?? 0;
-  count += query.audioLanguage?.length ?? 0;
+  count += new Set(query.audioLanguage?.map(languageName)).size;
   if (query.yearFrom != null) {
     count += 1;
   }

@@ -26,7 +26,10 @@ describe('Library browse URL state', () => {
     const query = 'audioLanguage=jpn&audioLanguage=tur';
     const state = browseStateFromParams(new URLSearchParams(query));
     assert.deepEqual(state.audioLanguage, ['jpn', 'tur']);
-    assert.equal(countActiveLibraryBrowseFilters(state), 2);
+    assert.equal(
+      countActiveLibraryBrowseFilters(state, (code) => code),
+      2
+    );
     assert.equal(libraryBrowsePath(state), `/library/browse?${query}`);
     assert.equal(
       libraryBrowseApiPath(state),

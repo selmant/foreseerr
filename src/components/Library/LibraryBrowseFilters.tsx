@@ -112,7 +112,10 @@ const LibraryBrowseFilters = ({
     state.audioLanguage ?? [],
     languageName
   ).sort((a, b) => a.name.localeCompare(b.name, intl.locale));
-  const activeFilterCount = countActiveLibraryBrowseFilters(state);
+  const activeFilterCount = countActiveLibraryBrowseFilters(
+    state,
+    languageName
+  );
   const [yearFrom, setYearFrom] = useState(String(state.yearFrom ?? ''));
   const [yearTo, setYearTo] = useState(String(state.yearTo ?? ''));
   const [validateYears, setValidateYears] = useState(false);

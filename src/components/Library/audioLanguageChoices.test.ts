@@ -1,3 +1,7 @@
+import {
+  countActiveLibraryBrowseFilters,
+  parseLibraryBrowseQuery,
+} from '@shared/lib/libraryBrowseQuery';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { audioLanguageChoices } from './audioLanguageChoices';
@@ -11,6 +15,22 @@ describe('audio language choices', () => {
     assert.deepEqual(choices, [
       { name: 'Turkish', active: true, next: undefined },
       { name: 'English', active: false, next: ['tr', 'eng'] },
+    ]);
+  });
+
+  it('selects every distinct spelling as one removable filter', () => {
+    const [turkish] = audioLanguageChoices(
+      ['tur', 'TUR', 'tur'],
+      ['jpn'],
+      nameOf
+    );
+    assert.deepEqual(turkish.next, ['jpn', 'tur', 'TUR']);
+    const state = parseLibraryBrowseQuery({ audioLanguage: turkish.next });
+    assert.equal(countActiveLibraryBrowseFilters(state, nameOf), 2);
+    const chips = audioLanguageChoices([], turkish.next, nameOf);
+    assert.deepEqual(chips, [
+      { name: 'Japanese', active: true, next: ['tur', 'TUR'] },
+      { name: 'Turkish', active: true, next: ['jpn'] },
     ]);
   });
 
